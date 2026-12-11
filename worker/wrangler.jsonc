@@ -1,50 +1,54 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "melora-worker",
-  "main": "src/index.ts",
-  "compatibility_date": "2026-12-11",
-  "compatibility_flags": ["nodejs_compat"],
-  "placement": {
-    "mode": "smart"
-  },
-  "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1,
-    "redact_query_string": true,
-    "logs": {
-      "enabled": true,
-      "head_sampling_rate": 1,
-      "invocation_logs": true,
-      "persist": true
-    },
-    "traces": {
-      "enabled": true,
-      "head_sampling_rate": 0.1,
-      "persist": true
-    }
-  },
-  "triggers": {
-    "crons": ["0 3 * * *"]
-  },
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "melora-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
-      "migrations_dir": "migrations"
-    }
-  ],
-  "secrets": {
-    "required": [
-      "BOT_TOKEN",
-      "OWNER_ID",
-      "TG_WEBHOOK_SECRET",
-      "JWT_SECRET"
-    ]
-  },
-  "vars": {
-    // Replace with output of: curl -s "https://api.telegram.org/bot<TOKEN>/getMe"
-    // Non-zero id + username eliminates cold-start getMe() calls on Cloudflare Worker isolates.
-    "BOT_INFO": "{\"id\":0,\"is_bot\":true,\"first_name\":\"Melora\",\"username\":\"MeloraBot\",\"can_join_groups\":true,\"can_read_all_group_messages\":false,\"supports_inline_queries\":false,\"can_connect_to_business\":false,\"has_main_web_app\":false}"
-  }
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "melora-worker",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-11",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"placement": {
+		"mode": "smart"
+	},
+	"observability": {
+		"enabled": true,
+		"head_sampling_rate": 1,
+		"redact_query_string": true,
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1,
+			"invocation_logs": true,
+			"persist": true
+		},
+		"traces": {
+			"enabled": true,
+			"head_sampling_rate": 0.1,
+			"persist": true
+		}
+	},
+	"triggers": {
+		"crons": [
+			"0 3 * * *"
+		]
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "melora-db",
+			"database_id": "990ab0c9-3e0a-42ab-af8d-b941e6082c3c",
+			"migrations_dir": "migrations"
+		}
+	],
+	"secrets": {
+		"required": [
+			"BOT_TOKEN",
+			"OWNER_ID",
+			"TG_WEBHOOK_SECRET",
+			"JWT_SECRET"
+		]
+	},
+	"vars": {
+		// Replace with output of: curl -s "https://api.telegram.org/bot<TOKEN>/getMe"
+		// Non-zero id + username eliminates cold-start getMe() calls on Cloudflare Worker isolates.
+		"BOT_INFO": "{\"id\":9073998386,\"is_bot\":true,\"first_name\":\"Melora\",\"username\":\"TheMelorabot\",\"can_join_groups\":true,\"can_read_all_group_messages\":false,\"supports_inline_queries\":false,\"can_connect_to_business\":true,\"has_main_web_app\":false}"
+	}
 }
