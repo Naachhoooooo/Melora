@@ -894,6 +894,7 @@ class NodeRunner:
         src_path: Path | None = None,
         raw_bytes: bytes | None = None,
         overwrite: bool = False,
+        playlist_name: str | None = None,
     ) -> None:
         lib_dir = self.worker.cfg.local_library_dir
         if not (lib_dir and self.worker.cfg.mirror_local_library):
@@ -906,6 +907,7 @@ class NodeRunner:
                 raw_bytes=raw_bytes,
                 overwrite=overwrite,
                 layout=getattr(self.worker.cfg, "local_library_layout", "flat"),
+                playlist_name=playlist_name,
             )
         except Exception as exc:
             self.emit("WARN", f"Local archive save failed ({track.title}): {exc}")
@@ -1000,7 +1002,12 @@ class NodeRunner:
                 caption=caption,
                 on_progress=self._apply_transfer_progress,
             )
-            self._mirror_audio_to_local(track, src_path=media.audio_path, overwrite=True)
+            self._mirror_audio_to_local(
+                track,
+                src_path=media.audio_path,
+                overwrite=True,
+                playlist_name=pl_label,
+            )
             await self.worker.commit_tracks(
                 [
                     {
@@ -1333,6 +1340,7 @@ class NodeRunner:
         backfill_enabled = bool(
             self.worker.cfg.local_library_dir and self.worker.cfg.mirror_local_library
         )
+        lib_layout = getattr(self.worker.cfg, "local_library_layout", "flat")
 
         async def _backfill_worker() -> None:
             while True:
@@ -1345,11 +1353,35 @@ class NodeRunner:
                         continue
                     already = await loop.run_in_executor(self.executor, self.local_index.find, tr)
                     if already is not None:
-                        continue
+                        if lib_layout == "playlist" and self.worker.cfg.local_library_dir:
+                            target_dir = self.local_index.resolve_target_dir(
+                                self.worker.cfg.local_library_dir,
+                                tr,
+                                lib_layout,
+                                playlist_name=display_name,
+                            )
+                            try:
+                                in_target = already.path.parent.resolve() == target_dir.resolve()
+                            except OSError:
+                                in_target = already.path.parent == target_dir
+                            if in_target:
+                                continue
+                            if already.path.suffix.lower() == ".m4a" and not already.is_lossless:
+                                await loop.run_in_executor(
+                                    self.executor,
+                                    lambda t=tr, p=already.path: self._mirror_audio_to_local(
+                                        t, src_path=p, playlist_name=display_name
+                                    ),
+                                )
+                                continue
+                        else:
+                            continue
                     raw = await self.tg.download_file_bytes(fid)
                     await loop.run_in_executor(
                         self.executor,
-                        lambda t=tr, b=raw: self._mirror_audio_to_local(t, raw_bytes=b),
+                        lambda t=tr, b=raw: self._mirror_audio_to_local(
+                            t, raw_bytes=b, playlist_name=display_name
+                        ),
                     )
                 except Exception as exc:
                     if item is not None:
@@ -1633,11 +1665,11 @@ class NodeRunner:
                         "BACKEND",
                         f"#{up.message_id} · {track.title} · {_fmt_bytes_short(up.file_size_bytes)}",
                     )
-                    if match.source != "local":
+                    if match.source != "local" or (lib_layout == "playlist" and backfill_enabled):
                         await loop.run_in_executor(
                             self.executor,
                             lambda tr=track, ap=media.audio_path: self._mirror_audio_to_local(
-                                tr, src_path=ap
+                                tr, src_path=ap, playlist_name=display_name
                             ),
                         )
                     cached_map[track.spotify_uri] = {

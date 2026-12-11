@@ -1599,3 +1599,38 @@ def test_cli_config_and_utf8_bom_load(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert reloaded.cookies_file == str(cookies_txt.resolve())
     assert reloaded.local_library_layout == "artist_album"
     assert reloaded.enable_musicbrainz_enrichment is True
+
+
+def test_local_library_playlist_layout_shared_tracks(tmp_path: Path) -> None:
+    from melora_node.engine.local_lib import LocalLibraryIndex
+
+    root = tmp_path / "Records Club"
+    tr = CsvTrack(
+        position=0,
+        spotify_uri="spotify:track:shared1",
+        title="Shared Track",
+        artists="Artist One",
+        album="Album X",
+        release_year="2025",
+        album_image_url="",
+        duration_ms=180000,
+        isrc="USABC1234567",
+    )
+    src = tmp_path / "src.m4a"
+    src.write_bytes(b"fake-m4a-data")
+
+    idx = LocalLibraryIndex([])
+    p1 = idx.archive_file(root, tr, src_path=src, layout="playlist", playlist_name="Liminal")
+    p2 = idx.archive_file(root, tr, src_path=src, layout="playlist", playlist_name="Zero Gravity")
+
+    assert p1 == root / "Liminal" / "Artist One - Shared Track.m4a"
+    assert p2 == root / "Zero Gravity" / "Artist One - Shared Track.m4a"
+    assert p1.is_file() and p2.is_file()
+    assert idx.find(tr) is not None
+    # Re-archiving into the same playlist subfolder must reuse existing file without duplicating
+    p1_again = idx.archive_file(root, tr, src_path=src, layout="playlist", playlist_name="Liminal")
+    p2_again = idx.archive_file(root, tr, src_path=src, layout="playlist", playlist_name="Zero Gravity")
+    assert p1_again == p1
+    assert p2_again == p2
+    assert len(list((root / "Liminal").iterdir())) == 1
+    assert len(list((root / "Zero Gravity").iterdir())) == 1

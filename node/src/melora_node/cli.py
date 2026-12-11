@@ -66,7 +66,7 @@ def cmd_config(
     cookies_browser: str | None = typer.Option(None, "--cookies-browser", help="Browser name for cookies (e.g. firefox, chrome, edge)"),
     clear_cookies: bool = typer.Option(False, "--clear-cookies", help="Clear stored cookies_file and cookies_browser"),
     library_dir: str | None = typer.Option(None, "--library-dir", help="Priority-0 local music archive directory"),
-    library_layout: str | None = typer.Option(None, "--library-layout", help="Archive folder layout: flat, artist, or artist_album"),
+    library_layout: str | None = typer.Option(None, "--library-layout", help="Archive folder layout: flat, playlist, artist, or artist_album"),
     musicbrainz: bool | None = typer.Option(None, "--musicbrainz/--no-musicbrainz", help="Enable Tier 2.5 MusicBrainz ISRC alias fallback"),
 ) -> None:
     """View or update local node settings in ~/.melora/config.json safely."""

@@ -273,7 +273,23 @@ class LocalLibraryIndex:
                     entries.append(entry)
         return cls(entries)
 
-    def find(self, track: CsvTrack) -> LocalTrackEntry | None:
+    @staticmethod
+    def _matches_dir(entry_path: Path, resolved_dir: Path | None) -> bool:
+        if resolved_dir is None:
+            return True
+        try:
+            return entry_path.parent.resolve() == resolved_dir
+        except OSError:
+            return entry_path.parent == resolved_dir
+
+    def find(self, track: CsvTrack, *, in_dir: Path | None = None) -> LocalTrackEntry | None:
+        resolved_dir: Path | None = None
+        if in_dir is not None:
+            try:
+                resolved_dir = in_dir.resolve()
+            except OSError:
+                resolved_dir = in_dir
+
         with self._lock:
             if not self.entries:
                 return None
@@ -282,7 +298,11 @@ class LocalLibraryIndex:
             fuzzy_tol = max(4, min(7, round(target_sec * 0.04)))
 
             if track.spotify_uri:
-                uri_hits = [e for e in self._by_uri.get(track.spotify_uri, []) if e.path.exists()]
+                uri_hits = [
+                    e
+                    for e in self._by_uri.get(track.spotify_uri, [])
+                    if self._matches_dir(e.path, resolved_dir) and e.path.exists()
+                ]
                 if uri_hits:
                     uri_hits.sort(key=lambda e: e.is_lossless, reverse=True)
                     return uri_hits[0]
@@ -292,7 +312,8 @@ class LocalLibraryIndex:
                 hits = [
                     e
                     for e in self._by_isrc.get(clean_isrc, [])
-                    if e.path.exists()
+                    if self._matches_dir(e.path, resolved_dir)
+                    and e.path.exists()
                     and (e.duration_sec is None or abs(e.duration_sec - target_sec) <= isrc_tol)
                 ]
                 if hits:
@@ -305,7 +326,9 @@ class LocalLibraryIndex:
                     )
                     return hits[0]
 
-            entries_snapshot = list(self.entries)
+            entries_snapshot = [
+                e for e in self.entries if self._matches_dir(e.path, resolved_dir)
+            ]
 
         sp_title = _fold_text(normalize_title(track.title))
         sp_artists = [_fold_text(a) for a in _SPLIT_ARTIST_RE.split(track.artists) if _fold_text(a)]
@@ -368,7 +391,17 @@ class LocalLibraryIndex:
 
         return best[1] if best else None
 
-    def _resolve_target_dir(self, base: Path, track: CsvTrack, layout: str) -> Path:
+    def _resolve_target_dir(
+        self,
+        base: Path,
+        track: CsvTrack,
+        layout: str,
+        *,
+        playlist_name: str | None = None,
+    ) -> Path:
+        if layout == "playlist":
+            pl_dir = _sanitize_filename_part(playlist_name or "Unsorted", "Unsorted", max_len=64)
+            return base / pl_dir
         if layout == "artist":
             primary_artist = _SPLIT_ARTIST_RE.split(track.artists or "")[0].strip()
             return base / _sanitize_filename_part(primary_artist, "Unknown Artist", max_len=60)
@@ -379,6 +412,18 @@ class LocalLibraryIndex:
             return base / a_dir / alb_dir
         return base
 
+    def resolve_target_dir(
+        self,
+        root_dir: str | Path,
+        track: CsvTrack,
+        layout: str = "flat",
+        *,
+        playlist_name: str | None = None,
+    ) -> Path:
+        return self._resolve_target_dir(
+            Path(root_dir).expanduser(), track, layout, playlist_name=playlist_name
+        )
+
     def archive_file(
         self,
         root_dir: str | Path,
@@ -388,15 +433,17 @@ class LocalLibraryIndex:
         raw_bytes: bytes | None = None,
         overwrite: bool = False,
         layout: str = "flat",
+        playlist_name: str | None = None,
     ) -> Path | None:
         """Persist a clean high-quality .m4a copy into root_dir atomically without clobbering lossless masters."""
         if src_path is None and raw_bytes is None:
             return None
         base = Path(root_dir).expanduser()
-        target_dir = self._resolve_target_dir(base, track, layout)
+        target_dir = self._resolve_target_dir(base, track, layout, playlist_name=playlist_name)
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        existing = self.find(track)
+        existing = self.find(track, in_dir=target_dir if layout == "playlist" else None)
+
         reserved_dest: Path | None = None
         try:
             with self._lock:

@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 CONFIG_DIR = Path.home() / ".melora"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 STAGING_ROOT = CONFIG_DIR / "staging"
-VALID_LIBRARY_LAYOUTS = ("flat", "artist", "artist_album")
+VALID_LIBRARY_LAYOUTS = ("flat", "playlist", "artist", "artist_album")
 
 
 def _validate_worker_url(raw_url: str) -> str:
