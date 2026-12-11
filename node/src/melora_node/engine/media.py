@@ -1,0 +1,341 @@
+"""Zero-transcode M4A downloader (yt-dlp + Deno/Node fallback), ffmpeg art normalizer, mutagen tagger."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+import yt_dlp
+from mutagen.mp4 import AtomDataType, MP4, MP4Cover, MP4FreeForm
+
+from ..config import STAGING_ROOT
+from .parser import CsvTrack
+
+MAX_UPLOAD_BYTES = 48 * 1024 * 1024  # 48 MB guard below Telegram's 50 MB Bot API ceiling
+MAX_THUMB_BYTES = 195 * 1024         # Strictly below Telegram's 200 KB thumbnail limit
+MAX_EMBED_COVER_BYTES = 512 * 1024   # HD cover art budget embedded directly in M4A covr atom
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text).strip()
+
+
+@dataclass(frozen=True)
+class TransferProgress:
+    phase: str  # download | process | upload
+    done_bytes: int
+    total_bytes: int
+    speed_bps: float | None = None
+    eta_sec: float | None = None
+
+
+@dataclass
+class PreparedMedia:
+    audio_path: Path
+    thumb_path: Path | None
+    duration_sec: int
+    file_size_bytes: int
+    work_dir: Path
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.work_dir, ignore_errors=True)
+
+
+def detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Auto-detect Deno first, falling back to Node.js for post-2027 Deno sunset resilience."""
+    if shutil.which("deno"):
+        return {"deno": {}}
+    if shutil.which("node"):
+        return {"node": {}}
+    return {}
+
+
+def _subprocess_flags() -> int:
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return 0
+
+
+def _resolve_downloaded_path(ydl: yt_dlp.YoutubeDL, info: dict[str, Any], work_dir: Path) -> Path:
+    req = info.get("requested_downloads")
+    if isinstance(req, list) and req:
+        fp = req[0].get("filepath")
+        if fp and Path(fp).exists():
+            return Path(fp)
+    candidate = Path(ydl.prepare_filename(info))
+    if candidate.exists():
+        return candidate
+    matches = sorted(work_dir.glob("audio.*"))
+    if matches:
+        return matches[0]
+    raise RuntimeError("yt-dlp did not produce an audio file")
+
+
+def _render_jpeg(
+    src_path: Path,
+    out_path: Path,
+    *,
+    max_dim: int,
+    max_bytes: int,
+    qscales: tuple[str, ...],
+) -> Path | None:
+    scale_expr = (
+        f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+    )
+    for qscale in qscales:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_path),
+            "-vf",
+            scale_expr,
+            "-pix_fmt",
+            "yuvj420p",
+            "-q:v",
+            qscale,
+            str(out_path),
+        ]
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                timeout=45,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_subprocess_flags(),
+            )
+        except Exception:
+            return None
+        if out_path.exists() and out_path.stat().st_size <= max_bytes:
+            return out_path
+    return out_path if out_path.exists() and out_path.stat().st_size <= max_bytes else None
+
+
+def _prepare_cover_art(cover_url: str, work_dir: Path) -> tuple[Path | None, Path | None]:
+    """Return (hd_embed_cover_640, tg_thumbnail_320) downloaded once from cover_url."""
+    if not cover_url:
+        return None, None
+    raw_img = work_dir / "cover_raw.img"
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            r = client.get(cover_url)
+            r.raise_for_status()
+            raw_img.write_bytes(r.content)
+    except Exception:
+        return None, None
+
+    tg_thumb = _render_jpeg(
+        raw_img,
+        work_dir / "cover_320.jpg",
+        max_dim=320,
+        max_bytes=MAX_THUMB_BYTES,
+        qscales=("4", "7", "11"),
+    )
+    embed_cover = _render_jpeg(
+        raw_img,
+        work_dir / "cover_640.jpg",
+        max_dim=640,
+        max_bytes=MAX_EMBED_COVER_BYTES,
+        qscales=("2", "4", "6"),
+    )
+    return embed_cover or tg_thumb, tg_thumb
+
+
+def _tag_m4a(audio_path: Path, track: CsvTrack, cover_path: Path | None) -> int:
+    mp4 = MP4(str(audio_path))
+    mp4["\xa9nam"] = [track.title]
+    mp4["\xa9ART"] = [track.artists]
+    if track.album:
+        mp4["\xa9alb"] = [track.album]
+    if track.release_year:
+        mp4["\xa9day"] = [track.release_year]
+    if track.isrc:
+        mp4["----:com.apple.iTunes:ISRC"] = [
+            MP4FreeForm(track.isrc.encode("utf-8"), dataformat=AtomDataType.UTF8)
+        ]
+    if cover_path and cover_path.exists():
+        mp4["covr"] = [MP4Cover(cover_path.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
+    mp4.save()
+    return (
+        int(round(mp4.info.length))
+        if mp4.info and mp4.info.length
+        else max(1, round(track.duration_ms / 1000))
+    )
+
+
+def download_and_prepare(
+    job_id: int,
+    track: CsvTrack,
+    yt_url: str,
+    on_progress: Callable[[TransferProgress], None] | None = None,
+) -> PreparedMedia:
+    """Download highest-quality audio (preferring >=128k native AAC, else 256k AAC), remux +faststart, and tag HD art + ISRC."""
+    track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
+    work_dir = STAGING_ROOT / f"job_{job_id}" / track_hash
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    out_tmpl = str(work_dir / "audio.%(ext)s")
+    base_opts: dict[str, object] = {
+        "format": (
+            "bestaudio[ext=m4a][abr>=128]/bestaudio[acodec^=mp4a][abr>=128]/"
+            "bestaudio[ext=m4a][abr>=96]/bestaudio[acodec^=mp4a][abr>=96]/bestaudio/best"
+        ),
+        "outtmpl": out_tmpl,
+        "quiet": True,
+        "no_warnings": True,
+        "nocolor": True,
+        "noplaylist": True,
+        "retries": 4,
+        "fragment_retries": 4,
+        "socket_timeout": 20,
+    }
+    if on_progress is not None:
+        last_emit = [0.0]
+
+        def _yt_hook(d: dict[str, Any]) -> None:
+            st = d.get("status")
+            now = time.monotonic()
+            downloaded_b = int(d.get("downloaded_bytes") or 0)
+            total_b = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            if st == "downloading":
+                if now - last_emit[0] < 0.15 and downloaded_b < total_b:
+                    return
+                last_emit[0] = now
+                spd = d.get("speed")
+                eta = d.get("eta")
+                on_progress(
+                    TransferProgress(
+                        phase="download",
+                        done_bytes=downloaded_b,
+                        total_bytes=total_b,
+                        speed_bps=float(spd) if spd is not None else None,
+                        eta_sec=float(eta) if eta is not None else None,
+                    )
+                )
+            elif st == "finished":
+                last_emit[0] = now
+                final_b = total_b or downloaded_b
+                on_progress(
+                    TransferProgress(
+                        phase="process",
+                        done_bytes=final_b,
+                        total_bytes=final_b,
+                    )
+                )
+
+        base_opts["progress_hooks"] = [_yt_hook]
+    runtimes = detect_js_runtimes()
+    if runtimes:
+        base_opts["js_runtimes"] = runtimes
+
+    info: dict[str, Any] = {}
+    downloaded: Path | None = None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        work_dir.mkdir(parents=True, exist_ok=True)
+        attempt_opts = dict(base_opts)
+        if attempt > 0:
+            # Guard against transient .part / Windows AV handle issues on first attempt
+            for partial in work_dir.glob("*.part"):
+                partial.unlink(missing_ok=True)
+            attempt_opts["nopart"] = True
+        try:
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                info = ydl.extract_info(yt_url, download=True) or {}
+                downloaded = _resolve_downloaded_path(ydl, info, work_dir)
+                break
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.6)
+
+    if downloaded is None:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        clean_err = _strip_ansi(str(last_exc or "unknown error"))
+        raise RuntimeError(f"yt-dlp download failed: {clean_err}") from last_exc
+
+    if on_progress is not None:
+        dl_size = downloaded.stat().st_size if downloaded.exists() else 0
+        on_progress(TransferProgress(phase="process", done_bytes=dl_size, total_bytes=dl_size))
+
+    audio_m4a = work_dir / "track.m4a"
+    acodec = str(info.get("acodec") or "").lower()
+    is_aac = downloaded.suffix.lower() == ".m4a" or acodec.startswith("mp4a") or acodec == "aac"
+    audio_args = ["-c:a", "copy"] if is_aac else ["-c:a", "aac", "-b:a", "256k"]
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(downloaded),
+        "-vn",
+        *audio_args,
+        "-movflags",
+        "+faststart",
+        str(audio_m4a),
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            check=True,
+            timeout=90,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=_subprocess_flags(),
+        )
+    except Exception as exc:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise RuntimeError(f"ffmpeg container prep failed: {exc}") from exc
+
+    size_bytes = audio_m4a.stat().st_size
+    if size_bytes > MAX_UPLOAD_BYTES:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise RuntimeError(
+            f"Track size {size_bytes / (1024 * 1024):.1f} MB exceeds 48 MB Telegram Bot API guard"
+        )
+
+    embed_cover, thumb_path = _prepare_cover_art(track.album_image_url, work_dir)
+    duration_sec = _tag_m4a(audio_m4a, track, embed_cover)
+    final_size = audio_m4a.stat().st_size
+    if final_size > MAX_UPLOAD_BYTES:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise RuntimeError(
+            f"Tagged track size {final_size / (1024 * 1024):.1f} MB exceeds 48 MB Telegram Bot API guard"
+        )
+
+    return PreparedMedia(
+        audio_path=audio_m4a,
+        thumb_path=thumb_path,
+        duration_sec=duration_sec,
+        file_size_bytes=final_size,
+        work_dir=work_dir,
+    )
+
+
+def purge_all_staging() -> int:
+    """Remove all temporary files under ~/.melora/staging and return freed byte count."""
+    if not STAGING_ROOT.exists():
+        return 0
+    total = 0
+    for root, _, files in os.walk(STAGING_ROOT):
+        for fn in files:
+            try:
+                total += (Path(root) / fn).stat().st_size
+            except OSError:
+                pass
+    shutil.rmtree(STAGING_ROOT, ignore_errors=True)
+    return total

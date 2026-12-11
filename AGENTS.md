@@ -1,0 +1,43 @@
+# Melora v2.0 — Engineering & Production Codebase Rules
+
+These rules govern all changes across the **Melora v2.0** split-plane repository (`worker/` + `node/`). Both components share strict security, Telegram Bot API, and Cloudflare Workers Free Tier invariants.
+
+## 1. Split-Plane Architecture Invariants
+
+- **Strict Responsibility Split**:
+  - `worker/` (Cloudflare Workers + D1): Control plane ONLY. Handles Telegram webhooks, bot UI menus, zero-decompression Exportify ZIP central-directory inspection, D1 metadata/job queue state, and signed `/api/node/*` endpoints. **Never** run audio matching, `yt-dlp`, `ffmpeg`, media transcoding, or large file streaming inside the Worker.
+  - `node/` (Python 3.12+ Local Media Node): Heavy execution plane ONLY. Runs `ytmusicapi` + `rapidfuzz` matching, `yt-dlp` M4A download, `ffmpeg` 320x320 JPEG cover normalization, `mutagen` MP4 tagging, and Telegram Bot API media uploads (`#backend` indexing + 10-track Frontend bundles).
+- **Zero-Trust Credential Model**:
+  - `BOT_TOKEN`, `TG_WEBHOOK_SECRET`, `JWT_SECRET`, and `OWNER_ID` live strictly in Cloudflare Worker Secrets (`wrangler secret put`) — **never** in `wrangler.toml`, `node/config.json`, or source files.
+  - Local node Ed25519 private keys live strictly in the OS keyring (`melora-node-ed25519` via `keyring`); `BOT_TOKEN` and session JWTs live strictly in RAM (`SessionVault`) and are never written to disk or logged (`repr()` must redact secrets).
+  - Non-secret node config (`~/.melora/config.json`) stores only `worker_url`, `key_id`, and `hostname`.
+- **Single-Owner Authorization**:
+  - All Telegram updates (`message`, `callback_query`) must enforce `ctx.from?.id === Number(env.OWNER_ID)` in middleware before touching D1 state.
+  - Note: Owner must not enable Telegram's "Remain Anonymous" admin toggle in linked Frontend/Backend supergroups (`ctx.from.id` becomes `1087968824`).
+
+## 2. Cross-Plane Contract Rules (`worker/` <-> `node/`)
+
+- **Signed Request Canonical Format**:
+  - Every `/api/node/*` call must carry `X-Node-KeyId`, `X-Node-Timestamp`, `X-Node-Nonce`, and `X-Node-Signature` (Ed25519 over `${METHOD}\n${pathname}\n${ts}\n${nonce}\n${sha256_hex(body)}`).
+  - Keep `worker/src/auth/ed25519.ts` and `node/src/melora_node/auth.py` in lockstep whenever changing canonical headers, path/query signing, or nonce TTLs.
+  - On HTTP retries in `WorkerClient`, **always** regenerate `X-Node-Timestamp`, `X-Node-Nonce`, and `X-Node-Signature` per attempt — never reuse a nonce across retries because `auth_nonces` rejects replays.
+- **Canonical Identifiers**:
+  - `playlists.slug` is always lowercase filename (`<name>.csv`). Normalize slugs at API boundaries (`toLowerCase()` / `.lower()`).
+  - `tracks.spotify_uri` is the immutable primary key; `playlist_tracks` tracks `(playlist_slug, position)` 0-based order with `bundle_index = floor(position / 10)`.
+- **Telegram Bot API Hard Limits**:
+  - Downloads via `getFile` are capped at **20 MB** (enforce `<= 19 MB` guard on both `.zip` and `.csv` uploads).
+  - Audio uploads (`sendAudio`) are capped at **50 MB** (enforce `MAX_UPLOAD_BYTES = 48 MB` and `MAX_THUMB_BYTES = 195 KB`).
+  - Per-group message rate limit is **20 msg/min** (enforce `<= 19 req/min` dual sliding-window buckets for Frontend and Backend).
+  - Bot `deleteMessages` cannot delete messages **>= 48h old** (enforce `DELETE_WINDOW_SEC = 47 * 3600` buffer and fall back to Zero-Downtime Topic Rotation via `createForumTopic` -> publish -> `deleteForumTopic` -> `editForumTopic`).
+  - Inline keyboard `callback_data` must stay **<= 64 bytes** (store transient payloads in `ui_state` keyed by short random hex IDs).
+  - HTML messages must stay **<= 4096 chars** (escape all dynamic text via `esc()` / `html.escape()`; split multi-section changelogs strictly on safe boundaries).
+
+## 3. Code Quality & Change Verification
+
+- **Schema & API Sync**: Any change to `worker/migrations/` must update `worker/src/types.ts`, `worker/src/db/queries.ts`, and affected payloads in `node/src/melora_node/api_client.py` + `engine/runner.py`.
+- **Pre-Deploy Checks**:
+  - Run `npm run typecheck` in `worker/` before every `wrangler deploy`.
+  - Apply D1 migrations (`npm run db:migrate:local` then `npm run db:migrate:remote`) before deploying Worker code that depends on new columns/tables.
+  - Validate Python syntax/imports (`python -m compileall node/src`) after editing `node/`.
+- **No Unhandled Failures**:
+  - Wrap JSON parsing, external `fetch` calls (with `AbortSignal.timeout`), and Telegram API calls with explicit error handling and clean user/log feedback; never swallow silent failures on critical state transitions.

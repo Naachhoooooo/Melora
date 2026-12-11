@@ -1,0 +1,146 @@
+import { Context, InlineKeyboard } from "grammy";
+import { logWarn } from "../utils/log";
+
+export const DIVIDER = "──────────────────────";
+
+export function esc(text: string | number | null | undefined): string {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/** Format a consistent 2-tier Telegram HTML menu header with optional subtitle and spacer line. */
+export function menuHeader(
+  crumbs: string[],
+  subtitleHtml?: string,
+  trailingBlank = true
+): string[] {
+  const title = `<b>${crumbs.map(esc).join(" › ")}</b>`;
+  const lines = subtitleHtml ? [title, subtitleHtml] : [title];
+  if (trailingBlank) lines.push("");
+  return lines;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 MB";
+  const gb = 1024 * 1024 * 1024;
+  const mb = 1024 * 1024;
+  if (bytes >= gb) return `${(bytes / gb).toFixed(2)} GB`;
+  return `${Math.max(1, Math.round(bytes / mb))} MB`;
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0.00 MB";
+  const mb = 1024 * 1024;
+  if (bytes >= mb) return `${(bytes / mb).toFixed(2)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatRelativeAge(unixSec: number | null | undefined): string {
+  if (!unixSec) return "never";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) {
+    const h = Math.floor(diff / 3600);
+    const m = Math.floor((diff % 3600) / 60);
+    return `${h}h ${m}m ago`;
+  }
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+export function formatTimestamp(unixSec: number | null | undefined): string {
+  if (!unixSec) return "Never";
+  // Render IST (UTC+5:30) cleanly without relying on locale tables
+  const ist = new Date((unixSec + 19800) * 1000);
+  const y = ist.getUTCFullYear();
+  const mo = String(ist.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(ist.getUTCDate()).padStart(2, "0");
+  const h = String(ist.getUTCHours()).padStart(2, "0");
+  const mi = String(ist.getUTCMinutes()).padStart(2, "0");
+  return `${y}-${mo}-${d} ${h}:${mi} IST`;
+}
+
+export function renderProgressBar(done: number, total: number, width = 16): string {
+  const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
+  const filled = Math.round(ratio * width);
+  const pct = Math.round(ratio * 100);
+  return `${"▓".repeat(filled)}${"░".repeat(width - filled)} ${pct}%`;
+}
+
+export function truncateLabel(text: string, maxLen = 48): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+
+/**
+ * Strict Global Pagination Row:
+ * - Page 1 of N (N > 1): [ 1 / N ] [ Next ]
+ * - Middle page:         [ Prev ] [ P / N ] [ Next ]
+ * - Last page:           [ Prev ] [ N / N ]
+ * - Single page:         omitted completely
+ * Center badge triggers silent `noop` callback.
+ */
+export function appendPaginationRow(
+  kb: InlineKeyboard,
+  page: number,
+  totalPages: number,
+  prefix: string
+): void {
+  if (totalPages <= 1) return;
+  const p = Math.min(Math.max(1, page), totalPages);
+  if (p > 1) kb.text("Prev", `${prefix}:${p - 1}`);
+  kb.text(`${p} / ${totalPages}`, "noop");
+  if (p < totalPages) kb.text("Next", `${prefix}:${p + 1}`);
+  kb.row();
+}
+
+export async function ackSilent(ctx: Context): Promise<void> {
+  if (ctx.callbackQuery) {
+    await ctx.answerCallbackQuery().catch(() => {});
+  }
+}
+
+export async function ackToast(ctx: Context, text: string): Promise<void> {
+  if (ctx.callbackQuery) {
+    await ctx.answerCallbackQuery({ text, show_alert: false }).catch(() => {});
+  }
+}
+
+export async function ackAlert(ctx: Context, text: string): Promise<void> {
+  if (ctx.callbackQuery) {
+    await ctx.answerCallbackQuery({ text, show_alert: true }).catch(() => {});
+  }
+}
+
+export async function renderOrEdit(
+  ctx: Context,
+  html: string,
+  kb: InlineKeyboard
+): Promise<void> {
+  const opts = {
+    parse_mode: "HTML" as const,
+    reply_markup: kb,
+    link_preview_options: { is_disabled: true },
+  };
+  if (ctx.callbackQuery?.message) {
+    try {
+      await ctx.editMessageText(html, opts);
+      return;
+    } catch (err: unknown) {
+      const msg = String(err);
+      if (msg.includes("message is not modified")) return;
+      logWarn("telegram_edit_fallback", { reason: msg.slice(0, 160) });
+    }
+  }
+  await ctx.reply(html, opts);
+}

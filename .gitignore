@@ -1,0 +1,26 @@
+# Environment & Secrets
+.env
+.env.*
+.dev.vars
+*.pem
+*.key
+Backup.zip
+
+# Cloudflare / Wrangler
+worker/.wrangler/
+worker/node_modules/
+worker/dist/
+
+# Python / Local Node
+melora-node.exe
+node/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

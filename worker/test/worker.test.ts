@@ -1,0 +1,1043 @@
+/// <reference path="../node_modules/@cloudflare/vitest-plugin/types/cloudflare-test.d.ts" />
+import { env, exports } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { listZipCsvEntries, matchesWildcard, slugToDisplayName } from "../src/utils/zip";
+import { consumeUiState, getActiveIgnorePatterns, saveUiState, searchTracks } from "../src/db/queries";
+import { splitHtmlSafely } from "../src/api/node";
+import { menuHeader } from "../src/bot/ui";
+
+function buildMinimalZip(entries: string[]): ArrayBuffer {
+  const enc = new TextEncoder();
+  const cdChunks: Uint8Array[] = [];
+  let offset = 0;
+  const localChunks: Uint8Array[] = [];
+
+  for (const name of entries) {
+    const nameBytes = enc.encode(name);
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(26, nameBytes.length, true);
+    localHeader.set(nameBytes, 30);
+    localChunks.push(localHeader);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    cdChunks.push(cd);
+    offset += localHeader.length;
+  }
+
+  const cdSize = cdChunks.reduce((a, b) => a + b.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  const total = offset + cdSize + eocd.length;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const ch of [...localChunks, ...cdChunks, eocd]) {
+    out.set(ch, pos);
+    pos += ch.length;
+  }
+  return out.buffer;
+}
+
+async function createEd25519Identity(): Promise<{
+  keyId: string;
+  pubB64: string;
+  privateKey: CryptoKey;
+}> {
+  const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const rawPub = new Uint8Array((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer);
+  let bin = "";
+  for (const b of rawPub) bin += String.fromCharCode(b);
+  const pubB64 = btoa(bin);
+  const keyId = `ed25519_${crypto.randomUUID().slice(0, 8)}`;
+  return { keyId, pubB64, privateKey: kp.privateKey };
+}
+
+async function signHeaders(
+  keyId: string,
+  privateKey: CryptoKey,
+  method: string,
+  pathAndQuery: string,
+  bodyText = "",
+  tsOverride?: number,
+  nonceOverride?: string
+): Promise<Record<string, string>> {
+  const ts = String(tsOverride ?? Math.floor(Date.now() / 1000));
+  const nonce = nonceOverride ?? crypto.randomUUID().replace(/-/g, "");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bodyText));
+  const bodyHash = [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const canonical = `${method.toUpperCase()}\n${pathAndQuery}\n${ts}\n${nonce}\n${bodyHash}`;
+  const sig = new Uint8Array(
+    await crypto.subtle.sign("Ed25519", privateKey, new TextEncoder().encode(canonical))
+  );
+  let bin = "";
+  for (const b of sig) bin += String.fromCharCode(b);
+  return {
+    "X-Node-KeyId": keyId,
+    "X-Node-Timestamp": ts,
+    "X-Node-Nonce": nonce,
+    "X-Node-Signature": btoa(bin),
+  };
+}
+
+function mockTelegramFetch(zipBytes?: ArrayBuffer): { calls: { url: string; body: string }[] } {
+  const calls: { url: string; body: string }[] = [];
+  const origFetch = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith("https://api.telegram.org/file/") && zipBytes) {
+      calls.push({ url, body: "" });
+      return new Response(zipBytes, { status: 200 });
+    }
+    if (url.startsWith("https://api.telegram.org/")) {
+      const body = typeof init?.body === "string" ? init.body : "";
+      calls.push({ url, body });
+      if (url.includes("/getFile") && zipBytes) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { file_path: "docs/test.zip", file_size: zipBytes.byteLength } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 7000 + calls.length } }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    return origFetch(input, init);
+  });
+  return { calls };
+}
+
+describe("Melora Worker Production Suite", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM playlist_tracks"),
+      env.DB.prepare("DELETE FROM playlists"),
+      env.DB.prepare("DELETE FROM tracks"),
+      env.DB.prepare("DELETE FROM dead_letter"),
+      env.DB.prepare("DELETE FROM jobs"),
+      env.DB.prepare("DELETE FROM node_sessions"),
+      env.DB.prepare("DELETE FROM node_keys"),
+      env.DB.prepare("DELETE FROM auth_nonces"),
+      env.DB.prepare("DELETE FROM ui_state"),
+      env.DB.prepare(
+        "DELETE FROM settings WHERE key IN ('frontend_chat_id','frontend_title','backend_chat_id','backend_title','topic_backend','topic_ingest','topic_ops_logs','topic_dead_letter')"
+      ),
+    ]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("serves /health and enforces constant-time secret checks on /setup and /telegram/webhook", async () => {
+    const health = await exports.default.fetch("https://example.com/health");
+    expect(health.status).toBe(200);
+    expect(health.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(health.headers.get("Cache-Control")).toBe("no-store");
+    expect(health.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+    expect(health.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(await health.json()).toEqual({ ok: true });
+
+    const badSetup = await exports.default.fetch("https://example.com/setup", {
+      method: "POST",
+      headers: { "X-Setup-Secret": env.TG_WEBHOOK_SECRET },
+    });
+    expect(badSetup.status).toBe(401);
+
+    const badHook = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": "wrong" },
+      body: "{}",
+    });
+    expect(badHook.status).toBe(401);
+  });
+
+  it("ignores non-owner updates and handles owner /status and /find scoping", async () => {
+    const tg = mockTelegramFetch();
+
+    // Non-owner should be ignored with 0 Telegram API calls
+    const intruder = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1700000000,
+          chat: { id: 555, type: "private" },
+          from: { id: 555, is_bot: false, first_name: "Intruder" },
+          text: "/status",
+        },
+      }),
+    });
+    expect(intruder.status).toBe(200);
+    expect(tg.calls.length).toBe(0);
+
+    // Owner /status in DM should render status card
+    const ownerRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: 1700000001,
+          chat: { id: Number(env.OWNER_ID), type: "private" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "/status",
+          entities: [{ offset: 0, length: 7, type: "bot_command" }],
+        },
+      }),
+    });
+    expect(ownerRes.status).toBe(200);
+    expect(
+      tg.calls.some(
+        (c) =>
+          c.url.endsWith("/sendMessage") &&
+          c.body.includes("<b>Melora Dashboard</b>") &&
+          c.body.includes("<b>Cloudflare Worker</b> · <code>● Online</code>")
+      )
+    ).toBe(true);
+    expect(menuHeader(["Melora Server", "Keys & <Auth>"], "<i>Sub</i>")).toEqual([
+      "<b>Melora Server › Keys &amp; &lt;Auth&gt;</b>",
+      "<i>Sub</i>",
+      "",
+    ]);
+  });
+
+  it("parses Exportify ZIP central directory without decompression", () => {
+    const zip = buildMinimalZip([
+      "playlists/",
+      "playlists/Chill_Vibes.csv",
+      "__MACOSX/playlists/._Chill_Vibes.csv",
+      ".DS_Store",
+      "liked_songs.csv",
+      "Playlists/chill_vibes.csv",
+      "Workout.CSV",
+    ]);
+    expect(listZipCsvEntries(zip)).toEqual(["Chill_Vibes.csv", "liked_songs.csv", "Workout.CSV"]);
+    expect(matchesWildcard("daily_mix_1.csv", "daily_mix_*.csv")).toBe(true);
+    expect(matchesWildcard("chill_vibes.csv", "daily_mix_*.csv")).toBe(false);
+    expect(slugToDisplayName("quran_malayalam_.csv")).toBe("Quran Malayalam");
+    expect(slugToDisplayName("mishary_al-afasy.csv")).toBe("Mishary Al Afasy");
+  });
+
+  it("ships built-in Exportify defaults matching real bulk archive library files", async () => {
+    const patterns = await getActiveIgnorePatterns(env.DB);
+    const matchesAny = (name: string) => patterns.some((p) => matchesWildcard(name, p));
+
+    expect(matchesAny("liked.csv")).toBe(true);
+    expect(matchesAny("liked_songs.csv")).toBe(true);
+    expect(matchesAny("saved_albums.csv")).toBe(true);
+    expect(matchesAny("daylist_friday_evening.csv")).toBe(true);
+    expect(matchesAny("on_repeat.csv")).toBe(true);
+    expect(matchesAny("repeat_rewind.csv")).toBe(true);
+    expect(matchesAny("your_top_songs_2025.csv")).toBe(true);
+
+    expect(matchesAny("liminal.csv")).toBe(false);
+    expect(matchesAny("indexed.csv")).toBe(false);
+    expect(matchesAny("my_shazam_tracks.csv")).toBe(false);
+    expect(matchesAny("quran_malayalam_.csv")).toBe(false);
+  });
+
+  it("verifies Ed25519 signature before storing nonces, binds query strings, and rejects replays", async () => {
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    await env.DB.prepare(
+      "INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'test', 1)"
+    )
+      .bind(keyId, pubB64)
+      .run();
+
+    // Forged signature must fail 401 WITHOUT inserting into auth_nonces
+    const badHeaders = await signHeaders(
+      keyId,
+      privateKey,
+      "GET",
+      "/api/node/session/poll?session_id=ses_1"
+    );
+    badHeaders["X-Node-Signature"] = btoa("x".repeat(64));
+    const forged = await exports.default.fetch(
+      "https://example.com/api/node/session/poll?session_id=ses_1",
+      { headers: badHeaders }
+    );
+    expect(forged.status).toBe(401);
+    const noncesAfterForge = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM auth_nonces").first<{
+      cnt: number;
+    }>();
+    expect(noncesAfterForge?.cnt).toBe(0);
+
+    // Valid signature bound to ?session_id=ses_1 fails if query is altered
+    const queryHeaders = await signHeaders(
+      keyId,
+      privateKey,
+      "GET",
+      "/api/node/session/poll?session_id=ses_1"
+    );
+    const tampered = await exports.default.fetch(
+      "https://example.com/api/node/session/poll?session_id=ses_2",
+      { headers: queryHeaders }
+    );
+    expect(tampered.status).toBe(401);
+
+    // Valid request with matching query succeeds (404 because ses_1 doesn't exist), and replay fails 401
+    const okHeaders = await signHeaders(
+      keyId,
+      privateKey,
+      "GET",
+      "/api/node/session/poll?session_id=ses_1"
+    );
+    const first = await exports.default.fetch(
+      "https://example.com/api/node/session/poll?session_id=ses_1",
+      { headers: okHeaders }
+    );
+    expect(first.status).toBe(404);
+
+    const replay = await exports.default.fetch(
+      "https://example.com/api/node/session/poll?session_id=ses_1",
+      { headers: okHeaders }
+    );
+    expect(replay.status).toBe(401);
+  });
+
+  it("handles session unlock, expiry guard, FTS5 search, state metadata, and dead-letter dedup", async () => {
+    const tg = mockTelegramFetch();
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-1002', 1)"),
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '12', 1)"),
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('topic_dead_letter', '13', 1)"),
+    ]);
+
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    await env.DB.prepare(
+      "INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'dev-pc', 1)"
+    )
+      .bind(keyId, pubB64)
+      .run();
+
+    const reqBody = JSON.stringify({ hostname: "my-pc", mode: "drain" });
+    const reqHeaders = await signHeaders(
+      keyId,
+      privateKey,
+      "POST",
+      "/api/node/session/request",
+      reqBody
+    );
+    const reqRes = await exports.default.fetch("https://example.com/api/node/session/request", {
+      method: "POST",
+      headers: { ...reqHeaders, "Content-Type": "application/json" },
+      body: reqBody,
+    });
+    expect(reqRes.status).toBe(200);
+    const { session_id } = (await reqRes.json()) as { session_id: string };
+
+    // Approve session in D1
+    await env.DB.prepare("UPDATE node_sessions SET status = 'approved' WHERE session_id = ?")
+      .bind(session_id)
+      .run();
+
+    const pollHeaders = await signHeaders(
+      keyId,
+      privateKey,
+      "GET",
+      `/api/node/session/poll?session_id=${session_id}`
+    );
+    const pollRes = await exports.default.fetch(
+      `https://example.com/api/node/session/poll?session_id=${session_id}`,
+      { headers: pollHeaders }
+    );
+    expect(pollRes.status).toBe(200);
+    const pollData = (await pollRes.json()) as {
+      status: string;
+      session_jwt: string;
+      bot_token: string;
+    };
+    expect(pollData.status).toBe("approved");
+    expect(pollData.bot_token).toBe(env.BOT_TOKEN);
+
+    // Second /session/poll on already-claimed session must be rejected with 409 and never return tokens
+    const poll2Headers = await signHeaders(
+      keyId,
+      privateKey,
+      "GET",
+      `/api/node/session/poll?session_id=${session_id}`
+    );
+    const poll2Res = await exports.default.fetch(
+      `https://example.com/api/node/session/poll?session_id=${session_id}`,
+      { headers: poll2Headers }
+    );
+    expect(poll2Res.status).toBe(409);
+    const poll2Data = (await poll2Res.json()) as { error?: string; bot_token?: string };
+    expect(poll2Data.bot_token).toBeUndefined();
+
+    // Commit track and verify FTS5 + state/playlist returns isrc & duration_ms
+    const commitTracksBody = JSON.stringify({
+      tracks: [
+        {
+          spotify_uri: "spotify:track:abc123",
+          isrc: "USRC9900001",
+          title: "Big Dawgs",
+          artists: "Hanumankind, Kalmi",
+          album: "Big Dawgs",
+          duration_ms: 190000,
+          yt_video_id: "hOHKltAiKXQ",
+          backend_file_id: "FILE_ID_1",
+          backend_msg_id: 101,
+          file_size_bytes: 3400000,
+          match_source: "isrc",
+        },
+      ],
+    });
+    const ctHeaders = await signHeaders(
+      keyId,
+      privateKey,
+      "POST",
+      "/api/node/commit/tracks",
+      commitTracksBody
+    );
+    const ctRes = await exports.default.fetch("https://example.com/api/node/commit/tracks", {
+      method: "POST",
+      headers: {
+        ...ctHeaders,
+        Authorization: `Bearer ${pollData.session_jwt}`,
+        "Content-Type": "application/json",
+      },
+      body: commitTracksBody,
+    });
+    expect(ctRes.status).toBe(200);
+
+    // Verify FTS5 prefix search works for partial artist, title, and ISRC
+    const ftsHit = await searchTracks(env.DB, "hanuman", 1, 5);
+    expect(ftsHit.total).toBe(1);
+    expect(ftsHit.rows[0]?.spotify_uri).toBe("spotify:track:abc123");
+
+    const isrcHit = await searchTracks(env.DB, "USRC9900001", 1, 5);
+    expect(isrcHit.total).toBe(1);
+
+    // Dead-letter deduplication
+    const dlBody = JSON.stringify({
+      playlist_slug: "gym.csv",
+      playlist_name: "Gym",
+      spotify_uri: "spotify:track:missing1",
+      title: "Rare Track",
+      artists: "Artist X",
+      isrc: null,
+      duration_ms: 210000,
+      reason: "Below threshold",
+    });
+    const dlH1 = await signHeaders(keyId, privateKey, "POST", "/api/node/dead-letter", dlBody);
+    const dl1 = (await (
+      await exports.default.fetch("https://example.com/api/node/dead-letter", {
+        method: "POST",
+        headers: { ...dlH1, Authorization: `Bearer ${pollData.session_jwt}` },
+        body: dlBody,
+      })
+    ).json()) as { dead_letter_id: number };
+
+    const dlH2 = await signHeaders(keyId, privateKey, "POST", "/api/node/dead-letter", dlBody);
+    const dl2 = (await (
+      await exports.default.fetch("https://example.com/api/node/dead-letter", {
+        method: "POST",
+        headers: { ...dlH2, Authorization: `Bearer ${pollData.session_jwt}` },
+        body: dlBody,
+      })
+    ).json()) as { dead_letter_id: number; deduplicated?: boolean };
+    expect(dl2.dead_letter_id).toBe(dl1.dead_letter_id);
+    expect(dl2.deduplicated).toBe(true);
+
+    // Dead-letter notification to Backend #dead-letter must notify normally (not silent)
+    const dlMsg = tg.calls
+      .filter((c) => c.url.includes("/sendMessage"))
+      .map((c) => JSON.parse(c.body) as Record<string, unknown>)
+      .find((b) => b.message_thread_id === 13);
+    expect(dlMsg).toBeDefined();
+    expect(String(dlMsg?.text ?? "")).toContain("Match Failed");
+    expect(dlMsg?.disable_notification).toBeUndefined();
+
+    // Commit playlist with notify=true sends Backend #ops-logs completion notification
+    const cpBody = JSON.stringify({
+      slug: "gym.csv",
+      display_name: "Gym",
+      frontend_thread_id: 55,
+      status: "active",
+      total_size_bytes: 3400000,
+      notify: true,
+      stats: { cached: 0, uploaded: 1, removed: 0, failed: 0 },
+      tracks: [
+        {
+          position: 0,
+          spotify_uri: "spotify:track:abc123",
+          frontend_msg_id: 301,
+          bundle_index: 0,
+          posted_at: 1700000000,
+        },
+      ],
+    });
+    const cpH = await signHeaders(keyId, privateKey, "POST", "/api/node/commit/playlist", cpBody);
+    const cpRes = await exports.default.fetch("https://example.com/api/node/commit/playlist", {
+      method: "POST",
+      headers: { ...cpH, Authorization: `Bearer ${pollData.session_jwt}` },
+      body: cpBody,
+    });
+    expect(cpRes.status).toBe(200);
+    const plMsg = tg.calls
+      .filter((c) => c.url.includes("/sendMessage"))
+      .map((c) => JSON.parse(c.body) as Record<string, unknown>)
+      .find((b) => b.message_thread_id === 12);
+    expect(plMsg).toBeDefined();
+    expect(String(plMsg?.text ?? "")).toContain("Playlist Complete");
+    expect(String(plMsg?.text ?? "")).toContain("Gym");
+    expect(String(plMsg?.text ?? "")).toContain("Uploaded: 1");
+    expect(plMsg?.disable_notification).toBeUndefined();
+
+    // Verify /state/playlist returns isrc & duration_ms
+    const spBody = JSON.stringify({ slug: "gym.csv", uris: ["spotify:track:abc123"] });
+    const spH = await signHeaders(keyId, privateKey, "POST", "/api/node/state/playlist", spBody);
+    const spRes = await exports.default.fetch("https://example.com/api/node/state/playlist", {
+      method: "POST",
+      headers: { ...spH, Authorization: `Bearer ${pollData.session_jwt}` },
+      body: spBody,
+    });
+    const spJson = (await spRes.json()) as {
+      cached_tracks: Record<string, { isrc: string | null; duration_ms: number }>;
+    };
+    expect(spJson.cached_tracks["spotify:track:abc123"]?.isrc).toBe("USRC9900001");
+    expect(spJson.cached_tracks["spotify:track:abc123"]?.duration_ms).toBe(190000);
+
+    // Committing a previously dead-lettered track via /commit/tracks must auto-resolve it
+    const resolveTrackBody = JSON.stringify({
+      tracks: [
+        {
+          spotify_uri: "spotify:track:missing1",
+          isrc: null,
+          title: "Rare Track",
+          artists: "Artist X",
+          album: null,
+          duration_ms: 210000,
+          yt_video_id: "vid_rare1",
+          backend_file_id: "FILE_RARE_1",
+          backend_msg_id: 202,
+          file_size_bytes: 2400000,
+          match_source: "fuzzy",
+        },
+      ],
+    });
+    const rtHeaders = await signHeaders(keyId, privateKey, "POST", "/api/node/commit/tracks", resolveTrackBody);
+    const rtRes = await exports.default.fetch("https://example.com/api/node/commit/tracks", {
+      method: "POST",
+      headers: {
+        ...rtHeaders,
+        Authorization: `Bearer ${pollData.session_jwt}`,
+        "Content-Type": "application/json",
+      },
+      body: resolveTrackBody,
+    });
+    expect(rtRes.status).toBe(200);
+    const dlStatusAfterCommit = await env.DB.prepare("SELECT status FROM dead_letter WHERE id = ?")
+      .bind(dl1.dead_letter_id)
+      .first<{ status: string }>();
+    expect(dlStatusAfterCommit?.status).toBe("resolved");
+
+    // Verify expired session poll returns expired instead of leaking BOT_TOKEN
+    await env.DB.prepare("UPDATE node_sessions SET expires_at = 1 WHERE session_id = ?")
+      .bind(session_id)
+      .run();
+    const expHeaders = await signHeaders(
+      keyId,
+      privateKey,
+      "GET",
+      `/api/node/session/poll?session_id=${session_id}`
+    );
+    const expRes = await exports.default.fetch(
+      `https://example.com/api/node/session/poll?session_id=${session_id}`,
+      { headers: expHeaders }
+    );
+    const expJson = (await expRes.json()) as { status: string; bot_token?: string };
+    expect(expJson.status).toBe("expired");
+    expect(expJson.bot_token).toBeUndefined();
+  });
+
+  it("consumes ui_state atomically and splits oversized blockquotes safely", async () => {
+    await saveUiState(env.DB, "pk_test1", "picker", { ok: true }, 60);
+    const first = await consumeUiState<{ ok: boolean }>(env.DB, "pk_test1");
+    const second = await consumeUiState<{ ok: boolean }>(env.DB, "pk_test1");
+    expect(first).toEqual({ ok: true });
+    expect(second).toBeNull();
+
+    const longBlock =
+      "<b>Gym</b> · <code>+80</code>\n<blockquote expandable>" +
+      Array.from({ length: 80 }, (_, i) => `+ Track ${i} — Artist Name Very Long Line`).join("\n") +
+      "</blockquote>";
+    const chunks = splitHtmlSafely(longBlock, 900);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) {
+      expect(c.length).toBeLessThanOrEqual(900);
+      expect(c.includes("<blockquote expandable>")).toBe(true);
+      expect(c.includes("</blockquote>")).toBe(true);
+    }
+  });
+
+  it("blocks /find in Frontend, deduplicates rebuilds, and delivers graceful SHUTDOWN on srv:kill", async () => {
+    const tg = mockTelegramFetch();
+    const now = Math.floor(Date.now() / 1000);
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ingest', '42', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'gym.csv', 'Gym', 99, 'active', 12, 1000)"
+      ),
+    ]);
+
+    // 1. /find in Frontend must delete command message & warn in DM without posting to Frontend
+    const findFe = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 20,
+        message: {
+          message_id: 500,
+          date: now,
+          chat: { id: -100111, type: "supergroup", title: "FE" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "/find dawgs",
+          entities: [{ offset: 0, length: 5, type: "bot_command" }],
+        },
+      }),
+    });
+    expect(findFe.status).toBe(200);
+    expect(tg.calls.some((c) => c.url.endsWith("/deleteMessage"))).toBe(true);
+    expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes(env.OWNER_ID))).toBe(true);
+
+    // 2. Soft rebuild double-tap must create only 1 job
+    for (const updId of [21, 22]) {
+      await exports.default.fetch("https://example.com/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+        },
+        body: JSON.stringify({
+          update_id: updId,
+          callback_query: {
+            id: `cb_${updId}`,
+            from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+            chat_instance: "inst",
+            data: "pl:src:1:1",
+            message: {
+              message_id: 600,
+              date: now,
+              chat: { id: Number(env.OWNER_ID), type: "private" },
+            },
+          },
+        }),
+      });
+    }
+    const jobsCnt = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM jobs").first<{ cnt: number }>();
+    expect(jobsCnt?.cnt).toBe(1);
+
+    // 3. srv:kill sets pending_cmd='SHUTDOWN' while leaving status='approved' so next heartbeat receives SHUTDOWN
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'lap', ?)"
+      ).bind(keyId, pubB64, now),
+      env.DB.prepare(
+        "INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_k', ?, 'lap', '1.1.1.1', 'watch', 'approved', ?, ?)"
+      ).bind(keyId, now + 3600, now),
+    ]);
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_k");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_k", {
+        headers: pollH,
+      })
+    ).json()) as { session_jwt: string };
+
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 23,
+        callback_query: {
+          id: "cb_23",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          chat_instance: "inst",
+          data: "srv:kill:ses_k",
+          message: {
+            message_id: 601,
+            date: now,
+            chat: { id: Number(env.OWNER_ID), type: "private" },
+          },
+        },
+      }),
+    });
+
+    const hbH = await signHeaders(keyId, privateKey, "POST", "/api/node/heartbeat", "{}");
+    const hbRes = await exports.default.fetch("https://example.com/api/node/heartbeat", {
+      method: "POST",
+      headers: { ...hbH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(hbRes.status).toBe(200);
+    expect(await hbRes.json()).toEqual({ ok: true, command: "SHUTDOWN" });
+
+    // 4. srv:rk shows confirmation without revoking; srv:rkc performs revocation
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 24,
+        callback_query: {
+          id: "cb_24",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          chat_instance: "inst",
+          data: `srv:rk:${keyId}:1`,
+          message: {
+            message_id: 602,
+            date: now,
+            chat: { id: Number(env.OWNER_ID), type: "private" },
+          },
+        },
+      }),
+    });
+    const stillActive = await env.DB.prepare("SELECT revoked_at FROM node_keys WHERE key_id = ?")
+      .bind(keyId)
+      .first<{ revoked_at: number | null }>();
+    expect(stillActive?.revoked_at).toBeNull();
+
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 25,
+        callback_query: {
+          id: "cb_25",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          chat_instance: "inst",
+          data: `srv:rkc:${keyId}`,
+          message: {
+            message_id: 602,
+            date: now,
+            chat: { id: Number(env.OWNER_ID), type: "private" },
+          },
+        },
+      }),
+    });
+    const afterConfirm = await env.DB.prepare("SELECT revoked_at FROM node_keys WHERE key_id = ?")
+      .bind(keyId)
+      .first<{ revoked_at: number | null }>();
+    expect(afterConfirm?.revoked_at).not.toBeNull();
+  });
+
+  it("auto-approves trusted keys for 7 days of activity and expires after 7d inactivity", async () => {
+    const tg = mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      "INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'trusted-lap', ?)"
+    )
+      .bind(keyId, pubB64, now)
+      .run();
+
+    // 1. First request prompts DM approval
+    const req1Body = JSON.stringify({ hostname: "lap", mode: "drain" });
+    const req1H = await signHeaders(keyId, privateKey, "POST", "/api/node/session/request", req1Body);
+    const req1Res = await exports.default.fetch("https://example.com/api/node/session/request", {
+      method: "POST",
+      headers: { ...req1H, "Content-Type": "application/json" },
+      body: req1Body,
+    });
+    const req1Json = (await req1Res.json()) as { session_id: string; status: string };
+    expect(req1Json.status).toBe("pending");
+    expect(tg.calls.filter((c) => c.url.endsWith("/sendMessage")).length).toBe(1);
+
+    // 2. Owner taps Approve -> grants 7-day sliding trust
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 40,
+        callback_query: {
+          id: "cb_40",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          chat_instance: "inst",
+          data: `srv:app:${req1Json.session_id}`,
+          message: {
+            message_id: 700,
+            date: now,
+            chat: { id: Number(env.OWNER_ID), type: "private" },
+          },
+        },
+      }),
+    });
+
+    const trustedRow = await env.DB.prepare("SELECT trusted_until FROM node_keys WHERE key_id = ?")
+      .bind(keyId)
+      .first<{ trusted_until: number | null }>();
+    expect(trustedRow?.trusted_until).toBeGreaterThan(now + 6 * 86400);
+
+    // 3. Subsequent request within 7 days auto-approves with zero DM prompt
+    const req2H = await signHeaders(keyId, privateKey, "POST", "/api/node/session/request", req1Body);
+    const req2Res = await exports.default.fetch("https://example.com/api/node/session/request", {
+      method: "POST",
+      headers: { ...req2H, "Content-Type": "application/json" },
+      body: req1Body,
+    });
+    const req2Json = (await req2Res.json()) as { session_id: string; status: string };
+    expect(req2Json.status).toBe("approved");
+    expect(tg.calls.filter((c) => c.url.endsWith("/sendMessage")).length).toBe(1);
+
+    // 4. After 7d inactivity (trusted_until in the past), next request requires approval again
+    await env.DB.prepare("UPDATE node_keys SET trusted_until = ? WHERE key_id = ?")
+      .bind(now - 10, keyId)
+      .run();
+    const req3H = await signHeaders(keyId, privateKey, "POST", "/api/node/session/request", req1Body);
+    const req3Res = await exports.default.fetch("https://example.com/api/node/session/request", {
+      method: "POST",
+      headers: { ...req3H, "Content-Type": "application/json" },
+      body: req1Body,
+    });
+    const req3Json = (await req3Res.json()) as { session_id: string; status: string };
+    expect(req3Json.status).toBe("pending");
+    expect(tg.calls.filter((c) => c.url.endsWith("/sendMessage")).length).toBe(2);
+  });
+
+  it("queues in-place replacement when replying with a YouTube URL to a #backend track", async () => {
+    const tg = mockTelegramFetch();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'gym.csv', 'Gym', 99, 'active', 1, 1000)"
+      ),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, isrc, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:be1', NULL, 'Wrong Remix', 'Artist', 180000, 'OLD_FID', 555, 1000, 'fuzzy', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('gym.csv', 0, 'spotify:track:be1', 801, 0, ?)"
+      ).bind(now),
+    ]);
+
+    const res = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 60,
+        message: {
+          message_id: 556,
+          date: now,
+          chat: { id: -100222, type: "supergroup", title: "Backend" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+          reply_to_message: {
+            message_id: 555,
+            date: now - 10,
+            chat: { id: -100222, type: "supergroup", title: "Backend" },
+          },
+        },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const job = await env.DB.prepare("SELECT type, payload_json FROM jobs ORDER BY id DESC LIMIT 1").first<{
+      type: string;
+      payload_json: string;
+    }>();
+    expect(job?.type).toBe("override");
+    const payload = JSON.parse(job!.payload_json) as {
+      dead_letter_id: number | null;
+      old_backend_msg_id: number;
+      affected_slugs: string[];
+      override_url: string;
+    };
+    expect(payload.dead_letter_id).toBeNull();
+    expect(payload.old_backend_msg_id).toBe(555);
+    expect(payload.affected_slugs).toEqual(["gym.csv"]);
+    expect(payload.override_url).toBe("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+    expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes("Track Replace Queued"))).toBe(true);
+  });
+
+  it("serves interactive archive menu in DM when uploaded in bot, and Moved to #ingest notice when uploaded in another group", async () => {
+    const zip = buildMinimalZip(["liked.csv", "liminal.csv", "alpha_frequency.csv"]);
+    const tg = mockTelegramFetch(zip);
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ingest', '42', ?)").bind(now),
+    ]);
+
+    // 1. Upload in bot DM -> archives document in #ingest AND serves picker directly in DM
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 70,
+        message: {
+          message_id: 801,
+          date: now,
+          chat: { id: Number(env.OWNER_ID), type: "private" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          document: {
+            file_id: "ZIP_DM_1",
+            file_name: "Spotify_Playlists(1).zip",
+            file_size: 2453667,
+          },
+        },
+      }),
+    });
+
+    const dmSendCalls = tg.calls.filter(
+      (c) => c.url.endsWith("/sendMessage") && c.body.includes(env.OWNER_ID)
+    );
+    const ingestDocCalls = tg.calls.filter((c) => c.url.endsWith("/sendDocument"));
+    expect(ingestDocCalls.length).toBe(1);
+    expect(ingestDocCalls[0]!.body).toContain('"disable_notification":true');
+    expect(dmSendCalls.length).toBe(1);
+    expect(dmSendCalls[0]!.body).toContain("<b>Melora Archive</b>");
+    expect(dmSendCalls[0]!.body).toContain("<b>File Name:</b> <code>Spotify_Playlists(1).zip</code>");
+    expect(dmSendCalls[0]!.body).toContain("<b>No of Playlists:</b> <code>3</code>");
+    expect(dmSendCalls[0]!.body).toContain("<b>Pre Excluded:</b> <code>1</code>");
+    expect(dmSendCalls[0]!.body).toContain("<b>Currently Excluded:</b> <code>1</code>");
+    expect(dmSendCalls[0]!.body).not.toContain("Moved to #ingest");
+
+    // 2. Upload in Frontend -> moves doc to #ingest, puts picker in #ingest, and notifies DM with File Name & File Size
+    tg.calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 71,
+        message: {
+          message_id: 802,
+          date: now,
+          chat: { id: -100111, type: "supergroup", title: "FE" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          document: {
+            file_id: "ZIP_FE_1",
+            file_name: "Spotify_Playlists(1).zip",
+            file_size: 2453667,
+          },
+        },
+      }),
+    });
+
+    const feDmCalls = tg.calls.filter(
+      (c) => c.url.endsWith("/sendMessage") && c.body.includes(env.OWNER_ID)
+    );
+    const ingestCalls = tg.calls.filter(
+      (c) => c.url.endsWith("/sendMessage") && c.body.includes("-100222")
+    );
+    expect(feDmCalls.length).toBe(1);
+    expect(feDmCalls[0]!.body).toContain("<b>Melora Archive › Moved to #ingest</b>");
+    expect(feDmCalls[0]!.body).toContain("<b>File Name:</b> <code>Spotify_Playlists(1).zip</code>");
+    expect(feDmCalls[0]!.body).toContain("<b>File Size:</b> <code>2.34 MB</code>");
+    expect(ingestCalls.length).toBe(1);
+    expect(ingestCalls[0]!.body).toContain("<b>Melora Archive</b>");
+  });
+
+  it("renders Queued, Running track, and ETA without (1 of N) on heartbeat progress card", async () => {
+    const tg = mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'lap', ?)"
+      ).bind(keyId, pubB64, now),
+      env.DB.prepare(
+        "INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_hb', ?, 'lap', '1.1.1.1', 'drain', 'approved', ?, ?)"
+      ).bind(keyId, now + 3600, now),
+      env.DB.prepare(
+        "INSERT INTO jobs (id, type, status, ingest_msg_id, payload_json, created_at, updated_at) VALUES (5, 'sync', 'running', 901, '{\"card_chat_id\":999}', ?, ?)"
+      ).bind(now, now),
+    ]);
+
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_hb");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_hb", {
+        headers: pollH,
+      })
+    ).json()) as { session_jwt: string };
+
+    const hbBody = JSON.stringify({
+      job_id: 5,
+      progress: {
+        playlist: "Alpha Frequency",
+        playlist_idx: 1,
+        playlist_total: 6,
+        queued_playlists: 5,
+        stage: "Uploading to #backend",
+        track: "Options — Hanumankind",
+        eta_label: "~14m 20s",
+        done: 62,
+        total: 286,
+        cached: 0,
+        uploaded: 62,
+        removed: 0,
+        failed: 0,
+        paused: false,
+      },
+    });
+    const hbH = await signHeaders(keyId, privateKey, "POST", "/api/node/heartbeat", hbBody);
+    const res = await exports.default.fetch("https://example.com/api/node/heartbeat", {
+      method: "POST",
+      headers: { ...hbH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: hbBody,
+    });
+    expect(res.status).toBe(200);
+    const editCall = tg.calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(editCall).toBeDefined();
+    expect(editCall!.body).toContain("<b>Playlist</b> · <code>Alpha Frequency</code>");
+    expect(editCall!.body).not.toContain("(1 of 6)");
+    expect(editCall!.body).toContain("<b>Queued</b> · <code>5 playlists</code>");
+    expect(editCall!.body).toContain("<b>Running</b> · <code>Options — Hanumankind</code>");
+    expect(editCall!.body).toContain("<b>ETA</b> · <code>~14m 20s</code>");
+  });
+});

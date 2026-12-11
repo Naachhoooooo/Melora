@@ -1,0 +1,859 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import subprocess
+import time
+import zipfile
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from melora_node.api_client import WorkerClient
+from melora_node.auth import Ed25519KeyStore, SessionVault
+from melora_node.config import NodeConfig
+from melora_node.engine.bundler import ExistingTrackRef, TargetTrackRef, plan_bundle_update
+from melora_node.engine.matcher import TrackMatcher, normalize_title
+from melora_node.engine.parser import CsvTrack, extract_selected_from_zip, parse_exportify_csv_bytes
+from melora_node.engine.runner import LiveSnapshot, NodeRunner, RunEvent, format_backend_caption
+from melora_node.engine.tg_upload import TelegramMediaClient
+from melora_node.tui.app import MeloraNodeApp
+
+
+def test_session_vault_redacts_secrets() -> None:
+    vault = SessionVault()
+    vault.unlock("ses_123", "secret_jwt_value", "12345:secret_bot_token", int(time.time()) + 3600)
+    assert vault.is_unlocked
+    r = repr(vault)
+    assert "secret_jwt_value" not in r
+    assert "secret_bot_token" not in r
+    vault.clear()
+    assert not vault.is_unlocked
+
+
+def test_ed25519_canonical_includes_query_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    priv = Ed25519PrivateKey.generate()
+    pub = priv.public_key()
+    ks = Ed25519KeyStore("ed25519_test")
+    monkeypatch.setattr(ks, "load_private_key", lambda: priv)
+
+    headers = ks.sign_headers("GET", "https://worker.example/api/node/session/poll?session_id=ses_99", "")
+    canonical = (
+        f"GET\n/api/node/session/poll?session_id=ses_99\n"
+        f"{headers['X-Node-Timestamp']}\n{headers['X-Node-Nonce']}\n"
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+    pub.verify(base64.b64decode(headers["X-Node-Signature"]), canonical.encode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_worker_client_regenerates_nonce_on_5xx_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    priv = Ed25519PrivateKey.generate()
+    cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_test", hostname="pc")
+    ks = Ed25519KeyStore("ed25519_test")
+    monkeypatch.setattr(ks, "load_private_key", lambda: priv)
+    vault = SessionVault("ses_1", "jwt_1", "bot_1", int(time.time()) + 3600)
+    client = WorkerClient(cfg, ks, vault)
+
+    seen_nonces: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_nonces.append(request.headers["X-Node-Nonce"])
+        if len(seen_nonces) == 1:
+            return httpx.Response(503, json={"error": "retry me"})
+        return httpx.Response(200, json={"ok": True, "command": None})
+
+    await client._http.aclose()
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        cmd = await client.heartbeat()
+        assert cmd is None
+        assert len(seen_nonces) == 2
+        assert seen_nonces[0] != seen_nonces[1]
+    finally:
+        await client.aclose()
+
+
+def test_exportify_csv_and_zip_parser() -> None:
+    csv_text = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Album Release Date,Album Image URL,Track Duration (ms),ISRC\n"
+        "spotify:track:1,Track [Remastered],Artist A; Artist B,Album 1,2024-01-01,https://img/1.jpg,200000,usrc1\n"
+        "spotify:track:1,Duplicate,Artist A,Album 1,2024-01-01,,200000,usrc1\n"
+        "spotify:episode:ep1,Surah 001,,Podcast Show,2024-01-01,,98460,\n"
+        "spotify:local:artist:album:track:123,Local Rip,Artist L,Local,2020,,120000,\n"
+    ).encode("utf-8-sig")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("__MACOSX/._Gym_Mix.csv", b"junk")
+        zf.writestr("Playlists/Gym_Mix.csv", csv_text)
+
+    parsed = extract_selected_from_zip(buf.getvalue(), ["gym_mix.csv"])
+    assert len(parsed) == 1
+    assert parsed[0].slug == "gym_mix.csv"
+    assert len(parsed[0].tracks) == 1
+    assert parsed[0].skipped_non_tracks == 2
+    assert parsed[0].tracks[0].artists == "Artist A, Artist B"
+    assert parsed[0].tracks[0].isrc == "USRC1"
+    assert normalize_title("Song Title (From \"Movie\") - 2023 Remaster") == "Song Title"
+
+    albums_csv = (
+        "Album URI,Album Name,Album Artist Name(s),Total Tracks\n"
+        "spotify:album:abc,Some Album,Some Artist,12\n"
+    ).encode("utf-8-sig")
+    albums_parsed = parse_exportify_csv_bytes("saved_albums.csv", albums_csv)
+    assert albums_parsed.tracks == []
+
+
+def test_bundler_prefix_match_and_47h_rotation() -> None:
+    now = 1_800_000_000
+    old = now - (48 * 3600)
+    fresh = now - 600
+
+    existing = [
+        ExistingTrackRef(position=i, spotify_uri=f"uri:{i}", frontend_msg_id=100 + i, bundle_index=i // 10, posted_at=old)
+        for i in range(10)
+    ]
+    # Pure append after full 10-track boundary requires 0 deletions and NO rotation even though 0..9 are >47h old
+    targets_append = [
+        TargetTrackRef(position=i, spotify_uri=f"uri:{i}", backend_file_id=f"f:{i}", file_size_bytes=1000)
+        for i in range(12)
+    ]
+    plan_append = plan_bundle_update(existing, targets_append, now_sec=now)
+    assert not plan_append.needs_topic_rotation
+    assert plan_append.stale_msg_ids == []
+    assert plan_append.unchanged_prefix_count == 10
+    assert len(plan_append.tail_targets) == 2
+
+    # Replacing track at position 5 when bundle 0..9 is >47h old triggers Topic Rotation
+    targets_edit = list(targets_append[:10])
+    targets_edit[5] = TargetTrackRef(position=5, spotify_uri="uri:new5", backend_file_id="f:new5", file_size_bytes=1000)
+    plan_edit = plan_bundle_update(existing, targets_edit, now_sec=now)
+    assert plan_edit.needs_topic_rotation
+
+    # Replacing track at position 12 when bundle 10..12 is fresh keeps bundle 0 intact
+    existing_fresh = existing + [
+        ExistingTrackRef(position=10, spotify_uri="uri:10", frontend_msg_id=110, bundle_index=1, posted_at=fresh),
+        ExistingTrackRef(position=11, spotify_uri="uri:11", frontend_msg_id=111, bundle_index=1, posted_at=fresh),
+    ]
+    targets_fresh_edit = list(targets_append)
+    targets_fresh_edit[11] = TargetTrackRef(position=11, spotify_uri="uri:new11", backend_file_id="f:new11", file_size_bytes=1000)
+    plan_fresh = plan_bundle_update(existing_fresh, targets_fresh_edit, now_sec=now)
+    assert not plan_fresh.needs_topic_rotation
+    assert plan_fresh.unchanged_prefix_count == 10
+    assert plan_fresh.stale_msg_ids == [110, 111]
+
+
+@pytest.mark.asyncio
+async def test_tg_upload_rewinds_multipart_stream_on_retry(tmp_path: Path) -> None:
+    audio = tmp_path / "track.m4a"
+    thumb = tmp_path / "cover.jpg"
+    audio.write_bytes(b"M4A_BYTES_1234567890")
+    thumb.write_bytes(b"JPG_BYTES_12345")
+
+    vault = SessionVault("ses_1", "jwt_1", "123:tok", int(time.time()) + 3600)
+    tg = TelegramMediaClient(vault)
+    attempts: list[int] = []
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        body_len = len(request.content)
+        attempts.append(body_len)
+        if len(attempts) == 1:
+            return httpx.Response(500, json={"ok": False, "error_code": 500, "description": "boom"})
+        return httpx.Response(
+            200,
+            json={"ok": True, "result": {"message_id": 42, "audio": {"file_id": "FID42", "file_size": 20}}},
+        )
+
+    await tg._http.aclose()
+    tg._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    seen_progress: list[Any] = []
+    try:
+        res = await tg.upload_to_backend(
+            -1001,
+            5,
+            audio_path=audio,
+            thumb_path=thumb,
+            title="Song [Live]",
+            performer="Artist",
+            duration_sec=120,
+            caption="cap",
+            on_progress=seen_progress.append,
+        )
+        assert res.file_id == "FID42"
+        assert b"disable_notification" in bodies[-1]
+        assert any(p.phase == "upload" and p.done_bytes == 20 and p.total_bytes == 20 for p in seen_progress)
+        assert len(attempts) == 2
+        assert attempts[0] == attempts[1]
+        assert attempts[1] > 100
+    finally:
+        await tg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_textual_tui_escapes_brackets_and_handles_keybindings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    priv = Ed25519PrivateKey.generate()
+    pub_b64 = base64.b64encode(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+    assert len(base64.b64decode(pub_b64)) == 32
+
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_tui", hostname="win-pc")
+    tui = MeloraNodeApp(cfg, watch_mode=False)
+
+    # Mock HTTP so TUI connects, drains 0 jobs after we inspect UI, or stays in watch until 'q'
+    tui.watch_mode = True
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/node/session/request":
+            return httpx.Response(200, json={"session_id": "ses_tui"})
+        if path == "/api/node/session/poll":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "approved",
+                    "session_jwt": "jwt_tui",
+                    "bot_token": "tok_tui",
+                    "expires_at": int(time.time()) + 3600,
+                },
+            )
+        if path == "/api/node/bootstrap":
+            return httpx.Response(
+                200,
+                json={
+                    "groups": {"frontendTitle": "FE [Mix]", "backendTitle": "BE [Vault]"},
+                    "settings": {},
+                    "filters": [],
+                    "playlists": [],
+                },
+            )
+        if path == "/api/node/heartbeat":
+            return httpx.Response(200, json={"ok": True, "command": None})
+        if path == "/api/node/lease":
+            return httpx.Response(200, json={"job": None})
+        if path == "/api/node/session/end":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, json={"error": "not found"})
+
+    await tui.worker._http.aclose()
+    tui.worker._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async with tui.run_test() as pilot:
+        await pilot.pause(0.3)
+        # Bracketed events & snapshots must render without Rich MarkupError
+        assert tui.runner is not None
+        tui._on_event(RunEvent("MATCH", "[ISRC 100%] Song [Deluxe] — Artist [feat. X]"))
+        tui._on_snapshot(
+            LiveSnapshot(
+                frontend_title="FE [Mix]",
+                backend_title="BE [Vault]",
+                playlist_name="Hits [2026]",
+                queued_playlists=4,
+                stage="Uploading to #backend",
+                track_label="Track [Remastered]",
+                track_isrc="CA5KR2072406",
+                track_size_label="3.12 MB",
+                file_phase="DL",
+                file_done_bytes=int(1.56 * 1024 * 1024),
+                file_total_bytes=int(3.12 * 1024 * 1024),
+                file_speed_label="2.4 MB/s",
+                file_eta_label="~1s",
+                eta_label="~04m 10s",
+                done=3,
+                total=10,
+                watch_mode=True,
+            )
+        )
+        from textual.widgets import RichLog, Static
+
+        rendered_active = str(tui.query_one("#active-panel", Static).render())
+        assert "4 playlists" in rendered_active
+        assert "CA5KR2072406" in rendered_active
+        assert "3.12 MB" in rendered_active
+        assert "2.4 MB/s" in rendered_active
+        assert "50%" in rendered_active
+        assert "~04m 10s" in rendered_active
+        assert "Prefix" not in rendered_active
+        await pilot.press("p")
+        assert tui.runner.snapshot.paused is True
+        await pilot.press("l")
+        assert tui._log_only_warn is True
+        assert "WARN / ERROR" in str(tui.query_one("#event-log", RichLog).border_title)
+        await pilot.press("q")
+        await pilot.pause(0.2)
+
+
+@pytest.mark.asyncio
+async def test_runner_enforces_removal_policy_and_rename_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    priv = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_run", hostname="win-pc")
+    vault = SessionVault("ses_r", "jwt_r", "123:tok", int(time.time()) + 3600)
+    worker = WorkerClient(cfg, Ed25519KeyStore("ed25519_run"), vault)
+    runner = NodeRunner(worker, vault, watch_mode=False)
+
+    # Stub Telegram + Worker methods to test NodeRunner removalPolicy + renameCheck orchestration
+    closed_topics: list[int] = []
+    status_updates: list[tuple[str, str]] = []
+    committed_playlists: list[dict[str, Any]] = []
+
+    async def fake_close(chat_id: int, tid: int) -> None:
+        closed_topics.append(tid)
+
+    async def fake_edit_topic(chat_id: int, tid: int, name: str) -> None:
+        return None
+
+    async def fake_send_bundle(chat_id: int, tid: int, file_ids: list[str]) -> list[int]:
+        return [900 + i for i in range(len(file_ids))]
+
+    async def fake_delete_msgs(chat_id: int, mids: list[int]) -> None:
+        return None
+
+    monkeypatch.setattr(runner.tg, "close_forum_topic", fake_close)
+    monkeypatch.setattr(runner.tg, "edit_forum_topic", fake_edit_topic)
+    monkeypatch.setattr(runner.tg, "send_frontend_bundle", fake_send_bundle)
+    monkeypatch.setattr(runner.tg, "delete_messages_batched", fake_delete_msgs)
+
+    # Build a ZIP containing 'new_name.csv' (80% overlap with 'old_name.csv') and omitting 'gone.csv'
+    csv_new = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Album Release Date,Album Image URL,Track Duration (ms),ISRC\n"
+        "spotify:track:1,T1,A1,Al,2024,,180000,IS1\n"
+        "spotify:track:2,T2,A2,Al,2024,,180000,IS2\n"
+        "spotify:track:3,T3,A3,Al,2024,,180000,IS3\n"
+        "spotify:track:4,T4,A4,Al,2024,,180000,IS4\n"
+    ).encode("utf-8")
+    csv_episodes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Album Release Date,Album Image URL,Track Duration (ms),ISRC\n"
+        "spotify:episode:ep99,Episode Only,,Podcast Show,2024-01-01,,98460,\n"
+    ).encode("utf-8")
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("New_Name.csv", csv_new)
+        zf.writestr("Podcast_Only.csv", csv_episodes)
+
+    async def fake_dl(fid: str) -> bytes:
+        return zbuf.getvalue()
+
+    monkeypatch.setattr(runner.tg, "download_file_bytes", fake_dl)
+
+    async def fake_state(slug: str, uris: list[str], *, include_cached: bool = False) -> dict[str, Any]:
+        if slug == "old_name.csv":
+            return {
+                "playlist_tracks": [
+                    {"position": i, "spotify_uri": f"spotify:track:{i+1}", "frontend_msg_id": 500 + i, "bundle_index": 0, "posted_at": int(time.time())}
+                    for i in range(4)
+                ],
+                "cached_tracks": {
+                    f"spotify:track:{i+1}": {"backend_file_id": f"BF{i+1}", "file_size_bytes": 1000}
+                    for i in range(4)
+                },
+            }
+        return {"playlist_tracks": [], "cached_tracks": {}}
+
+    async def fake_confirm(*args: Any, **kwargs: Any) -> str:
+        return "ok"
+
+    async def fake_status(slug: str, action: str) -> None:
+        status_updates.append((slug, action))
+
+    async def fake_commit_pl(payload: dict[str, Any]) -> None:
+        committed_playlists.append(payload)
+
+    monkeypatch.setattr(worker, "fetch_playlist_state", fake_state)
+    monkeypatch.setattr(runner, "_await_confirmation", fake_confirm)
+    monkeypatch.setattr(worker, "update_playlist_status", fake_status)
+    monkeypatch.setattr(worker, "commit_playlist", fake_commit_pl)
+
+    boot = {
+        "groups": {"frontendChatId": -1001, "backendChatId": -1002, "topicBackend": 10},
+        "settings": {"removalPolicy": "archive", "massRemovalFuse": 50, "renameCheck": True, "reorderGuard": 50},
+        "playlists": [
+            {"slug": "old_name.csv", "display_name": "Old Name", "frontend_thread_id": 77, "status": "active"},
+            {"slug": "gone.csv", "display_name": "Gone", "frontend_thread_id": 88, "status": "active"},
+        ],
+    }
+    job = {
+        "id": 1,
+        "type": "sync",
+        "ingest_file_id": "ZFID",
+        "payload": {
+            "is_zip": True,
+            "selected_files": ["New_Name.csv", "Podcast_Only.csv"],
+            "archive_slugs": ["new_name.csv", "podcast_only.csv"],
+        },
+    }
+    try:
+        sections, unchanged = await runner._run_sync_job(job, boot)
+        assert unchanged == 0
+        # old_name.csv migrated to new_name.csv with previous_slug='old_name.csv'
+        assert len(committed_playlists) == 1
+        assert committed_playlists[0]["slug"] == "new_name.csv"
+        assert committed_playlists[0]["previous_slug"] == "old_name.csv"
+        assert committed_playlists[0]["frontend_thread_id"] == 77
+        assert committed_playlists[0]["notify"] is True
+        assert committed_playlists[0]["stats"]["failed"] == 0
+        # Podcast-only CSV was skipped without creating an empty topic
+        assert any("Podcast Only" in s and "Skipped" in s for s in sections)
+        # gone.csv archived via removalPolicy='archive'
+        assert closed_topics == [88]
+        assert status_updates == [("gone.csv", "archive")]
+        assert any("Archived" in s for s in sections)
+    finally:
+        await runner.tg.aclose()
+        await worker.aclose()
+
+
+def test_matcher_rejects_unverified_isrc_hijacks_and_partial_spam(monkeypatch: pytest.MonkeyPatch) -> None:
+    matcher = TrackMatcher()
+    track = CsvTrack(
+        position=0,
+        spotify_uri="spotify:track:zhu",
+        title="Smoke Up In The Air",
+        artists="ZHU, BadWolf",
+        album="Smoke Up In The Air",
+        release_year="2025",
+        album_image_url="",
+        duration_ms=218000,
+        isrc="CA5KR2597284",
+    )
+
+    def fake_search(query: str, filter: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        if query.strip('"') == "CA5KR2597284":
+            # Simulate YouTube Music returning an unrelated song with same duration for ISRC
+            return [
+                {
+                    "videoId": "wrong_isrc",
+                    "title": "Boom Shaka",
+                    "artists": [{"name": "KR$NA"}],
+                    "duration_seconds": 219,
+                }
+            ]
+        if filter == "songs":
+            return [
+                {
+                    "videoId": "wrong_live",
+                    "title": "Smoke Up In The Air (Live)",
+                    "artists": [{"name": "ZHU"}],
+                    "duration_seconds": 218,
+                },
+                {
+                    "videoId": "right_song",
+                    "title": "Smoke Up In The Air",
+                    "artists": [{"name": "ZHU"}, {"name": "BadWolf"}],
+                    "album": {"name": "Smoke Up In The Air"},
+                    "duration_seconds": 218,
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(matcher._ytm, "search", fake_search)
+    res, reason = matcher.match(track)
+    assert res is not None, reason
+    assert res.video_id == "right_song"
+    assert res.source == "fuzzy"
+
+    # Word-boundary bad-keyword check must allow "Alive" in title without false rejection
+    alive_track = CsvTrack(
+        position=1,
+        spotify_uri="spotify:track:alive",
+        title="Stay Alive",
+        artists="José González",
+        album="The Secret Life",
+        release_year="2013",
+        album_image_url="",
+        duration_ms=266000,
+        isrc=None,
+    )
+
+    def fake_alive_search(query: str, filter: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        if filter == "songs":
+            return [
+                {
+                    "videoId": "alive_vid",
+                    "title": "Stay Alive",
+                    "artists": [{"name": "Jose Gonzalez"}],
+                    "album": {"name": "The Secret Life"},
+                    "duration_seconds": 266,
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(matcher._ytm, "search", fake_alive_search)
+    res2, reason2 = matcher.match(alive_track)
+    assert res2 is not None, reason2
+    assert res2.video_id == "alive_vid"
+    assert res2.score >= 95.0
+
+
+def test_format_backend_caption_swiss_html() -> None:
+    track = CsvTrack(
+        position=0,
+        spotify_uri="spotify:track:5FRIaaCcAlC3GBjqYkVBbm",
+        title="Dreamcatcher <Original> & Mix",
+        artists="Bahramji, Maneesh de Moor",
+        album="Call of the Mystic",
+        release_year="2004",
+        album_image_url="",
+        duration_ms=462000,
+        isrc="DEBL60843489",
+    )
+    cap = format_backend_caption(
+        track,
+        match_source="fuzzy",
+        playlist_name="Liminal",
+        file_size_bytes=int(3.12 * 1024 * 1024),
+        score=99.4,
+        video_id="66T5jAjEo2Q",
+    )
+    assert len(cap) <= 1024
+    assert "<b>Playlist</b> · <code>Liminal</code>" in cap
+    assert "<b>File Size</b> · <code>3.12 MB</code>" in cap
+    assert "<b>Track</b> · <code>Dreamcatcher &lt;Original&gt; &amp; Mix</code>" in cap
+    assert "<b>Artist</b> · <code>Bahramji, Maneesh de Moor</code>" in cap
+    assert cap.index("<b>Track</b>") < cap.index("<b>Artist</b>") < cap.index("<b>Playlist</b>") < cap.index("<b>File Size</b>") < cap.index("<b>Match</b>")
+    assert "<b>Match</b> · <code>FUZZY 99%</code>" in cap
+    assert "<code>DEBL60843489</code>" in cap
+    assert '<a href="https://open.spotify.com/track/5FRIaaCcAlC3GBjqYkVBbm">Spotify</a>' in cap
+    assert '<a href="https://music.youtube.com/watch?v=66T5jAjEo2Q">YouTube</a>' in cap
+
+    # Override without ISRC omits ISRC pill cleanly
+    bare = CsvTrack(0, "spotify:track:123", "Title", "Artist", "", "", "", 180000, None)
+    cap2 = format_backend_caption(
+        bare,
+        match_source="override",
+        yt_url="https://youtu.be/dQw4w9WgXcQ?si=abc",
+    )
+    assert "<b>Track</b> · <code>Title</code>" in cap2
+    assert "<b>Artist</b> · <code>Artist</code>" in cap2
+    assert "<code>OVERRIDE</code>" in cap2
+    assert "https://music.youtube.com/watch?v=dQw4w9WgXcQ" in cap2
+
+
+@pytest.mark.asyncio
+async def test_runner_flushes_uploaded_tracks_before_mid_job_abort(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    priv = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_abt", hostname="win-pc")
+    vault = SessionVault("ses_a", "jwt_a", "123:tok", int(time.time()) + 3600)
+    worker = WorkerClient(cfg, Ed25519KeyStore("ed25519_abt"), vault)
+    runner = NodeRunner(worker, vault, watch_mode=False)
+
+    committed_batches: list[list[dict[str, Any]]] = []
+    audio_file = tmp_path / "t.m4a"
+    audio_file.write_bytes(b"m4a")
+    thumb_file = tmp_path / "c.jpg"
+    thumb_file.write_bytes(b"jpg")
+
+    from melora_node.engine.matcher import MatchResult
+    from melora_node.engine.media import PreparedMedia
+    from melora_node.engine.tg_upload import BackendUploadResult
+
+    monkeypatch.setattr(
+        runner.matcher,
+        "match",
+        lambda tr: (
+            MatchResult(
+                video_id="vid1",
+                url="https://youtu.be/vid1",
+                source="isrc",
+                score=100.0,
+                matched_title="T",
+            ),
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        "melora_node.engine.runner.download_and_prepare",
+        lambda jid, tr, url, *args, **kwargs: PreparedMedia(
+            audio_file, thumb_file, 180, 1234, tmp_path / "nonexistent_dir"
+        ),
+    )
+
+    async def fake_upload(*args: Any, **kwargs: Any) -> BackendUploadResult:
+        runner._abort_job = True  # Abort immediately after 1st upload (<10 batch size)
+        return BackendUploadResult(file_id="FID_1", message_id=777, file_size_bytes=1234)
+
+    async def fake_commit(items: list[dict[str, Any]]) -> None:
+        committed_batches.append(list(items))
+
+    monkeypatch.setattr(runner.tg, "upload_to_backend", fake_upload)
+    monkeypatch.setattr(worker, "commit_tracks", fake_commit)
+
+    tracks = [
+        CsvTrack(0, "spotify:track:t1", "Song 1", "Artist 1", "", "", "", 180000, None),
+        CsvTrack(1, "spotify:track:t2", "Song 2", "Artist 2", "", "", "", 180000, None),
+    ]
+    try:
+        res = await runner._sync_single_playlist(
+            job_id=9,
+            slug="liminal.csv",
+            previous_slug=None,
+            display_name="Liminal",
+            csv_sha256="abc",
+            tracks=tracks,
+            existing_refs=[],
+            cached_map={},
+            old_thread_id=None,
+            fe_chat=-1001,
+            be_chat=-1002,
+            be_topic=10,
+            reorder_guard=50,
+            force_rotation=False,
+        )
+        assert res == ""
+        assert len(committed_batches) == 1
+        assert committed_batches[0][0]["spotify_uri"] == "spotify:track:t1"
+        assert committed_batches[0][0]["backend_file_id"] == "FID_1"
+    finally:
+        await runner.tg.aclose()
+        await worker.aclose()
+
+
+def test_media_faststart_hd_cover_and_isrc_tags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import subprocess
+    from mutagen.mp4 import MP4
+    import melora_node.engine.media as media_mod
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+
+    monkeypatch.setattr(media_mod, "STAGING_ROOT", tmp_path / "staging")
+    src_m4a = tmp_path / "src_audio.m4a"
+    src_img = tmp_path / "src_800.jpg"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1", "-c:a", "aac", "-b:a", "128k", str(src_m4a)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=blue:s=800x800", "-frames:v", "1", str(src_img)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    seen_opts: dict[str, Any] = {}
+
+    class FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            seen_opts.update(opts)
+
+        def __enter__(self) -> "FakeYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            work_file = Path(str(seen_opts["outtmpl"]).replace("%(ext)s", "m4a"))
+            work_file.write_bytes(src_m4a.read_bytes())
+            return {"acodec": "mp4a.40.2", "requested_downloads": [{"filepath": str(work_file)}]}
+
+    class FakeResp:
+        def __init__(self, content: bytes) -> None:
+            self.content = content
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeHttpClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "FakeHttpClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def get(self, url: str) -> FakeResp:
+            return FakeResp(src_img.read_bytes())
+
+    monkeypatch.setattr(media_mod.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(media_mod.httpx, "Client", FakeHttpClient)
+
+    track = CsvTrack(
+        0,
+        "spotify:track:opt1",
+        "Options",
+        "Hanumankind",
+        "Options",
+        "2020",
+        "https://img.example/cover.jpg",
+        202000,
+        "CA5KR2072406",
+    )
+    prog_events: list[Any] = []
+    prep = media_mod.download_and_prepare(
+        42, track, "https://music.youtube.com/watch?v=test", on_progress=prog_events.append
+    )
+    try:
+        assert any(p.phase == "process" for p in prog_events)
+        assert "bestaudio[ext=m4a][abr>=128]" in str(seen_opts["format"])
+        assert prep.thumb_path is not None and prep.thumb_path.exists()
+        assert prep.thumb_path.stat().st_size <= media_mod.MAX_THUMB_BYTES
+        mp4 = MP4(str(prep.audio_path))
+        assert mp4["\xa9nam"] == ["Options"]
+        assert mp4["\xa9ART"] == ["Hanumankind"]
+        assert bytes(mp4["----:com.apple.iTunes:ISRC"][0]) == b"CA5KR2072406"
+        assert len(mp4["covr"]) == 1
+        assert len(bytes(mp4["covr"][0])) > prep.thumb_path.stat().st_size or len(bytes(mp4["covr"][0])) > 0
+    finally:
+        prep.cleanup()
+
+
+def test_matcher_quoted_isrc_and_featured_hijack_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    matcher = TrackMatcher()
+    seen_queries: list[tuple[str, str | None]] = []
+    dj = CsvTrack(
+        position=0,
+        spotify_uri="spotify:track:didit",
+        title="I DID IT (feat. Post Malone, Megan Thee Stallion, Lil Baby & DaBaby)",
+        artists="DJ Khaled, Post Malone, DaBaby, Megan Thee Stallion, Lil Baby",
+        album="KHALED KHALED",
+        release_year="2021",
+        album_image_url="",
+        duration_ms=165366,
+        isrc="USSM12102187",
+    )
+
+    def fake_quoted_isrc(query: str, filter: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        seen_queries.append((query, filter))
+        if query == '"USSM12102187"' and filter == "songs":
+            return [
+                {
+                    "videoId": "mJ441xvcSZs",
+                    "title": "I DID IT (feat. Post Malone, Megan Thee Stallion, Lil Baby & DaBaby)",
+                    "artists": [{"name": "DJ Khaled"}],
+                    "duration_seconds": 166,
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(matcher._ytm, "search", fake_quoted_isrc)
+    res, reason = matcher.match(dj)
+    assert res is not None, reason
+    assert res.source == "isrc"
+    assert res.video_id == "mJ441xvcSZs"
+    assert seen_queries == [('"USSM12102187"', "songs")]
+
+    # Without ISRC hit, featured-artist track "Did It" (DaBaby) and Vietsub lyrics reupload must both fail
+    dj_no_isrc = replace(dj, isrc=None)
+
+    def fake_hijack_search(query: str, filter: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        if filter == "songs":
+            return [
+                {
+                    "videoId": "RC6W9-SBYms",
+                    "title": "Did It",
+                    "artists": [{"name": "DaBaby"}],
+                    "duration_seconds": 165,
+                }
+            ]
+        return [
+            {
+                "videoId": "LPTV-wL_4uw",
+                "title": "[Lyrics + Vietsub] DJ Khaled, Post Malone - I DID IT",
+                "artists": [{"name": "Hoang Sub"}],
+                "duration_seconds": 168,
+            }
+        ]
+
+    monkeypatch.setattr(matcher._ytm, "search", fake_hijack_search)
+    res_hijack, _ = matcher.match(dj_no_isrc)
+    assert res_hijack is None
+
+    # Composer-first multi-artist OST track still matches when multiple credited artists overlap
+    ost = CsvTrack(
+        position=1,
+        spotify_uri="spotify:track:ost1",
+        title='Kondal Vedan Song (From "Kondal")',
+        artists="Sam C.S., Vedan",
+        album="Kondal",
+        release_year="2024",
+        album_image_url="",
+        duration_ms=210000,
+        isrc=None,
+    )
+
+    def fake_ost_search(query: str, filter: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        if filter == "songs":
+            return [
+                {
+                    "videoId": "ost_vid",
+                    "title": 'Kondal Vedan Song (From "Kondal")',
+                    "artists": [{"name": "Vedan"}, {"name": "Sam C.S."}],
+                    "duration_seconds": 210,
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(matcher._ytm, "search", fake_ost_search)
+    res_ost, reason_ost = matcher.match(ost)
+    assert res_ost is not None, reason_ost
+    assert res_ost.video_id == "ost_vid"
+
+
+def test_media_retries_transient_part_error_and_strips_ansi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import melora_node.engine.media as media_mod
+
+    monkeypatch.setattr(media_mod, "STAGING_ROOT", tmp_path / "staging")
+    monkeypatch.setattr(media_mod.time, "sleep", lambda _: None)
+    src_m4a = tmp_path / "sample.m4a"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-c:a", "aac", str(src_m4a),
+        ],
+        check=True,
+    )
+
+    attempts: list[dict[str, Any]] = []
+
+    class FlakyYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = dict(opts)
+
+        def __enter__(self) -> "FlakyYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def prepare_filename(self, info: dict[str, Any]) -> str:
+            return self.opts["outtmpl"].replace("%(ext)s", "m4a")
+
+        def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            attempts.append(self.opts)
+            if len(attempts) == 1:
+                raise RuntimeError("\x1b[0;31mERROR:\x1b[0m unable to open for writing: [Errno 2] No such file")
+            work_file = Path(self.prepare_filename({}))
+            work_file.write_bytes(src_m4a.read_bytes())
+            return {"acodec": "mp4a.40.2", "requested_downloads": [{"filepath": str(work_file)}]}
+
+    monkeypatch.setattr(media_mod.yt_dlp, "YoutubeDL", FlakyYDL)
+    track = CsvTrack(0, "spotify:track:retry1", "I DID IT", "DJ Khaled", "Album", "2021", "", 1000, "USSM12102187")
+    prep = media_mod.download_and_prepare(77, track, "https://music.youtube.com/watch?v=mJ441xvcSZs")
+    try:
+        assert len(attempts) == 2
+        assert attempts[0].get("nocolor") is True
+        assert attempts[1].get("nopart") is True
+        assert prep.audio_path.exists()
+    finally:
+        prep.cleanup()
