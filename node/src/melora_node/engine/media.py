@@ -8,8 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -58,6 +60,7 @@ class PreparedMedia:
         shutil.rmtree(self.work_dir, ignore_errors=True)
 
 
+@lru_cache(maxsize=1)
 def detect_js_runtimes() -> dict[str, dict[str, str]]:
     """Auto-detect Deno first, falling back to Node.js for post-2027 Deno sunset resilience."""
     if shutil.which("deno"):
@@ -65,6 +68,25 @@ def detect_js_runtimes() -> dict[str, dict[str, str]]:
     if shutil.which("node"):
         return {"node": {}}
     return {}
+
+
+_ORIG_HTTPX_CLIENT = httpx.Client
+_COVER_TLS = threading.local()
+
+
+def _download_cover_bytes(cover_url: str) -> bytes:
+    if httpx.Client is not _ORIG_HTTPX_CLIENT:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            r = client.get(cover_url)
+            r.raise_for_status()
+            return r.content
+    client = getattr(_COVER_TLS, "client", None)
+    if client is None:
+        client = httpx.Client(timeout=15.0, follow_redirects=True)
+        _COVER_TLS.client = client
+    r = client.get(cover_url)
+    r.raise_for_status()
+    return r.content
 
 
 def _subprocess_flags() -> int:
@@ -132,32 +154,72 @@ def _render_jpeg(
 
 
 def _prepare_cover_art(cover_url: str, work_dir: Path) -> tuple[Path | None, Path | None]:
-    """Return (hd_embed_cover_640, tg_thumbnail_320) downloaded once from cover_url."""
+    """Return (hd_embed_cover_640, tg_thumbnail_320) generated in a single ffmpeg pass when possible."""
     if not cover_url:
         return None, None
     raw_img = work_dir / "cover_raw.img"
     try:
-        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-            r = client.get(cover_url)
-            r.raise_for_status()
-            raw_img.write_bytes(r.content)
+        raw_img.write_bytes(_download_cover_bytes(cover_url))
     except Exception:
         return None, None
 
-    tg_thumb = _render_jpeg(
-        raw_img,
-        work_dir / "cover_320.jpg",
-        max_dim=320,
-        max_bytes=MAX_THUMB_BYTES,
-        qscales=("4", "7", "11"),
+    thumb_path = work_dir / "cover_320.jpg"
+    embed_path = work_dir / "cover_640.jpg"
+    single_pass_cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(raw_img),
+        "-filter_complex",
+        (
+            "[0:v]split=2[s1][s2];"
+            "[s1]scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease[v1];"
+            "[s2]scale='min(640,iw)':'min(640,ih)':force_original_aspect_ratio=decrease[v2]"
+        ),
+        "-map",
+        "[v1]",
+        "-pix_fmt",
+        "yuvj420p",
+        "-q:v",
+        "4",
+        str(thumb_path),
+        "-map",
+        "[v2]",
+        "-pix_fmt",
+        "yuvj420p",
+        "-q:v",
+        "2",
+        str(embed_path),
+    ]
+    try:
+        subprocess.run(
+            single_pass_cmd,
+            check=True,
+            timeout=45,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=_subprocess_flags(),
+        )
+    except Exception:
+        pass
+
+    tg_thumb: Path | None = (
+        thumb_path if thumb_path.exists() and thumb_path.stat().st_size <= MAX_THUMB_BYTES else None
     )
-    embed_cover = _render_jpeg(
-        raw_img,
-        work_dir / "cover_640.jpg",
-        max_dim=640,
-        max_bytes=MAX_EMBED_COVER_BYTES,
-        qscales=("2", "4", "6"),
+    if tg_thumb is None:
+        tg_thumb = _render_jpeg(
+            raw_img, thumb_path, max_dim=320, max_bytes=MAX_THUMB_BYTES, qscales=("7", "11")
+        )
+
+    embed_cover: Path | None = (
+        embed_path if embed_path.exists() and embed_path.stat().st_size <= MAX_EMBED_COVER_BYTES else None
     )
+    if embed_cover is None:
+        embed_cover = _render_jpeg(
+            raw_img, embed_path, max_dim=640, max_bytes=MAX_EMBED_COVER_BYTES, qscales=("4", "6")
+        )
     return embed_cover or tg_thumb, tg_thumb
 
 
@@ -210,6 +272,7 @@ def download_and_prepare(
         "noplaylist": True,
         "retries": 4,
         "fragment_retries": 4,
+        "concurrent_fragment_downloads": 4,
         "socket_timeout": 20,
     }
     if on_progress is not None:

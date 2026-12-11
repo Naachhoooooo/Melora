@@ -255,7 +255,7 @@ class TelegramMediaClient:
 
         def _open_files() -> tuple[dict[str, Any], list[Any]]:
             handles: list[Any] = []
-            raw_af = audio_path.open("rb")
+            raw_af = audio_path.open("rb", buffering=256 * 1024)
             af: Any = (
                 _ProgressFileReader(raw_af, audio_size, on_progress)
                 if on_progress is not None

@@ -993,5 +993,91 @@ async def test_runner_autopause_and_retry_same_track_on_bot_check(
         await worker.aclose()
 
 
+@pytest.mark.asyncio
+async def test_runner_pipelines_next_track_during_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+    from melora_node.engine.matcher import MatchResult
+    from melora_node.engine.media import PreparedMedia
+    from melora_node.engine.tg_upload import BackendUploadResult
+
+    priv = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_pipe", hostname="win-pc")
+    vault = SessionVault("ses_pipe", "jwt_pipe", "123:tok", int(time.time()) + 3600)
+    worker = WorkerClient(cfg, Ed25519KeyStore("ed25519_pipe"), vault)
+    runner = NodeRunner(worker, vault, watch_mode=False)
+
+    audio_file = tmp_path / "pipe.m4a"
+    audio_file.write_bytes(b"m4a")
+    thumb_file = tmp_path / "pipe.jpg"
+    thumb_file.write_bytes(b"jpg")
+
+    timeline: list[str] = []
+    committed: list[str] = []
+
+    monkeypatch.setattr(
+        runner.matcher,
+        "match",
+        lambda tr: (
+            MatchResult(f"vid_{tr.spotify_uri[-1]}", f"https://youtu.be/vid_{tr.spotify_uri[-1]}", "isrc", 100.0, tr.title),
+            "",
+        ),
+    )
+
+    def fake_dl(
+        jid: int, tr: CsvTrack, url: str, cb: Any = None, **kwargs: Any
+    ) -> PreparedMedia:
+        timeline.append(f"dl:{tr.title}")
+        return PreparedMedia(audio_file, thumb_file, 180, 1024, tmp_path / f"dir_{tr.spotify_uri[-1]}")
+
+    async def fake_upload(*args: Any, **kwargs: Any) -> BackendUploadResult:
+        title = str(kwargs.get("title") or "")
+        timeline.append(f"up_start:{title}")
+        await asyncio.sleep(0.05)  # Yield to allow track 2 lookahead to execute concurrently
+        timeline.append(f"up_end:{title}")
+        return BackendUploadResult(f"FID_{title}", 100, 1024)
+
+    async def fake_commit(items: list[dict[str, Any]]) -> None:
+        for it in items:
+            committed.append(str(it["title"]))
+
+    monkeypatch.setattr("melora_node.engine.runner.download_and_prepare", fake_dl)
+    monkeypatch.setattr(runner.tg, "upload_to_backend", fake_upload)
+    monkeypatch.setattr(worker, "commit_tracks", fake_commit)
+    monkeypatch.setattr(worker, "commit_playlist", lambda pl: _async_val(None))
+    monkeypatch.setattr(runner.tg, "create_forum_topic", lambda *a, **k: _async_val(99))
+    monkeypatch.setattr(runner.tg, "send_frontend_bundle", lambda *a, **k: _async_val([201, 202]))
+
+    try:
+        await runner._sync_single_playlist(
+            job_id=8,
+            slug="pipe.csv",
+            previous_slug=None,
+            display_name="Pipe",
+            csv_sha256="sha_p",
+            tracks=[
+                CsvTrack(0, "spotify:track:p1", "Track One", "Artist", "", "", "", 180000, "ISRC1"),
+                CsvTrack(1, "spotify:track:p2", "Track Two", "Artist", "", "", "", 180000, "ISRC2"),
+            ],
+            existing_refs=[],
+            cached_map={},
+            old_thread_id=None,
+            fe_chat=-1001,
+            be_chat=-1002,
+            be_topic=10,
+            reorder_guard=50,
+            force_rotation=False,
+        )
+        # Track Two must download while Track One is uploading
+        assert timeline.index("up_start:Track One") < timeline.index("dl:Track Two")
+        assert timeline.index("dl:Track Two") < timeline.index("up_end:Track One")
+        assert committed == ["Track One", "Track Two"]
+    finally:
+        await runner.tg.aclose()
+        await worker.aclose()
+
+
 async def _async_val(val: Any) -> Any:
     return val

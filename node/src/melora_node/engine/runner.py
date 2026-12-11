@@ -1113,9 +1113,70 @@ class NodeRunner:
 
         pending_track_commits: list[dict[str, Any]] = []
         stale_be_msg_ids: list[int] = []
+        commit_lock = asyncio.Lock()
+        active_commit_task: asyncio.Task[None] | None = None
         now_ts = time.time()
         track_durations: deque[float] = deque(maxlen=15)
         self.snapshot.eta_label = "Calculating..." if tracks else "-"
+
+        async def _flush_pending_commits(*, raise_on_error: bool = False) -> None:
+            async with commit_lock:
+                if not pending_track_commits:
+                    return
+                batch = list(pending_track_commits)
+                stale_batch = list(stale_be_msg_ids)
+                try:
+                    await self.worker.commit_tracks(batch)
+                    del pending_track_commits[: len(batch)]
+                    if stale_batch:
+                        await self.tg.delete_messages_batched(
+                            be_chat, stale_batch, ignore_errors=True
+                        )
+                        del stale_be_msg_ids[: len(stale_batch)]
+                except Exception as exc:
+                    if raise_on_error:
+                        raise
+                    self.emit("WARN", f"Deferred track commit (will retry): {exc}")
+
+        def _update_eta(done_idx: int, iter_t0: float, *, min_sec: float = 0.2) -> None:
+            self.snapshot.done = done_idx + 1
+            track_durations.append(max(min_sec, time.monotonic() - iter_t0))
+            rem = max(0, len(tracks) - (done_idx + 1))
+            if rem == 0:
+                self.snapshot.eta_label = "Finalizing..."
+            elif len(track_durations) >= 2:
+                avg_s = sum(track_durations) / len(track_durations)
+                self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem)
+
+        async def _prepare_uncached(
+            cand: CsvTrack, progress_cb: Any
+        ) -> tuple[str, Any, PreparedMedia | None]:
+            match, reason = await loop.run_in_executor(self.executor, self.matcher.match, cand)
+            if not match:
+                return "match_fail", reason, None
+            dl_track = (
+                replace(cand, album_image_url=match.thumb_url)
+                if not cand.album_image_url and match.thumb_url
+                else cand
+            )
+            try:
+                prep = await loop.run_in_executor(
+                    self.executor,
+                    self._download_media,
+                    job_id,
+                    dl_track,
+                    match.url,
+                    progress_cb,
+                )
+                return "ok", match, prep
+            except BotCheckError as exc:
+                return "bot_check", (match, str(exc)), None
+            except Exception as exc:
+                return "dl_fail", (match, str(exc)[:180]), None
+
+        prefetch_idx = -1
+        prefetch_task: asyncio.Task[tuple[str, Any, PreparedMedia | None]] | None = None
+
         try:
             for idx, track in enumerate(tracks):
                 if self._abort_job or self._stop_event.is_set():
@@ -1130,19 +1191,12 @@ class NodeRunner:
                     cached_size = int(cached.get("file_size_bytes") or 0)
                     playlist_cached += 1
                     self.snapshot.cached += 1
-                    self.snapshot.done = idx + 1
                     self.snapshot.stage = "Reusing #backend cache"
                     self.snapshot.track_size_label = (
                         _fmt_bytes_short(cached_size) if cached_size > 0 else "Cached"
                     )
                     self._reset_file_transfer("CACHED")
-                    track_durations.append(max(0.02, time.monotonic() - iter_t0))
-                    rem_count = max(0, len(tracks) - (idx + 1))
-                    if rem_count == 0:
-                        self.snapshot.eta_label = "Finalizing..."
-                    elif len(track_durations) >= 2:
-                        avg_s = sum(track_durations) / len(track_durations)
-                        self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem_count)
+                    _update_eta(idx, iter_t0, min_sec=0.02)
                     if track.spotify_uri not in old_uris:
                         diff_lines.append(
                             f"~ {html.escape(track.title)} — {html.escape(track.artists)} (cached)"
@@ -1158,12 +1212,78 @@ class NodeRunner:
                     self.push_snapshot()
                     continue
 
-                self.snapshot.track_size_label = "Pending"
-                self.snapshot.stage = "Matching Audio"
-                self._reset_file_transfer("-")
-                self.push_snapshot()
-                match, reason = await loop.run_in_executor(self.executor, self.matcher.match, track)
-                if not match:
+                if prefetch_task is not None and prefetch_idx == idx:
+                    if not prefetch_task.done():
+                        self.snapshot.track_size_label = "Pending"
+                        self.snapshot.stage = "Preparing Next Track"
+                        self._reset_file_transfer("DL")
+                        self.push_snapshot()
+                    prep_kind, prep_info, media = await prefetch_task
+                    prefetch_task = None
+                    prefetch_idx = -1
+                    if prep_kind in ("ok", "bot_check", "dl_fail"):
+                        m_obj = prep_info[0] if isinstance(prep_info, tuple) else prep_info
+                        isrc_tag = f" · {track.isrc}" if track.isrc else ""
+                        self.emit(
+                            "MATCH",
+                            f"{m_obj.source.upper()} {m_obj.score:.0f}% · {track.title}{isrc_tag} (yt:{m_obj.video_id})",
+                        )
+                        self.snapshot.track_meta = f"{m_obj.source.upper()} · yt:{m_obj.video_id}"
+                else:
+                    if prefetch_task is not None:
+                        old_task = prefetch_task
+                        prefetch_task = None
+                        prefetch_idx = -1
+                        old_task.cancel()
+                        try:
+                            _, _, orphan = await old_task
+                            if orphan is not None:
+                                orphan.cleanup()
+                        except BaseException:
+                            pass
+
+                    self.snapshot.track_size_label = "Pending"
+                    self.snapshot.stage = "Matching Audio"
+                    self._reset_file_transfer("-")
+                    self.push_snapshot()
+                    match, reason = await loop.run_in_executor(
+                        self.executor, self.matcher.match, track
+                    )
+                    if not match:
+                        prep_kind, prep_info, media = "match_fail", reason, None
+                    else:
+                        isrc_tag = f" · {track.isrc}" if track.isrc else ""
+                        self.emit(
+                            "MATCH",
+                            f"{match.source.upper()} {match.score:.0f}% · {track.title}{isrc_tag} (yt:{match.video_id})",
+                        )
+                        self.snapshot.stage = "Downloading M4A + HD Art"
+                        self.snapshot.track_meta = f"{match.source.upper()} · yt:{match.video_id}"
+                        self._reset_file_transfer("DL")
+                        self.push_snapshot()
+                        dl_track = (
+                            replace(track, album_image_url=match.thumb_url)
+                            if not track.album_image_url and match.thumb_url
+                            else track
+                        )
+                        transfer_cb = self._make_transfer_cb(loop)
+                        try:
+                            media = await loop.run_in_executor(
+                                self.executor,
+                                self._download_media,
+                                job_id,
+                                dl_track,
+                                match.url,
+                                transfer_cb,
+                            )
+                            prep_kind, prep_info = "ok", match
+                        except BotCheckError as exc:
+                            prep_kind, prep_info, media = "bot_check", (match, str(exc)), None
+                        except Exception as exc:
+                            prep_kind, prep_info, media = "dl_fail", (match, str(exc)[:180]), None
+
+                if prep_kind == "match_fail":
+                    reason = str(prep_info)
                     self.snapshot.failed += 1
                     playlist_failed += 1
                     self.emit("WARN", f"{track.title} · {reason} -> #dead-letter")
@@ -1179,67 +1299,54 @@ class NodeRunner:
                             "reason": reason,
                         }
                     )
-                    self.snapshot.done = idx + 1
-                    track_durations.append(max(0.2, time.monotonic() - iter_t0))
-                    rem_count = max(0, len(tracks) - (idx + 1))
-                    if rem_count == 0:
-                        self.snapshot.eta_label = "Finalizing..."
-                    elif len(track_durations) >= 2:
-                        avg_s = sum(track_durations) / len(track_durations)
-                        self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem_count)
+                    _update_eta(idx, iter_t0)
                     self.push_snapshot()
                     continue
 
-                isrc_tag = f" · {track.isrc}" if track.isrc else ""
-                self.emit(
-                    "MATCH",
-                    f"{match.source.upper()} {match.score:.0f}% · {track.title}{isrc_tag} (yt:{match.video_id})",
-                )
-                self.snapshot.stage = "Downloading M4A + HD Art"
-                self.snapshot.track_meta = f"{match.source.upper()} · yt:{match.video_id}"
-                self._reset_file_transfer("DL")
-                self.push_snapshot()
-
-                dl_track = (
-                    replace(track, album_image_url=match.thumb_url)
-                    if not track.album_image_url and match.thumb_url
-                    else track
-                )
-                transfer_cb = self._make_transfer_cb(loop)
-                media: PreparedMedia | None = None
-                dl_failed_reason: str | None = None
-                while True:
-                    if self._abort_job or self._stop_event.is_set():
-                        return ""
-                    try:
-                        media = await loop.run_in_executor(
-                            self.executor,
-                            self._download_media,
-                            job_id,
-                            dl_track,
-                            match.url,
-                            transfer_cb,
-                        )
-                        break
-                    except BotCheckError as exc:
+                if prep_kind == "bot_check":
+                    match, bot_err = prep_info
+                    dl_track = (
+                        replace(track, album_image_url=match.thumb_url)
+                        if not track.album_image_url and match.thumb_url
+                        else track
+                    )
+                    transfer_cb = self._make_transfer_cb(loop)
+                    while True:
                         self.snapshot.paused = True
                         self.snapshot.stage = "Paused · YouTube Sign-In Check"
                         self._reset_file_transfer("-")
                         self.emit(
                             "WARN",
-                            f"YouTube sign-in check triggered on '{track.title}'. Sign in via browser/cookies or switch IP, then press Resume. ({exc})",
+                            f"YouTube sign-in check triggered on '{track.title}'. Sign in via browser/cookies or switch IP, then press Resume. ({bot_err})",
                         )
                         self.push_snapshot()
                         await self._wait_if_paused()
                         if self._abort_job or self._stop_event.is_set():
                             return ""
                         self.snapshot.stage = "Downloading M4A + HD Art"
+                        self._reset_file_transfer("DL")
                         self.push_snapshot()
-                    except Exception as exc:
-                        dl_failed_reason = str(exc)[:180]
-                        break
+                        try:
+                            media = await loop.run_in_executor(
+                                self.executor,
+                                self._download_media,
+                                job_id,
+                                dl_track,
+                                match.url,
+                                transfer_cb,
+                            )
+                            prep_kind, prep_info = "ok", match
+                            break
+                        except BotCheckError as exc:
+                            bot_err = str(exc)
+                        except Exception as exc:
+                            prep_kind, prep_info, media = "dl_fail", (match, str(exc)[:180]), None
+                            break
 
-                if media is None:
+                if prep_kind == "dl_fail" or media is None:
+                    dl_failed_reason = (
+                        prep_info[1] if isinstance(prep_info, tuple) else "Download failed"
+                    )
                     self.snapshot.failed += 1
                     playlist_failed += 1
                     self.emit("WARN", f"Download failed ({track.title}): {dl_failed_reason}")
@@ -1255,18 +1362,31 @@ class NodeRunner:
                             "reason": dl_failed_reason or "Download failed",
                         }
                     )
-                    self.snapshot.done = idx + 1
-                    track_durations.append(max(0.2, time.monotonic() - iter_t0))
-                    rem_count = max(0, len(tracks) - (idx + 1))
-                    if rem_count == 0:
-                        self.snapshot.eta_label = "Finalizing..."
-                    elif len(track_durations) >= 2:
-                        avg_s = sum(track_durations) / len(track_durations)
-                        self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem_count)
+                    _update_eta(idx, iter_t0)
                     self.push_snapshot()
                     continue
 
+                match = prep_info
                 try:
+                    # Pipeline lookahead for track idx+1 while track idx uploads to Telegram
+                    next_idx = idx + 1
+                    if (
+                        prefetch_task is None
+                        and next_idx < len(tracks)
+                        and not self.snapshot.paused
+                        and not self._abort_job
+                        and not self._stop_event.is_set()
+                    ):
+                        next_tr = tracks[next_idx]
+                        if (
+                            next_tr.spotify_uri not in cached_map
+                            and next_tr.spotify_uri != track.spotify_uri
+                        ):
+                            prefetch_idx = next_idx
+                            prefetch_task = asyncio.create_task(
+                                _prepare_uncached(next_tr, None)
+                            )
+
                     size_str = _fmt_bytes_short(media.file_size_bytes)
                     self.snapshot.stage = "Uploading to #backend"
                     self.snapshot.track_size_label = size_str
@@ -1298,6 +1418,10 @@ class NodeRunner:
                         "BACKEND",
                         f"#{up.message_id} · {track.title} · {_fmt_bytes_short(up.file_size_bytes)}",
                     )
+                    cached_map[track.spotify_uri] = {
+                        "backend_file_id": up.file_id,
+                        "file_size_bytes": up.file_size_bytes,
+                    }
                     pending_track_commits.append(
                         {
                             "spotify_uri": track.spotify_uri,
@@ -1319,17 +1443,10 @@ class NodeRunner:
                         )
                         if stale_id:
                             stale_be_msg_ids.append(stale_id)
-                    if pending_track_commits:
-                        try:
-                            await self.worker.commit_tracks(pending_track_commits)
-                            pending_track_commits.clear()
-                            if stale_be_msg_ids:
-                                await self.tg.delete_messages_batched(
-                                    be_chat, stale_be_msg_ids, ignore_errors=True
-                                )
-                                stale_be_msg_ids.clear()
-                        except Exception as exc:
-                            self.emit("WARN", f"Deferred track commit (will retry): {exc}")
+                    if active_commit_task is None or active_commit_task.done():
+                        if active_commit_task is not None and active_commit_task.done():
+                            await active_commit_task
+                        active_commit_task = asyncio.create_task(_flush_pending_commits())
 
                     playlist_uploaded += 1
                     self.snapshot.uploaded += 1
@@ -1344,27 +1461,26 @@ class NodeRunner:
                     )
                 finally:
                     media.cleanup()
-                    self.snapshot.done = idx + 1
-                    track_durations.append(max(0.2, time.monotonic() - iter_t0))
-                    rem_count = max(0, len(tracks) - (idx + 1))
-                    if rem_count == 0:
-                        self.snapshot.eta_label = "Finalizing..."
-                    elif len(track_durations) >= 2:
-                        avg_s = sum(track_durations) / len(track_durations)
-                        self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem_count)
+                    _update_eta(idx, iter_t0)
                     self.push_snapshot()
-                if rem_count > 0:
-                    await self._sleep_interruptible(1.0)
         finally:
+            if prefetch_task is not None:
+                if not prefetch_task.done():
+                    prefetch_task.cancel()
+                try:
+                    _, _, orphan_media = await prefetch_task
+                    if orphan_media is not None:
+                        orphan_media.cleanup()
+                except BaseException:
+                    pass
+            if active_commit_task is not None:
+                try:
+                    await active_commit_task
+                except Exception as exc:
+                    self.emit("WARN", f"Deferred track commit check: {exc}")
             if pending_track_commits:
                 try:
-                    await self.worker.commit_tracks(pending_track_commits)
-                    pending_track_commits.clear()
-                    if stale_be_msg_ids:
-                        await self.tg.delete_messages_batched(
-                            be_chat, stale_be_msg_ids, ignore_errors=True
-                        )
-                        stale_be_msg_ids.clear()
+                    await _flush_pending_commits(raise_on_error=True)
                 except Exception as exc:
                     self.emit("WARN", f"Failed to flush committed tracks: {exc}")
 
