@@ -17,6 +17,8 @@ class NodeConfig:
     worker_url: str
     key_id: str
     hostname: str
+    cookies_browser: str | None = None
+    cookies_file: str | None = None
 
     @classmethod
     def load(cls) -> NodeConfig:
@@ -25,12 +27,17 @@ class NodeConfig:
                 f"Melora node is not initialized ({CONFIG_FILE} missing). Run `melora-node init` first."
             )
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
+        browser = str(raw.get("cookies_browser") or "").strip() or None
+        cookie_path = str(raw.get("cookies_file") or "").strip() or None
         return cls(
             worker_url=str(raw["worker_url"]).rstrip("/"),
             key_id=str(raw["key_id"]),
             hostname=str(raw.get("hostname") or socket.gethostname()),
+            cookies_browser=browser,
+            cookies_file=cookie_path,
         )
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        payload = {k: v for k, v in asdict(self).items() if v is not None}
+        CONFIG_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")

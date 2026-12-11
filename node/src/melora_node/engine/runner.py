@@ -23,7 +23,7 @@ from .bundler import (
     publish_bundles_to_topic,
 )
 from .matcher import TrackMatcher
-from .media import TransferProgress, download_and_prepare, purge_all_staging
+from .media import BotCheckError, PreparedMedia, TransferProgress, download_and_prepare, purge_all_staging
 from .parser import (
     CsvTrack,
     ParsedPlaylist,
@@ -824,6 +824,22 @@ class NodeRunner:
             return None
         return int(old_id)
 
+    def _download_media(
+        self,
+        job_id: int,
+        track: CsvTrack,
+        yt_url: str,
+        transfer_cb: Any,
+    ) -> PreparedMedia:
+        return download_and_prepare(
+            job_id,
+            track,
+            yt_url,
+            transfer_cb,
+            cookies_browser=self.worker.cfg.cookies_browser,
+            cookies_file=self.worker.cfg.cookies_file,
+        )
+
     async def _run_override_job(
         self, job: dict[str, Any], boot: dict[str, Any]
     ) -> tuple[int | None, str]:
@@ -883,7 +899,7 @@ class NodeRunner:
                 track = replace(track, album_image_url=match.thumb_url)
 
         media = await loop.run_in_executor(
-            self.executor, download_and_prepare, int(job["id"]), track, yt_url, transfer_cb
+            self.executor, self._download_media, int(job["id"]), track, yt_url, transfer_cb
         )
         self.snapshot.track_size_label = _fmt_bytes_short(media.file_size_bytes)
         self.snapshot.stage = "Uploading to #backend"
@@ -1190,14 +1206,43 @@ class NodeRunner:
                     else track
                 )
                 transfer_cb = self._make_transfer_cb(loop)
-                try:
-                    media = await loop.run_in_executor(
-                        self.executor, download_and_prepare, job_id, dl_track, match.url, transfer_cb
-                    )
-                except Exception as exc:
+                media: PreparedMedia | None = None
+                dl_failed_reason: str | None = None
+                while True:
+                    if self._abort_job or self._stop_event.is_set():
+                        return ""
+                    try:
+                        media = await loop.run_in_executor(
+                            self.executor,
+                            self._download_media,
+                            job_id,
+                            dl_track,
+                            match.url,
+                            transfer_cb,
+                        )
+                        break
+                    except BotCheckError as exc:
+                        self.snapshot.paused = True
+                        self.snapshot.stage = "Paused · YouTube Sign-In Check"
+                        self._reset_file_transfer("-")
+                        self.emit(
+                            "WARN",
+                            f"YouTube sign-in check triggered on '{track.title}'. Sign in via browser/cookies or switch IP, then press Resume. ({exc})",
+                        )
+                        self.push_snapshot()
+                        await self._wait_if_paused()
+                        if self._abort_job or self._stop_event.is_set():
+                            return ""
+                        self.snapshot.stage = "Downloading M4A + HD Art"
+                        self.push_snapshot()
+                    except Exception as exc:
+                        dl_failed_reason = str(exc)[:180]
+                        break
+
+                if media is None:
                     self.snapshot.failed += 1
                     playlist_failed += 1
-                    self.emit("WARN", f"Download failed ({track.title}): {exc}")
+                    self.emit("WARN", f"Download failed ({track.title}): {dl_failed_reason}")
                     await self.worker.report_dead_letter(
                         {
                             "playlist_slug": slug,
@@ -1207,7 +1252,7 @@ class NodeRunner:
                             "artists": track.artists,
                             "isrc": track.isrc,
                             "duration_ms": track.duration_ms,
-                            "reason": str(exc)[:180],
+                            "reason": dl_failed_reason or "Download failed",
                         }
                     )
                     self.snapshot.done = idx + 1
@@ -1308,6 +1353,8 @@ class NodeRunner:
                         avg_s = sum(track_durations) / len(track_durations)
                         self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem_count)
                     self.push_snapshot()
+                if rem_count > 0:
+                    await self._sleep_interruptible(1.0)
         finally:
             if pending_track_commits:
                 try:

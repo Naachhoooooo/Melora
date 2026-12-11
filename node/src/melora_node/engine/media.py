@@ -24,6 +24,13 @@ MAX_UPLOAD_BYTES = 48 * 1024 * 1024  # 48 MB guard below Telegram's 50 MB Bot AP
 MAX_THUMB_BYTES = 195 * 1024         # Strictly below Telegram's 200 KB thumbnail limit
 MAX_EMBED_COVER_BYTES = 512 * 1024   # HD cover art budget embedded directly in M4A covr atom
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_BOT_CHECK_RE = re.compile(
+    r"confirm you['’]?re not a bot|sign in to confirm", re.IGNORECASE
+)
+
+
+class BotCheckError(RuntimeError):
+    """Raised when YouTube gates downloads behind a sign-in / anti-bot check."""
 
 
 def _strip_ansi(text: str) -> str:
@@ -181,6 +188,9 @@ def download_and_prepare(
     track: CsvTrack,
     yt_url: str,
     on_progress: Callable[[TransferProgress], None] | None = None,
+    *,
+    cookies_browser: str | None = None,
+    cookies_file: str | None = None,
 ) -> PreparedMedia:
     """Download highest-quality audio (preferring >=128k native AAC, else 256k AAC), remux +faststart, and tag HD art + ISRC."""
     track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
@@ -240,6 +250,12 @@ def download_and_prepare(
     runtimes = detect_js_runtimes()
     if runtimes:
         base_opts["js_runtimes"] = runtimes
+    if cookies_file:
+        cookie_path = Path(cookies_file).expanduser()
+        if cookie_path.is_file():
+            base_opts["cookiefile"] = str(cookie_path)
+    elif cookies_browser and cookies_browser.strip():
+        base_opts["cookiesfrombrowser"] = (cookies_browser.strip(),)
 
     info: dict[str, Any] = {}
     downloaded: Path | None = None
@@ -258,6 +274,10 @@ def download_and_prepare(
                 downloaded = _resolve_downloaded_path(ydl, info, work_dir)
                 break
         except Exception as exc:
+            clean_msg = _strip_ansi(str(exc))
+            if _BOT_CHECK_RE.search(clean_msg):
+                shutil.rmtree(work_dir, ignore_errors=True)
+                raise BotCheckError(clean_msg) from exc
             last_exc = exc
             if attempt == 0:
                 time.sleep(0.6)

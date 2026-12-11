@@ -858,3 +858,140 @@ def test_media_retries_transient_part_error_and_strips_ansi(
         assert prep.audio_path.exists()
     finally:
         prep.cleanup()
+
+
+def test_media_bot_check_fails_fast_and_forwards_cookies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import melora_node.engine.media as media_mod
+
+    monkeypatch.setattr(media_mod, "STAGING_ROOT", tmp_path / "staging")
+    cookie_txt = tmp_path / "cookies.txt"
+    cookie_txt.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    seen: list[dict[str, Any]] = []
+
+    class BotGatedYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = dict(opts)
+
+        def __enter__(self) -> "BotGatedYDL":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            seen.append(self.opts)
+            raise RuntimeError("ERROR: [youtube] xyz: Sign in to confirm you're not a bot.")
+
+    monkeypatch.setattr(media_mod.yt_dlp, "YoutubeDL", BotGatedYDL)
+    track = CsvTrack(0, "spotify:track:bc1", "Nonstop", "Drake", "Scorpion", "2018", "", 238000, "USCM51800191")
+    with pytest.raises(media_mod.BotCheckError):
+        media_mod.download_and_prepare(
+            12,
+            track,
+            "https://music.youtube.com/watch?v=XNpGNykVZ6U",
+            cookies_file=str(cookie_txt),
+        )
+    # Fail fast in 1 attempt without hammering YouTube; forward Netscape cookiefile
+    assert len(seen) == 1
+    assert seen[0].get("cookiefile") == str(cookie_txt)
+
+
+@pytest.mark.asyncio
+async def test_runner_autopause_and_retry_same_track_on_bot_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from melora_node.engine.matcher import MatchResult
+    from melora_node.engine.media import BotCheckError, PreparedMedia
+    from melora_node.engine.tg_upload import BackendUploadResult
+
+    priv = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    cfg = NodeConfig(
+        worker_url="https://worker.example",
+        key_id="ed25519_bp",
+        hostname="win-pc",
+        cookies_browser="firefox",
+    )
+    vault = SessionVault("ses_bp", "jwt_bp", "123:tok", int(time.time()) + 3600)
+    worker = WorkerClient(cfg, Ed25519KeyStore("ed25519_bp"), vault)
+    runner = NodeRunner(worker, vault, watch_mode=False)
+
+    audio_file = tmp_path / "ok.m4a"
+    audio_file.write_bytes(b"m4a")
+    thumb_file = tmp_path / "ok.jpg"
+    thumb_file.write_bytes(b"jpg")
+
+    monkeypatch.setattr(
+        runner.matcher,
+        "match",
+        lambda tr: (
+            MatchResult("vid_bp", "https://music.youtube.com/watch?v=vid_bp", "isrc", 100.0, tr.title),
+            "",
+        ),
+    )
+
+    dl_calls: list[str | None] = []
+    dead_letters: list[dict[str, Any]] = []
+    committed_playlists: list[dict[str, Any]] = []
+
+    def fake_dl(
+        jid: int,
+        tr: CsvTrack,
+        url: str,
+        cb: Any = None,
+        *,
+        cookies_browser: str | None = None,
+        cookies_file: str | None = None,
+    ) -> PreparedMedia:
+        dl_calls.append(cookies_browser)
+        if len(dl_calls) == 1:
+            raise BotCheckError("Sign in to confirm you're not a bot")
+        return PreparedMedia(audio_file, thumb_file, 180, 2048, tmp_path / "unused_dir")
+
+    pause_stages: list[str] = []
+
+    async def fake_wait_pause() -> None:
+        if runner.snapshot.paused:
+            pause_stages.append(runner.snapshot.stage)
+            runner.snapshot.paused = False
+
+    monkeypatch.setattr("melora_node.engine.runner.download_and_prepare", fake_dl)
+    monkeypatch.setattr(runner, "_wait_if_paused", fake_wait_pause)
+    monkeypatch.setattr(runner.tg, "upload_to_backend", lambda *a, **k: _async_val(BackendUploadResult("FID_BP", 501, 2048)))
+    monkeypatch.setattr(runner.tg, "send_frontend_bundle", lambda *a, **k: _async_val([901]))
+    monkeypatch.setattr(runner.tg, "create_forum_topic", lambda *a, **k: _async_val(77))
+    monkeypatch.setattr(worker, "commit_tracks", lambda items: _async_val(None))
+    monkeypatch.setattr(worker, "commit_playlist", lambda pl: _async_val(committed_playlists.append(pl)))
+    monkeypatch.setattr(worker, "report_dead_letter", lambda dl: _async_val(dead_letters.append(dl) or 1))
+
+    try:
+        await runner._sync_single_playlist(
+            job_id=5,
+            slug="test.csv",
+            previous_slug=None,
+            display_name="Test",
+            csv_sha256="sha1",
+            tracks=[CsvTrack(0, "spotify:track:bp1", "Nonstop", "Drake", "Scorpion", "2018", "", 180000, "USCM1")],
+            existing_refs=[],
+            cached_map={},
+            old_thread_id=None,
+            fe_chat=-1001,
+            be_chat=-1002,
+            be_topic=10,
+            reorder_guard=50,
+            force_rotation=False,
+        )
+        assert pause_stages == ["Paused · YouTube Sign-In Check"]
+        assert dl_calls == ["firefox", "firefox"]
+        assert dead_letters == []
+        assert len(committed_playlists) == 1
+        assert committed_playlists[0]["stats"]["uploaded"] == 1
+    finally:
+        await runner.tg.aclose()
+        await worker.aclose()
+
+
+async def _async_val(val: Any) -> Any:
+    return val
