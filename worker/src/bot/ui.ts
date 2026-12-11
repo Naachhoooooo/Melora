@@ -144,3 +144,52 @@ export async function renderOrEdit(
   }
   await ctx.reply(html, opts);
 }
+
+export interface SyncCardTarget {
+  chatId: number;
+  msgId: number;
+}
+
+export function resolveSyncCardTargets(
+  payloadJson: string | null | undefined,
+  fallbackChatId: number | null,
+  primaryMsgId: number | null | undefined
+): SyncCardTarget[] {
+  const targets: SyncCardTarget[] = [];
+  let primaryChat = fallbackChatId;
+  let mirrorChat: number | null = null;
+  let mirrorMsg: number | null = null;
+
+  if (payloadJson) {
+    try {
+      const parsed = JSON.parse(payloadJson) as {
+        card_chat_id?: unknown;
+        mirror_chat_id?: unknown;
+        mirror_msg_id?: unknown;
+      };
+      if (typeof parsed.card_chat_id === "number" && Number.isSafeInteger(parsed.card_chat_id)) {
+        primaryChat = parsed.card_chat_id;
+      }
+      if (typeof parsed.mirror_chat_id === "number" && Number.isSafeInteger(parsed.mirror_chat_id)) {
+        mirrorChat = parsed.mirror_chat_id;
+      }
+      if (typeof parsed.mirror_msg_id === "number" && Number.isSafeInteger(parsed.mirror_msg_id)) {
+        mirrorMsg = parsed.mirror_msg_id;
+      }
+    } catch {
+      // Ignore malformed payload JSON and fall back cleanly
+    }
+  }
+
+  if (primaryChat && primaryMsgId) {
+    targets.push({ chatId: primaryChat, msgId: primaryMsgId });
+  }
+  if (
+    mirrorChat &&
+    mirrorMsg &&
+    !targets.some((t) => t.chatId === mirrorChat && t.msgId === mirrorMsg)
+  ) {
+    targets.push({ chatId: mirrorChat, msgId: mirrorMsg });
+  }
+  return targets;
+}

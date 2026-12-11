@@ -249,6 +249,7 @@ async def test_textual_tui_escapes_brackets_and_handles_keybindings(monkeypatch:
         await pilot.pause(0.3)
         # Bracketed events & snapshots must render without Rich MarkupError
         assert tui.runner is not None
+        assert tui.runner.snapshot.completed_jobs == []
         tui._on_event(RunEvent("MATCH", "[ISRC 100%] Song [Deluxe] — Artist [feat. X]"))
         tui._on_snapshot(
             LiveSnapshot(

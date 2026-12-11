@@ -24,7 +24,7 @@ class NodeConfig:
             raise FileNotFoundError(
                 f"Melora node is not initialized ({CONFIG_FILE} missing). Run `melora-node init` first."
             )
-        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
         return cls(
             worker_url=str(raw["worker_url"]).rstrip("/"),
             key_id=str(raw["key_id"]),

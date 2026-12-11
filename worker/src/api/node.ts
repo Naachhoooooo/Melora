@@ -19,29 +19,12 @@ import {
 } from "../db/queries";
 import { logWarn } from "../utils/log";
 import { createBot } from "../bot/bot";
-import { esc, formatFileSize, menuHeader, renderProgressBar } from "../bot/ui";
+import { esc, formatFileSize, menuHeader, renderProgressBar, resolveSyncCardTargets } from "../bot/ui";
 
 const SESSION_TTL_SEC = 4 * 3600;
 const LEASE_TTL_SEC = 180;
 
 export const nodeApi = new Hono<{ Bindings: Env }>();
-
-function resolveCardChatId(
-  payloadJson: string | null | undefined,
-  fallbackChatId: number | null
-): number | null {
-  if (payloadJson) {
-    try {
-      const parsed = JSON.parse(payloadJson) as { card_chat_id?: unknown };
-      if (typeof parsed.card_chat_id === "number" && Number.isSafeInteger(parsed.card_chat_id)) {
-        return parsed.card_chat_id;
-      }
-    } catch {
-      // Ignore malformed payload JSON and fall back cleanly
-    }
-  }
-  return fallbackChatId;
-}
 
 function parseJsonBody<T>(raw: string, fallbackEmpty = false): T | null {
   if (!raw.trim()) {
@@ -467,43 +450,55 @@ const stmts: D1PreparedStatement[] = [
       (prevJob.status === "running" || prevJob.status === "paused")
     ) {
       const cfg = await getGroupConfig(c.env.DB);
-      const cardChatId = resolveCardChatId(prevJob.payload_json, cfg.backendChatId);
-        if (cardChatId) {
-          const pr = body.progress;
-          const isPaused = Boolean(pr.paused) || prevJob.status === "paused";
-          const remainingPlaylists =
-            typeof pr.queued_playlists === "number"
-              ? Math.max(0, pr.queued_playlists)
-              : Math.max(0, (pr.playlist_total ?? 0) - (pr.playlist_idx ?? 0));
-          const runningLabel = pr.track?.trim() ? pr.track.trim() : pr.stage;
-          const etaLine = pr.eta_label?.trim() ? pr.eta_label.trim() : "Calculating...";
-          const html = [
-            `<b>Sync ${isPaused ? "Paused" : "in Progress"} · Job #${body.job_id}</b>`,
-            `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
-            `<b>Queued</b> · <code>${remainingPlaylists} playlist${remainingPlaylists === 1 ? "" : "s"}</code>`,
-            `<b>Running</b> · <code>${esc(runningLabel)}</code>`,
-            `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
-            `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
-            "",
-            `<b>Cached</b> · <code>${pr.cached}</code> · <b>Uploaded</b> · <code>${pr.uploaded}</code>`,
-            `<b>Removed</b> · <code>${pr.removed}</code> · <b>Failed</b> · <code>${pr.failed}</code>`,
-          ].join("\n");
-          const kb = new InlineKeyboard()
-            .text(isPaused ? "Resume" : "Pause", `job:${isPaused ? "resume" : "pause"}:${body.job_id}`)
-            .text("Abort Run", `job:abort:${body.job_id}`);
-          const bot = createBot(c.env);
-          await bot.api
-        .editMessageText(cardChatId, prevJob.ingest_msg_id, html, {
-              parse_mode: "HTML",
-              reply_markup: kb,
-            })
-        .catch((err: unknown) => {
-                  const msg = String(err);
-                  if (!msg.includes("message is not modified")) {
-                    logWarn("heartbeat_card_edit_failed", { jobId: body.job_id, error: msg.slice(0, 140) });
-                  }
-                });
-            }
+      const targets = resolveSyncCardTargets(
+        prevJob.payload_json,
+        cfg.backendChatId,
+        prevJob.ingest_msg_id
+      );
+      if (targets.length > 0) {
+        const pr = body.progress;
+        const isPaused = Boolean(pr.paused) || prevJob.status === "paused";
+        const remainingPlaylists =
+          typeof pr.queued_playlists === "number"
+            ? Math.max(0, pr.queued_playlists)
+            : Math.max(0, (pr.playlist_total ?? 0) - (pr.playlist_idx ?? 0));
+        const runningLabel = pr.track?.trim() ? pr.track.trim() : pr.stage;
+        const etaLine = pr.eta_label?.trim() ? pr.eta_label.trim() : "Calculating...";
+        const html = [
+          `<b>Sync ${isPaused ? "Paused" : "in Progress"} · Job #${body.job_id}</b>`,
+          `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
+          `<b>Queued</b> · <code>${remainingPlaylists} playlist${remainingPlaylists === 1 ? "" : "s"}</code>`,
+          `<b>Running</b> · <code>${esc(runningLabel)}</code>`,
+          `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
+          `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
+          "",
+          `<b>Cached</b> · <code>${pr.cached}</code> · <b>Uploaded</b> · <code>${pr.uploaded}</code>`,
+          `<b>Removed</b> · <code>${pr.removed}</code> · <b>Failed</b> · <code>${pr.failed}</code>`,
+        ].join("\n");
+        const kb = new InlineKeyboard()
+          .text(isPaused ? "Resume" : "Pause", `job:${isPaused ? "resume" : "pause"}:${body.job_id}`)
+          .text("Abort Run", `job:abort:${body.job_id}`);
+        const bot = createBot(c.env);
+        await Promise.all(
+          targets.map((t) =>
+            bot.api
+              .editMessageText(t.chatId, t.msgId, html, {
+                parse_mode: "HTML",
+                reply_markup: kb,
+              })
+              .catch((err: unknown) => {
+                const msg = String(err);
+                if (!msg.includes("message is not modified")) {
+                  logWarn("heartbeat_card_edit_failed", {
+                    jobId: body.job_id,
+                    chatId: t.chatId,
+                    error: msg.slice(0, 140),
+                  });
+                }
+              })
+          )
+        );
+      }
   }
 
         return c.json({ ok: true, command: pendingCmd });
@@ -948,23 +943,32 @@ nodeApi.post("/job/complete", async (c) => {
   ]);
 
   const bot = createBot(c.env);
-  const cardChatId = resolveCardChatId(jobRow?.payload_json, cfg.backendChatId);
+  const targets = resolveSyncCardTargets(
+    jobRow?.payload_json,
+    cfg.backendChatId,
+    jobRow?.ingest_msg_id
+  );
 
-  if (jobRow?.ingest_msg_id && cardChatId) {
+  if (targets.length > 0) {
     const finalCard = [
       `<b>Sync ${body.status === "done" ? "Complete" : body.status === "aborted" ? "Aborted" : "Failed"} · Job #${body.job_id}</b>`,
       `<code>${esc(body.elapsed_label ?? "0s")}</code> · <code>${body.summary.cached}</code> cached · <code>${body.summary.uploaded}</code> uploaded · <code>${body.summary.removed}</code> removed · <code>${body.summary.failed}</code> failed`,
     ].join("\n");
-    await bot.api
-      .editMessageText(cardChatId, jobRow.ingest_msg_id, finalCard, {
-        parse_mode: "HTML",
-      })
-      .catch ((err: unknown) => {
-      logWarn("final_card_edit_failed", {
-        jobId: body.job_id,
-        error: String(err).slice(0, 140),
-      });
-    });
+    await Promise.all(
+      targets.map((t) =>
+        bot.api
+          .editMessageText(t.chatId, t.msgId, finalCard, {
+            parse_mode: "HTML",
+          })
+          .catch((err: unknown) => {
+            logWarn("final_card_edit_failed", {
+              jobId: body.job_id,
+              chatId: t.chatId,
+              error: String(err).slice(0, 140),
+            });
+          })
+      )
+    );
   }
 
 if (body.changelog_html && settings.changelogOutput !== "silent") {

@@ -74,6 +74,7 @@ class LiveSnapshot:
     paused: bool = False
     watch_mode: bool = False
     last_hb_age: int = 0
+    completed_jobs: list[str] = field(default_factory=list)
 
 
 def _fmt_bytes_short(size_bytes: int) -> str:
@@ -103,7 +104,6 @@ def _fmt_speed_bps(bps: float | None) -> str:
     if bps >= mb:
         return f"{bps / mb:.1f} MB/s"
     return f"{max(1, round(bps / 1024))} KB/s"
-    completed_jobs: list[str] = field(default_factory=list)
 
 
 def _fmt_elapsed(seconds: float) -> str:

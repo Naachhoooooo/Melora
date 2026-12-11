@@ -27,6 +27,7 @@ import {
   formatFileSize,
   menuHeader,
   renderOrEdit,
+  resolveSyncCardTargets,
   truncateLabel,
 } from "./ui";
 
@@ -362,20 +363,15 @@ export async function handlePickerCallback(
     }
 
     const msgId = ctx.callbackQuery?.message?.message_id ?? null;
-    const jobId = await createJob(
-      env.DB,
-      "sync",
-      "queued",
-      {
-        file_name: state.fileName,
-        is_zip: state.fileName.toLowerCase().endsWith(".zip"),
-        selected_files: chosen,
-        archive_slugs: state.entries.map((e) => e.slug.toLowerCase()),
-        card_chat_id: ctx.chat?.id ?? state.chatId,
-      },
-      state.fileId,
-      msgId
-    );
+    const cardChatId = ctx.chat?.id ?? state.chatId;
+    const payload: Record<string, unknown> = {
+      file_name: state.fileName,
+      is_zip: state.fileName.toLowerCase().endsWith(".zip"),
+      selected_files: chosen,
+      archive_slugs: state.entries.map((e) => e.slug.toLowerCase()),
+      card_chat_id: cardChatId,
+    };
+    const jobId = await createJob(env.DB, "sync", "queued", payload, state.fileId, msgId);
     await ackToast(ctx, `Sync #${jobId} queued`);
 
     const html = [
@@ -385,6 +381,27 @@ export async function handlePickerCallback(
     ].join("\n");
     const kb = new InlineKeyboard().text("Cancel Job", `job:cx:${jobId}`);
     await renderOrEdit(ctx, html, kb);
+
+    if (cfg.backendChatId && cfg.topicIngest && cardChatId !== cfg.backendChatId) {
+      try {
+        const mirrored = await ctx.api.sendMessage(cfg.backendChatId, html, {
+          message_thread_id: cfg.topicIngest,
+          parse_mode: "HTML",
+          reply_markup: kb,
+          disable_notification: true,
+        });
+        payload.mirror_chat_id = cfg.backendChatId;
+        payload.mirror_msg_id = mirrored.message_id;
+        await env.DB.prepare("UPDATE jobs SET payload_json = ? WHERE id = ?")
+          .bind(JSON.stringify(payload), jobId)
+          .run();
+      } catch (err) {
+        logWarn("ingest_mirror_send_failed", {
+          jobId,
+          error: String(err).slice(0, 140),
+        });
+      }
+    }
     return;
   }
 
@@ -474,11 +491,29 @@ export async function handleJobAndConfirmCallback(
         return;
       }
       await ackToast(ctx, `Job #${jobId} cancelled`);
-      await renderOrEdit(
-        ctx,
-        `<b>Job #${jobId} · Cancelled</b>\n<i>Removed from queue.</i>`,
-        new InlineKeyboard()
+      const [cfg, jobRow] = await Promise.all([
+        getGroupConfig(env.DB),
+        env.DB.prepare("SELECT ingest_msg_id, payload_json FROM jobs WHERE id = ?")
+          .bind(jobId)
+          .first<{ ingest_msg_id: number | null; payload_json: string | null }>(),
+      ]);
+      const cancelledHtml = `<b>Job #${jobId} · Cancelled</b>\n<i>Removed from queue.</i>`;
+      const targets = resolveSyncCardTargets(
+        jobRow?.payload_json,
+        cfg.backendChatId,
+        jobRow?.ingest_msg_id
       );
+      if (targets.length > 0) {
+        await Promise.all(
+          targets.map((t) =>
+            bot.api
+              .editMessageText(t.chatId, t.msgId, cancelledHtml, { parse_mode: "HTML" })
+              .catch(() => {})
+          )
+        );
+      } else {
+        await renderOrEdit(ctx, cancelledHtml, new InlineKeyboard());
+      }
       return;
     }
     if (action === "pause" || action === "resume") {
@@ -497,13 +532,29 @@ export async function handleJobAndConfirmCallback(
       const kb = new InlineKeyboard()
         .text(isPause ? "Resume" : "Pause", `job:${isPause ? "resume" : "pause"}:${jobId}`)
         .text("Abort Run", `job:abort:${jobId}`);
+      const [cfg, jobRow] = await Promise.all([
+        getGroupConfig(env.DB),
+        env.DB.prepare("SELECT ingest_msg_id, payload_json FROM jobs WHERE id = ?")
+          .bind(jobId)
+          .first<{ ingest_msg_id: number | null; payload_json: string | null }>(),
+      ]);
+      const targets = resolveSyncCardTargets(
+        jobRow?.payload_json,
+        cfg.backendChatId,
+        jobRow?.ingest_msg_id
+      );
       if (ctx.chat?.id && ctx.callbackQuery?.message?.message_id) {
-        await bot.api
-          .editMessageReplyMarkup(ctx.chat.id, ctx.callbackQuery.message.message_id, {
-            reply_markup: kb,
-          })
-          .catch(() => {});
+        const cid = ctx.chat.id;
+        const mid = ctx.callbackQuery.message.message_id;
+        if (!targets.some((t) => t.chatId === cid && t.msgId === mid)) {
+          targets.push({ chatId: cid, msgId: mid });
+        }
       }
+      await Promise.all(
+        targets.map((t) =>
+          bot.api.editMessageReplyMarkup(t.chatId, t.msgId, { reply_markup: kb }).catch(() => {})
+        )
+      );
       await ackToast(ctx, isPause ? "Pause signal sent" : "Resume signal sent");
       return;
     }

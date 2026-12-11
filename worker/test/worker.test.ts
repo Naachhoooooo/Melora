@@ -1040,4 +1040,123 @@ describe("Melora Worker Production Suite", () => {
     expect(editCall!.body).toContain("<b>Running</b> · <code>Options — Hanumankind</code>");
     expect(editCall!.body).toContain("<b>ETA</b> · <code>~14m 20s</code>");
   });
+
+  it("mirrors DM-queued sync cards to #ingest on queue, heartbeat, and completion", async () => {
+    const tg = mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ingest', '11', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '12', ?)").bind(now),
+      env.DB.prepare("INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'lap', ?)").bind(keyId, pubB64, now),
+      env.DB.prepare("INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_mir', ?, 'lap', '1.1.1.1', 'drain', 'approved', ?, ?)").bind(keyId, now + 3600, now),
+    ]);
+
+    await saveUiState(
+      env.DB,
+      "pk_deadbeef",
+      "picker",
+      {
+        fileId: "ZIP_FILE_ID",
+        fileName: "spotify_playlists.zip",
+        movedFrom: null,
+        entries: [{ slug: "alpha.csv", title: "Alpha", filtered: false, linked: false, archived: false, selected: true }],
+        view: "main",
+        page: 1,
+        chatId: Number(env.OWNER_ID),
+      },
+      3600
+    );
+
+    const goRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 90,
+        callback_query: {
+          id: "cb_go_mir",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: {
+            message_id: 501,
+            date: now,
+            chat: { id: Number(env.OWNER_ID), type: "private" },
+          },
+          data: "pk:go:deadbeef",
+        },
+      }),
+    });
+    expect(goRes.status).toBe(200);
+
+    const ingestMirrorSend = tg.calls.find(
+      (c) => c.url.endsWith("/sendMessage") && c.body.includes('"message_thread_id":11') && c.body.includes("Sync Queued")
+    );
+    expect(ingestMirrorSend).toBeDefined();
+    expect(ingestMirrorSend!.body).toContain('"disable_notification":true');
+
+    const jobRow = await env.DB.prepare("SELECT id, payload_json FROM jobs ORDER BY id DESC LIMIT 1").first<{ id: number; payload_json: string }>();
+    expect(jobRow).not.toBeNull();
+    const payload = JSON.parse(jobRow!.payload_json) as { mirror_chat_id?: number; mirror_msg_id?: number };
+    expect(payload.mirror_chat_id).toBe(-100222);
+    expect(typeof payload.mirror_msg_id).toBe("number");
+
+    await env.DB.prepare("UPDATE jobs SET status = 'running' WHERE id = ?").bind(jobRow!.id).run();
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_mir");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_mir", { headers: pollH })
+    ).json()) as { session_jwt: string };
+
+    tg.calls.length = 0;
+    const hbBody = JSON.stringify({
+      job_id: jobRow!.id,
+      progress: {
+        playlist: "Alpha",
+        playlist_idx: 1,
+        playlist_total: 1,
+        queued_playlists: 0,
+        stage: "Uploading to #backend",
+        track: "Song 1 — Artist 1",
+        eta_label: "~1m 00s",
+        done: 1,
+        total: 2,
+        cached: 0,
+        uploaded: 1,
+        removed: 0,
+        failed: 0,
+        paused: false,
+      },
+    });
+    const hbH = await signHeaders(keyId, privateKey, "POST", "/api/node/heartbeat", hbBody);
+    const hbRes = await exports.default.fetch("https://example.com/api/node/heartbeat", {
+      method: "POST",
+      headers: { ...hbH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: hbBody,
+    });
+    expect(hbRes.status).toBe(200);
+    const hbEdits = tg.calls.filter((c) => c.url.endsWith("/editMessageText"));
+    expect(hbEdits.length).toBe(2);
+    expect(hbEdits.some((c) => c.body.includes(`"chat_id":${env.OWNER_ID}`) && c.body.includes(`"message_id":501`))).toBe(true);
+    expect(hbEdits.some((c) => c.body.includes(`"chat_id":-100222`) && c.body.includes(`"message_id":${payload.mirror_msg_id}`))).toBe(true);
+
+    tg.calls.length = 0;
+    const compBody = JSON.stringify({
+      job_id: jobRow!.id,
+      status: "done",
+      elapsed_label: "45s",
+      summary: { cached: 0, uploaded: 2, removed: 0, failed: 0 },
+    });
+    const compH = await signHeaders(keyId, privateKey, "POST", "/api/node/job/complete", compBody);
+    const compRes = await exports.default.fetch("https://example.com/api/node/job/complete", {
+      method: "POST",
+      headers: { ...compH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: compBody,
+    });
+    expect(compRes.status).toBe(200);
+    const compEdits = tg.calls.filter((c) => c.url.endsWith("/editMessageText") && c.body.includes("Sync Complete"));
+    expect(compEdits.length).toBe(2);
+  });
 });
