@@ -1634,3 +1634,84 @@ def test_local_library_playlist_layout_shared_tracks(tmp_path: Path) -> None:
     assert p2_again == p2
     assert len(list((root / "Liminal").iterdir())) == 1
     assert len(list((root / "Zero Gravity").iterdir())) == 1
+
+
+def test_matcher_ost_dash_version_parens_and_pipe_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    matcher = TrackMatcher()
+
+    ost_dash = CsvTrack(
+        0,
+        "spotify:track:kannil",
+        'Kannil (From "Kappela") - Original Motion Picture Soundtrack',
+        "Sushin Shyam, Shweta Mohan",
+        "Kannil",
+        "2020",
+        "",
+        208000,
+        None,
+    )
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: (
+            [
+                {
+                    "videoId": "kannil_vid",
+                    "title": 'Kannil (From "Kappela") (Original Motion Picture Soundtrack)',
+                    "artists": [{"name": "Sushin Shyam"}, {"name": "Shweta Mohan"}],
+                    "duration_seconds": 209,
+                }
+            ]
+            if filter == "songs"
+            else []
+        ),
+    )
+    res_k, reason_k = matcher.match(ost_dash)
+    assert res_k is not None, reason_k
+    assert res_k.video_id == "kannil_vid"
+
+    ver_dash = CsvTrack(
+        0, "spotify:track:shaba", "Shaba Shaba - Version, 01", "Suresh Peters, Sunitha Sarathy", "Runway", "2004", "", 348000, None
+    )
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: (
+            [
+                {
+                    "videoId": "shaba_vid",
+                    "title": "Shaba Shaba (Version, 01)",
+                    "artists": [{"name": "Suresh Peters"}, {"name": "Sunitha Sarathy"}],
+                    "duration_seconds": 349,
+                }
+            ]
+            if filter == "songs"
+            else []
+        ),
+    )
+    res_s, reason_s = matcher.match(ver_dash)
+    assert res_s is not None, reason_s
+    assert res_s.video_id == "shaba_vid"
+
+    pipe_tr = CsvTrack(
+        0, "spotify:track:kaad", "Kaadaniyum Kaalchilambe", "K. J. Yesudas, K. S. Chithra", "Pulimurugan", "2016", "", 238000, None
+    )
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: (
+            []
+            if filter == "songs"
+            else [
+                {
+                    "videoId": "kaad_vid",
+                    "title": "Kaadaniyum Kalchilambe | Pulimurugan | K J Yesudas | K S Chithra",
+                    "artists": [{"name": "K. J. Yesudas"}, {"name": "K. S. Chithra"}],
+                    "duration_seconds": 236,
+                }
+            ]
+        ),
+    )
+    res_p, reason_p = matcher.match(pipe_tr)
+    assert res_p is not None, reason_p
+    assert res_p.video_id == "kaad_vid"

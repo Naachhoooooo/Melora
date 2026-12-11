@@ -41,8 +41,13 @@ _NOISE_PATTERNS = [
     re.compile(r"\s*-\s*(?:20\d\d|19\d\d)\s*remaster(?:ed)?(?:\s+version)?", re.IGNORECASE),
     re.compile(r"\s*[\(\[]\s*(?:20\d\d|19\d\d)?\s*remaster(?:ed)?(?:\s+version)?\s*[\)\]]", re.IGNORECASE),
     re.compile(r"\s*-\s*version,?\s*\d+", re.IGNORECASE),
+    re.compile(r"\s*[\(\[]\s*version,?\s*\d+\s*[\)\]]", re.IGNORECASE),
     re.compile(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^)\]]+[\)\]]", re.IGNORECASE),
     re.compile(r"\s*-\s*(?:single|album|soundtrack)\s+version", re.IGNORECASE),
+    re.compile(
+        r"\s*-\s*(?:original\s+(?:motion\s+picture\s+)?soundtrack|motion\s+picture\s+soundtrack|ost)\s*$",
+        re.IGNORECASE,
+    ),
 ]
 
 _ALBUM_NOISE_RE = re.compile(
@@ -406,6 +411,11 @@ def _score_candidate(
         left_folded = _fold_text(left)
         if any(fuzz.token_set_ratio(a, left_folded) >= 72 for a in ctx.sp_artist_list):
             ca_title_candidates.append(_fold_text(normalize_title(right)))
+    if not is_song and "|" in cand_title:
+        for seg in cand_title.split("|"):
+            seg_clean = _fold_text(normalize_title(seg))
+            if len(seg_clean) >= 3:
+                ca_title_candidates.append(seg_clean)
 
     title_sim = max(
         max(fuzz.ratio(ctx.sp_title, ct), fuzz.token_sort_ratio(ctx.sp_title, ct))

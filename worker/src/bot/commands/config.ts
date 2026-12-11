@@ -167,6 +167,12 @@ export async function provisionBackendTopics(
     }
     const createdTopic = await bot.api.createForumTopic(chatId, spec.name);
     await setSetting(env.DB, spec.key, String(createdTopic.message_thread_id));
+    if (spec.key === "topic_dead_letter") {
+      // Clear stale message IDs from any previously deleted #dead-letter topic so cards repost cleanly
+      await env.DB.prepare(
+        "UPDATE dead_letter SET dl_msg_id = NULL, status = 'open' WHERE status IN ('open', 'queued')"
+      ).run();
+    }
     created++;
   }
 

@@ -851,6 +851,46 @@ nodeApi.post("/playlist/status", async (c) => {
   return c.json({ ok: true });
 });
 
+// Helper to publish a dead-letter card into #dead-letter and store its message ID
+async function postDeadLetterCard(
+  env: Env,
+  dlId: number,
+  info: {
+    playlist_name: string;
+    title: string;
+    artists: string;
+    isrc: string | null;
+    duration_ms: number;
+    reason: string;
+  }
+): Promise<void> {
+  const cfg = await getGroupConfig(env.DB);
+  if (!cfg.backendChatId || !cfg.topicDeadLetter) return;
+  const durSec = Math.round((info.duration_ms ?? 0) / 1000);
+  const dur = `${String(Math.floor(durSec / 60)).padStart(2, "0")}:${String(durSec % 60).padStart(2, "0")}`;
+  const html = [
+    `<b>Match Failed · ${esc(info.playlist_name)}</b>`,
+    `<b>Track</b> · <code>${esc(info.title)}</code> — <i>${esc(info.artists)}</i>`,
+    `<b>ISRC</b> · <code>${esc(info.isrc ?? "None")}</code> · <b>Duration</b> · <code>${dur}</code>`,
+    `<b>Reason</b> · <code>${esc(info.reason)}</code>`,
+    "",
+    "<i>Reply directly to this message with a YouTube or YouTube Music URL to override.</i>",
+  ].join("\n");
+  const kb = new InlineKeyboard()
+    .text("Retry Match", `dl:ret:${dlId}`)
+    .text("Ignore Track", `dl:ign:${dlId}`);
+
+  const bot = createBot(env);
+  const sent = await bot.api.sendMessage(cfg.backendChatId, html, {
+    message_thread_id: cfg.topicDeadLetter,
+    parse_mode: "HTML",
+    reply_markup: kb,
+  });
+  await env.DB.prepare("UPDATE dead_letter SET dl_msg_id = ? WHERE id = ?")
+    .bind(sent.message_id, dlId)
+    .run();
+}
+
 // 11. Report dead-letter failure (deduplicated per playlist + track) & post card in #dead-letter
 nodeApi.post("/dead-letter", async (c) => {
   const auth = await requireActiveSession(c.env, c.req.raw);
@@ -885,9 +925,19 @@ nodeApi.post("/dead-letter", async (c) => {
     .first<{ id: number; dl_msg_id: number | null }>();
 
   if (existing) {
-    await c.env.DB.prepare("UPDATE dead_letter SET reason = ? WHERE id = ?")
+    await c.env.DB.prepare("UPDATE dead_letter SET reason = ?, status = 'open' WHERE id = ?")
       .bind(reason, existing.id)
       .run();
+    if (!existing.dl_msg_id) {
+      await postDeadLetterCard(c.env, existing.id, {
+        playlist_name: body.playlist_name ?? slug,
+        title: body.title,
+        artists: body.artists,
+        isrc: body.isrc ?? null,
+        duration_ms: body.duration_ms ?? 0,
+        reason,
+      });
+    }
     return c.json({ ok: true, dead_letter_id: existing.id, deduplicated: true });
   }
 
@@ -908,32 +958,14 @@ nodeApi.post("/dead-letter", async (c) => {
     .run();
   const dlId = Number(ins.meta.last_row_id);
 
-  const cfg = await getGroupConfig(c.env.DB);
-  if (cfg.backendChatId && cfg.topicDeadLetter) {
-    const durSec = Math.round((body.duration_ms ?? 0) / 1000);
-    const dur = `${String(Math.floor(durSec / 60)).padStart(2, "0")}:${String(durSec % 60).padStart(2, "0")}`;
-    const html = [
-      `<b>Match Failed · ${esc(body.playlist_name ?? slug)}</b>`,
-      `<b>Track</b> · <code>${esc(body.title)}</code> — <i>${esc(body.artists)}</i>`,
-      `<b>ISRC</b> · <code>${esc(body.isrc ?? "None")}</code> · <b>Duration</b> · <code>${dur}</code>`,
-      `<b>Reason</b> · <code>${esc(reason)}</code>`,
-      "",
-      "<i>Reply directly to this message with a YouTube or YouTube Music URL to override.</i>",
-    ].join("\n");
-    const kb = new InlineKeyboard()
-      .text("Retry Match", `dl:ret:${dlId}`)
-      .text("Ignore Track", `dl:ign:${dlId}`);
-
-    const bot = createBot(c.env);
-    const sent = await bot.api.sendMessage(cfg.backendChatId, html, {
-      message_thread_id: cfg.topicDeadLetter,
-      parse_mode: "HTML",
-      reply_markup: kb,
-    });
-    await c.env.DB.prepare("UPDATE dead_letter SET dl_msg_id = ? WHERE id = ?")
-      .bind(sent.message_id, dlId)
-      .run();
-  }
+  await postDeadLetterCard(c.env, dlId, {
+    playlist_name: body.playlist_name ?? slug,
+    title: body.title,
+    artists: body.artists,
+    isrc: body.isrc ?? null,
+    duration_ms: body.duration_ms ?? 0,
+    reason,
+  });
 
   return c.json({ ok: true, dead_letter_id: dlId });
 });
@@ -1048,6 +1080,21 @@ nodeApi.post("/job/complete", async (c) => {
       .bind(body.job_id)
       .first<{ ingest_msg_id: number | null; payload_json: string | null }>(),
   ]);
+
+  if (body.status === "failed" && jobRow?.payload_json) {
+    try {
+      const p = JSON.parse(jobRow.payload_json) as { dead_letter_id?: number | null };
+      if (typeof p.dead_letter_id === "number") {
+        await c.env.DB.prepare(
+          "UPDATE dead_letter SET status = 'open' WHERE id = ? AND status = 'queued'"
+        )
+          .bind(p.dead_letter_id)
+          .run();
+      }
+    } catch {
+      // ignore invalid payload_json
+    }
+  }
 
   const bot = createBot(c.env);
   const targets = resolveSyncCardTargets(

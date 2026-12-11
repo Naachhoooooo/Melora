@@ -1359,4 +1359,44 @@ describe("Melora Worker Production Suite", () => {
     const parsed = JSON.parse(job!.payload_json) as { override_url: string };
     expect(parsed.override_url).toBe("https://m.youtube.com/watch?v=abcDEF12345");
   });
+
+  it("reposts dead-letter cards when dl_msg_id was cleared and reopens failed retry jobs", async () => {
+    const tg = mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_dead_letter', '446', ?)").bind(now),
+      env.DB.prepare("INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'dl', ?)").bind(keyId, pubB64, now),
+      env.DB.prepare("INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_dl', ?, 'dl', '1.2.3.4', 'drain', 'approved', ?, ?)").bind(keyId, now + 3600, now),
+      env.DB.prepare("INSERT INTO dead_letter (id, playlist_slug, spotify_uri, title, artists, isrc, duration_ms, reason, dl_msg_id, status, created_at) VALUES (501, 'undertow.csv', 'spotify:track:orphan1', 'Orphan Song', 'Artist Y', NULL, 200000, 'Retry failed', NULL, 'queued', ?)").bind(now),
+    ]);
+
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_dl");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_dl", { headers: pollH })
+    ).json()) as { session_jwt: string };
+
+    const dlBody = JSON.stringify({
+      playlist_slug: "undertow.csv",
+      playlist_name: "Undertow",
+      spotify_uri: "spotify:track:orphan1",
+      title: "Orphan Song",
+      artists: "Artist Y",
+      isrc: null,
+      duration_ms: 200000,
+      reason: "Below threshold",
+    });
+    const dlH = await signHeaders(keyId, privateKey, "POST", "/api/node/dead-letter", dlBody);
+    const dlRes = await exports.default.fetch("https://example.com/api/node/dead-letter", {
+      method: "POST",
+      headers: { ...dlH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: dlBody,
+    });
+    expect(dlRes.status).toBe(200);
+    const dlRow = await env.DB.prepare("SELECT status, dl_msg_id FROM dead_letter WHERE id = 501").first<{ status: string; dl_msg_id: number | null }>();
+    expect(dlRow?.status).toBe("open");
+    expect(dlRow?.dl_msg_id).not.toBeNull();
+    expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes("Orphan Song") && c.body.includes(`"message_thread_id":446`))).toBe(true);
+  });
 });
