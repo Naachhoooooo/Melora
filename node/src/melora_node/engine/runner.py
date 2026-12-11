@@ -867,6 +867,28 @@ class NodeRunner:
             cookies_file=self.worker.cfg.cookies_file,
         )
 
+    def _mirror_audio_to_local(
+        self,
+        track: CsvTrack,
+        *,
+        src_path: Path | None = None,
+        raw_bytes: bytes | None = None,
+        overwrite: bool = False,
+    ) -> None:
+        lib_dir = self.worker.cfg.local_library_dir
+        if not (lib_dir and self.worker.cfg.mirror_local_library):
+            return
+        try:
+            self.local_index.archive_file(
+                lib_dir,
+                track,
+                src_path=src_path,
+                raw_bytes=raw_bytes,
+                overwrite=overwrite,
+            )
+        except Exception as exc:
+            self.emit("WARN", f"Local archive save failed ({track.title}): {exc}")
+
     async def _run_override_job(
         self, job: dict[str, Any], boot: dict[str, Any]
     ) -> tuple[int | None, str]:
@@ -957,6 +979,7 @@ class NodeRunner:
                 caption=caption,
                 on_progress=self._apply_transfer_progress,
             )
+            self._mirror_audio_to_local(track, src_path=media.audio_path, overwrite=True)
             await self.worker.commit_tracks(
                 [
                     {
@@ -1230,6 +1253,21 @@ class NodeRunner:
 
         prefetch_idx = -1
         prefetch_task: asyncio.Task[tuple[str, Any, PreparedMedia | None]] | None = None
+        backfill_sem = asyncio.Semaphore(2)
+        backfill_tasks: list[asyncio.Task[None]] = []
+
+        async def _backfill_cached_to_local(tr: CsvTrack, file_id: str) -> None:
+            async with backfill_sem:
+                if self._stop_event.is_set() or self._abort_job:
+                    return
+                try:
+                    raw = await self.tg.download_file_bytes(file_id)
+                    await loop.run_in_executor(
+                        self.executor,
+                        lambda: self._mirror_audio_to_local(tr, raw_bytes=raw),
+                    )
+                except Exception as exc:
+                    self.emit("WARN", f"Local backfill skipped ({tr.title}): {exc}")
 
         try:
             for idx, track in enumerate(tracks):
@@ -1243,6 +1281,17 @@ class NodeRunner:
                 cached = cached_map.get(track.spotify_uri)
                 if cached:
                     cached_size = int(cached.get("file_size_bytes") or 0)
+                    if (
+                        self.worker.cfg.local_library_dir
+                        and self.worker.cfg.mirror_local_library
+                        and 0 < cached_size <= 19 * 1024 * 1024
+                        and self.local_index.find(track) is None
+                    ):
+                        backfill_tasks.append(
+                            asyncio.create_task(
+                                _backfill_cached_to_local(track, str(cached["backend_file_id"]))
+                            )
+                        )
                     playlist_cached += 1
                     self.snapshot.cached += 1
                     self.snapshot.stage = "Reusing #backend cache"
@@ -1525,6 +1574,13 @@ class NodeRunner:
                         "BACKEND",
                         f"#{up.message_id} · {track.title} · {_fmt_bytes_short(up.file_size_bytes)}",
                     )
+                    if match.source != "local":
+                        await loop.run_in_executor(
+                            self.executor,
+                            lambda tr=track, ap=media.audio_path: self._mirror_audio_to_local(
+                                tr, src_path=ap
+                            ),
+                        )
                     cached_map[track.spotify_uri] = {
                         "backend_file_id": up.file_id,
                         "file_size_bytes": up.file_size_bytes,
@@ -1585,6 +1641,8 @@ class NodeRunner:
                     await active_commit_task
                 except Exception as exc:
                     self.emit("WARN", f"Deferred track commit check: {exc}")
+            if backfill_tasks:
+                await asyncio.gather(*backfill_tasks, return_exceptions=True)
             if pending_track_commits:
                 try:
                     await _flush_pending_commits(raise_on_error=True)

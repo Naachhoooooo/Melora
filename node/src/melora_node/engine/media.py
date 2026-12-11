@@ -236,6 +236,10 @@ def _tag_m4a(audio_path: Path, track: CsvTrack, cover_path: Path | None) -> int:
         mp4["----:com.apple.iTunes:ISRC"] = [
             MP4FreeForm(track.isrc.encode("utf-8"), dataformat=AtomDataType.UTF8)
         ]
+    if track.spotify_uri:
+        mp4["----:com.apple.iTunes:SPOTIFY_URI"] = [
+            MP4FreeForm(track.spotify_uri.encode("utf-8"), dataformat=AtomDataType.UTF8)
+        ]
     if cover_path and cover_path.exists():
         mp4["covr"] = [MP4Cover(cover_path.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
     mp4.save()

@@ -1231,5 +1231,128 @@ async def test_runner_prefers_local_library_before_youtube(
         await worker.aclose()
 
 
+@pytest.mark.asyncio
+async def test_local_archive_mirrors_downloads_and_backfills_without_clobbering_lossless(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mutagen.flac import FLAC
+    from melora_node.engine.local_lib import LocalLibraryIndex
+    from melora_node.engine.matcher import MatchResult
+    from melora_node.engine.media import PreparedMedia
+    from melora_node.engine.tg_upload import BackendUploadResult
+
+    priv = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    records_dir = tmp_path / "Records Club"
+    records_dir.mkdir()
+
+    # Pre-existing lossless master must NOT be overwritten by a lossy backfill
+    existing_flac = records_dir / "Artist One - Existing Lossless.flac"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-sample_fmt", "s16", "-ar", "44100", str(existing_flac),
+        ],
+        check=True,
+    )
+    fl = FLAC(str(existing_flac))
+    fl["title"] = ["Existing Lossless"]
+    fl["artist"] = ["Artist One"]
+    fl["isrc"] = ["ISRC_KEEP"]
+    fl.save()
+
+    sample_m4a = tmp_path / "dl.m4a"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=500:duration=1",
+            "-c:a", "aac", str(sample_m4a),
+        ],
+        check=True,
+    )
+    thumb = tmp_path / "t.jpg"
+    thumb.write_bytes(b"jpg")
+
+    cfg = NodeConfig(
+        worker_url="https://worker.example",
+        key_id="ed25519_arc",
+        hostname="win-pc",
+        local_library_dir=str(records_dir),
+        mirror_local_library=True,
+    )
+    vault = SessionVault("ses_arc", "jwt_arc", "123:tok", int(time.time()) + 3600)
+    worker = WorkerClient(cfg, Ed25519KeyStore("ed25519_arc"), vault)
+    runner = NodeRunner(worker, vault, watch_mode=False)
+    runner.local_index = LocalLibraryIndex.scan(records_dir)
+
+    monkeypatch.setattr(
+        runner.matcher,
+        "match",
+        lambda tr: (
+            MatchResult("yt_new1", "https://music.youtube.com/watch?v=yt_new1", "isrc", 100.0, tr.title),
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        "melora_node.engine.runner.download_and_prepare",
+        lambda jid, tr, url, cb=None, **k: PreparedMedia(
+            sample_m4a, thumb, 180, sample_m4a.stat().st_size, tmp_path / "unused_arc"
+        ),
+    )
+    monkeypatch.setattr(
+        runner.tg,
+        "upload_to_backend",
+        lambda *a, **k: _async_val(BackendUploadResult("FID_NEW", 701, 4096)),
+    )
+    monkeypatch.setattr(
+        runner.tg,
+        "download_file_bytes",
+        lambda fid: _async_val(sample_m4a.read_bytes()),
+    )
+    monkeypatch.setattr(worker, "commit_tracks", lambda items: _async_val(None))
+    monkeypatch.setattr(worker, "commit_playlist", lambda pl: _async_val(None))
+    monkeypatch.setattr(runner.tg, "create_forum_topic", lambda *a, **k: _async_val(55))
+    monkeypatch.setattr(runner.tg, "send_frontend_bundle", lambda *a, **k: _async_val([1, 2, 3]))
+
+    tr_cached_missing = CsvTrack(
+        0, "spotify:track:c1", "Cached Track", "Artist C", "Alb", "2026", "", 1000, "ISRC_C1"
+    )
+    tr_keep_lossless = CsvTrack(
+        1, "spotify:track:c2", "Existing Lossless", "Artist One", "Alb", "2026", "", 1000, "ISRC_KEEP"
+    )
+    tr_new_yt = CsvTrack(
+        2, "spotify:track:n1", "Fresh Song (feat. Guest)", "Artist N, Guest", "Alb", "2026", "", 1000, "ISRC_N1"
+    )
+
+    try:
+        await runner._sync_single_playlist(
+            job_id=15,
+            slug="records.csv",
+            previous_slug=None,
+            display_name="Records",
+            csv_sha256="sha_rc",
+            tracks=[tr_cached_missing, tr_keep_lossless, tr_new_yt],
+            existing_refs=[],
+            cached_map={
+                tr_cached_missing.spotify_uri: {"backend_file_id": "FID_C1", "file_size_bytes": 2048},
+                tr_keep_lossless.spotify_uri: {"backend_file_id": "FID_C2", "file_size_bytes": 2048},
+            },
+            old_thread_id=None,
+            fe_chat=-1001,
+            be_chat=-1002,
+            be_topic=10,
+            reorder_guard=50,
+            force_rotation=False,
+        )
+        assert existing_flac.exists()
+        assert (records_dir / "Artist C - Cached Track.m4a").exists()
+        assert (records_dir / "Artist N - Fresh Song.m4a").exists()
+        assert not (records_dir / "Artist One - Existing Lossless.m4a").exists()
+    finally:
+        await runner.tg.aclose()
+        await worker.aclose()
+
+
 async def _async_val(val: Any) -> Any:
     return val

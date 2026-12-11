@@ -20,6 +20,7 @@ class NodeConfig:
     cookies_browser: str | None = None
     cookies_file: str | None = None
     local_library_dir: str | None = None
+    mirror_local_library: bool = True
 
     @classmethod
     def load(cls) -> NodeConfig:
@@ -31,6 +32,8 @@ class NodeConfig:
         browser = str(raw.get("cookies_browser") or "").strip() or None
         cookie_path = str(raw.get("cookies_file") or "").strip() or None
         local_dir = str(raw.get("local_library_dir") or "").strip() or None
+        mirror_raw = raw.get("mirror_local_library")
+        mirror = True if mirror_raw is None else bool(mirror_raw)
         return cls(
             worker_url=str(raw["worker_url"]).rstrip("/"),
             key_id=str(raw["key_id"]),
@@ -38,9 +41,14 @@ class NodeConfig:
             cookies_browser=browser,
             cookies_file=cookie_path,
             local_library_dir=local_dir,
+            mirror_local_library=mirror,
         )
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        payload = {k: v for k, v in asdict(self).items() if v is not None}
+        payload = {
+            k: v
+            for k, v in asdict(self).items()
+            if v is not None and not (k == "mirror_local_library" and v is True)
+        }
         CONFIG_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
