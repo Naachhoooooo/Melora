@@ -19,6 +19,7 @@ class NodeConfig:
     hostname: str
     cookies_browser: str | None = None
     cookies_file: str | None = None
+    local_library_dir: str | None = None
 
     @classmethod
     def load(cls) -> NodeConfig:
@@ -29,12 +30,14 @@ class NodeConfig:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
         browser = str(raw.get("cookies_browser") or "").strip() or None
         cookie_path = str(raw.get("cookies_file") or "").strip() or None
+        local_dir = str(raw.get("local_library_dir") or "").strip() or None
         return cls(
             worker_url=str(raw["worker_url"]).rstrip("/"),
             key_id=str(raw["key_id"]),
             hostname=str(raw.get("hostname") or socket.gethostname()),
             cookies_browser=browser,
             cookies_file=cookie_path,
+            local_library_dir=local_dir,
         )
 
     def save(self) -> None:

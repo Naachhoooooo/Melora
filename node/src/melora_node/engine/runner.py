@@ -22,8 +22,16 @@ from .bundler import (
     plan_bundle_update,
     publish_bundles_to_topic,
 )
-from .matcher import TrackMatcher
-from .media import BotCheckError, PreparedMedia, TransferProgress, download_and_prepare, purge_all_staging
+from .local_lib import LocalLibraryIndex
+from .matcher import MatchResult, TrackMatcher
+from .media import (
+    BotCheckError,
+    PreparedMedia,
+    TransferProgress,
+    download_and_prepare,
+    prepare_local_media,
+    purge_all_staging,
+)
 from .parser import (
     CsvTrack,
     ParsedPlaylist,
@@ -139,6 +147,7 @@ def format_backend_caption(
     score: float | None = None,
     video_id: str | None = None,
     yt_url: str | None = None,
+    codec_label: str | None = None,
 ) -> str:
     """Format clean Swiss Minimal HTML caption for #backend audio vault messages (<= 1024 chars)."""
     title = (track.title or "").strip() or "Unknown Track"
@@ -152,6 +161,13 @@ def format_backend_caption(
         badge = "ISRC"
     elif match_source == "override":
         badge = "OVERRIDE"
+    elif match_source == "local":
+        if codec_label and codec_label.startswith("ALAC"):
+            badge = "LOCAL 16-BIT"
+        elif codec_label:
+            badge = f"LOCAL {codec_label.upper()}"
+        else:
+            badge = "LOCAL"
     elif score is not None:
         badge = f"FUZZY {round(score)}%"
     else:
@@ -211,6 +227,7 @@ class NodeRunner:
         self.vault = vault
         self.tg = TelegramMediaClient(vault)
         self.matcher = TrackMatcher()
+        self.local_index = LocalLibraryIndex([])
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="melora-media")
         self.snapshot = LiveSnapshot(watch_mode=watch_mode)
         self._on_event = on_event
@@ -443,6 +460,16 @@ class NodeRunner:
         status = "done"
 
         try:
+            if self.worker.cfg.local_library_dir:
+                loop = asyncio.get_running_loop()
+                self.local_index = await loop.run_in_executor(
+                    self.executor, LocalLibraryIndex.scan, self.worker.cfg.local_library_dir
+                )
+                if self.local_index.entries:
+                    self.emit(
+                        "INFO",
+                        f"Indexed {len(self.local_index.entries)} local audio files (Priority 0)",
+                    )
             if job_type == "sync":
                 changelog_sections, unchanged_count = await self._run_sync_job(job, boot)
             elif job_type in ("soft_rebuild", "hard_rebuild"):
@@ -1151,6 +1178,33 @@ class NodeRunner:
         async def _prepare_uncached(
             cand: CsvTrack, progress_cb: Any
         ) -> tuple[str, Any, PreparedMedia | None]:
+            local_hit = self.local_index.find(cand)
+            if local_hit is not None:
+                try:
+                    prep = await loop.run_in_executor(
+                        self.executor,
+                        lambda: prepare_local_media(
+                            job_id,
+                            cand,
+                            local_hit.path,
+                            progress_cb,
+                            is_lossless=local_hit.is_lossless,
+                        ),
+                    )
+                    m_local = MatchResult(
+                        video_id="",
+                        url="",
+                        source="local",
+                        score=100.0,
+                        matched_title=local_hit.path.name,
+                    )
+                    return "ok", m_local, prep
+                except Exception as exc:
+                    self.emit(
+                        "WARN",
+                        f"Local file prep failed ({local_hit.path.name}): {exc}; falling back to YouTube",
+                    )
+
             match, reason = await loop.run_in_executor(self.executor, self.matcher.match, cand)
             if not match:
                 return "match_fail", reason, None
@@ -1224,11 +1278,19 @@ class NodeRunner:
                     if prep_kind in ("ok", "bot_check", "dl_fail"):
                         m_obj = prep_info[0] if isinstance(prep_info, tuple) else prep_info
                         isrc_tag = f" · {track.isrc}" if track.isrc else ""
-                        self.emit(
-                            "MATCH",
-                            f"{m_obj.source.upper()} {m_obj.score:.0f}% · {track.title}{isrc_tag} (yt:{m_obj.video_id})",
-                        )
-                        self.snapshot.track_meta = f"{m_obj.source.upper()} · yt:{m_obj.video_id}"
+                        if m_obj.source == "local":
+                            codec_tag = media.codec_label if media else "LOCAL"
+                            self.emit(
+                                "MATCH",
+                                f"LOCAL {codec_tag} · {track.title}{isrc_tag} ({m_obj.matched_title})",
+                            )
+                            self.snapshot.track_meta = f"LOCAL · {codec_tag}"
+                        else:
+                            self.emit(
+                                "MATCH",
+                                f"{m_obj.source.upper()} {m_obj.score:.0f}% · {track.title}{isrc_tag} (yt:{m_obj.video_id})",
+                            )
+                            self.snapshot.track_meta = f"{m_obj.source.upper()} · yt:{m_obj.video_id}"
                 else:
                     if prefetch_task is not None:
                         old_task = prefetch_task
@@ -1246,41 +1308,85 @@ class NodeRunner:
                     self.snapshot.stage = "Matching Audio"
                     self._reset_file_transfer("-")
                     self.push_snapshot()
-                    match, reason = await loop.run_in_executor(
-                        self.executor, self.matcher.match, track
-                    )
-                    if not match:
-                        prep_kind, prep_info, media = "match_fail", reason, None
-                    else:
+
+                    local_hit = self.local_index.find(track)
+                    prep_kind = ""
+                    prep_info = None
+                    media = None
+                    if local_hit is not None:
                         isrc_tag = f" · {track.isrc}" if track.isrc else ""
-                        self.emit(
-                            "MATCH",
-                            f"{match.source.upper()} {match.score:.0f}% · {track.title}{isrc_tag} (yt:{match.video_id})",
+                        self.snapshot.stage = (
+                            "Packaging 16-bit ALAC" if local_hit.is_lossless else "Packaging Local Audio"
                         )
-                        self.snapshot.stage = "Downloading M4A + HD Art"
-                        self.snapshot.track_meta = f"{match.source.upper()} · yt:{match.video_id}"
-                        self._reset_file_transfer("DL")
+                        self._reset_file_transfer("PREP")
                         self.push_snapshot()
-                        dl_track = (
-                            replace(track, album_image_url=match.thumb_url)
-                            if not track.album_image_url and match.thumb_url
-                            else track
-                        )
-                        transfer_cb = self._make_transfer_cb(loop)
                         try:
                             media = await loop.run_in_executor(
                                 self.executor,
-                                self._download_media,
-                                job_id,
-                                dl_track,
-                                match.url,
-                                transfer_cb,
+                                lambda: prepare_local_media(
+                                    job_id,
+                                    track,
+                                    local_hit.path,
+                                    self._make_transfer_cb(loop),
+                                    is_lossless=local_hit.is_lossless,
+                                ),
                             )
-                            prep_kind, prep_info = "ok", match
-                        except BotCheckError as exc:
-                            prep_kind, prep_info, media = "bot_check", (match, str(exc)), None
+                            m_local = MatchResult(
+                                video_id="",
+                                url="",
+                                source="local",
+                                score=100.0,
+                                matched_title=local_hit.path.name,
+                            )
+                            self.emit(
+                                "MATCH",
+                                f"LOCAL {media.codec_label} · {track.title}{isrc_tag} ({local_hit.path.name})",
+                            )
+                            self.snapshot.track_meta = f"LOCAL · {media.codec_label}"
+                            prep_kind, prep_info = "ok", m_local
                         except Exception as exc:
-                            prep_kind, prep_info, media = "dl_fail", (match, str(exc)[:180]), None
+                            self.emit(
+                                "WARN",
+                                f"Local file prep failed ({local_hit.path.name}): {exc}; falling back to YouTube",
+                            )
+                            media = None
+
+                    if prep_kind != "ok":
+                        match, reason = await loop.run_in_executor(
+                            self.executor, self.matcher.match, track
+                        )
+                        if not match:
+                            prep_kind, prep_info, media = "match_fail", reason, None
+                        else:
+                            isrc_tag = f" · {track.isrc}" if track.isrc else ""
+                            self.emit(
+                                "MATCH",
+                                f"{match.source.upper()} {match.score:.0f}% · {track.title}{isrc_tag} (yt:{match.video_id})",
+                            )
+                            self.snapshot.stage = "Downloading M4A + HD Art"
+                            self.snapshot.track_meta = f"{match.source.upper()} · yt:{match.video_id}"
+                            self._reset_file_transfer("DL")
+                            self.push_snapshot()
+                            dl_track = (
+                                replace(track, album_image_url=match.thumb_url)
+                                if not track.album_image_url and match.thumb_url
+                                else track
+                            )
+                            transfer_cb = self._make_transfer_cb(loop)
+                            try:
+                                media = await loop.run_in_executor(
+                                    self.executor,
+                                    self._download_media,
+                                    job_id,
+                                    dl_track,
+                                    match.url,
+                                    transfer_cb,
+                                )
+                                prep_kind, prep_info = "ok", match
+                            except BotCheckError as exc:
+                                prep_kind, prep_info, media = "bot_check", (match, str(exc)), None
+                            except Exception as exc:
+                                prep_kind, prep_info, media = "dl_fail", (match, str(exc)[:180]), None
 
                 if prep_kind == "match_fail":
                     reason = str(prep_info)
@@ -1390,7 +1496,7 @@ class NodeRunner:
                     size_str = _fmt_bytes_short(media.file_size_bytes)
                     self.snapshot.stage = "Uploading to #backend"
                     self.snapshot.track_size_label = size_str
-                    self.snapshot.track_meta = f"M4A · {size_str}"
+                    self.snapshot.track_meta = f"{media.codec_label} · {size_str}"
                     self._reset_file_transfer("UP")
                     self.snapshot.file_total_bytes = media.file_size_bytes
                     self.push_snapshot()
@@ -1400,8 +1506,9 @@ class NodeRunner:
                         playlist_name=display_name,
                         file_size_bytes=media.file_size_bytes,
                         score=match.score,
-                        video_id=match.video_id,
-                        yt_url=match.url,
+                        video_id=match.video_id or None,
+                        yt_url=match.url or None,
+                        codec_label=media.codec_label,
                     )
                     up = await self.tg.upload_to_backend(
                         be_chat,
@@ -1430,7 +1537,7 @@ class NodeRunner:
                             "artists": track.artists,
                             "album": track.album or None,
                             "duration_ms": track.duration_ms,
-                            "yt_video_id": match.video_id,
+                            "yt_video_id": match.video_id or None,
                             "backend_file_id": up.file_id,
                             "backend_msg_id": up.message_id,
                             "file_size_bytes": up.file_size_bytes,

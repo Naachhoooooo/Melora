@@ -1079,5 +1079,157 @@ async def test_runner_pipelines_next_track_during_upload(
         await worker.aclose()
 
 
+def test_local_library_scan_and_16bit_alac_with_256k_aac_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mutagen.flac import FLAC
+    from mutagen.mp4 import MP4
+    import melora_node.engine.media as media_mod
+    from melora_node.engine.local_lib import LocalLibraryIndex
+
+    monkeypatch.setattr(media_mod, "STAGING_ROOT", tmp_path / "staging")
+    lib_dir = tmp_path / "music"
+    lib_dir.mkdir()
+    flac_path = lib_dir / "song_24bit.flac"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-sample_fmt", "s32", "-ar", "48000", str(flac_path),
+        ],
+        check=True,
+    )
+    fl = FLAC(str(flac_path))
+    fl["title"] = ["Midnight City"]
+    fl["artist"] = ["M83"]
+    fl["isrc"] = ["FRZ111100123"]
+    fl.save()
+
+    idx = LocalLibraryIndex.scan(lib_dir)
+    assert len(idx.entries) == 1
+    assert idx.entries[0].is_lossless is True
+
+    track = CsvTrack(
+        0, "spotify:track:m83", "Midnight City", "M83", "Hurry Up", "2011", "", 2000, "FRZ111100123"
+    )
+    hit = idx.find(track)
+    assert hit is not None and hit.path == flac_path
+
+    # 1. Standard size fits 16-bit/44.1kHz ALAC inside .m4a
+    prep = media_mod.prepare_local_media(91, track, flac_path, is_lossless=True)
+    try:
+        assert prep.codec_label == "ALAC 16-bit"
+        mp4 = MP4(str(prep.audio_path))
+        assert mp4.info.codec == "alac"
+        assert getattr(mp4.info, "bits_per_sample", 16) == 16
+        assert bytes(mp4["----:com.apple.iTunes:ISRC"][0]) == b"FRZ111100123"
+    finally:
+        prep.cleanup()
+
+    # 2. When ALAC exceeds budget (uncompressed noise > 250 KB cap), falls back cleanly to 256k AAC
+    noise_flac = lib_dir / "noise_24bit.flac"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=3",
+            "-sample_fmt", "s32", "-ar", "48000", str(noise_flac),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(media_mod, "MAX_UPLOAD_BYTES", 280 * 1024)
+    prep_aac = media_mod.prepare_local_media(92, track, noise_flac, is_lossless=True)
+    try:
+        assert prep_aac.codec_label == "AAC 256k"
+        mp4_aac = MP4(str(prep_aac.audio_path))
+        assert str(mp4_aac.info.codec).startswith("mp4a")
+    finally:
+        prep_aac.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_runner_prefers_local_library_before_youtube(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mutagen.flac import FLAC
+    from melora_node.engine.local_lib import LocalLibraryIndex
+    from melora_node.engine.tg_upload import BackendUploadResult
+
+    priv = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    lib_dir = tmp_path / "flac_vault"
+    lib_dir.mkdir()
+    flac_path = lib_dir / "track.flac"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=520:duration=1",
+            "-sample_fmt", "s16", "-ar", "44100", str(flac_path),
+        ],
+        check=True,
+    )
+    fl = FLAC(str(flac_path))
+    fl["title"] = ["Local Master"]
+    fl["artist"] = ["Archive Artist"]
+    fl.save()
+
+    cfg = NodeConfig(
+        worker_url="https://worker.example",
+        key_id="ed25519_loc",
+        hostname="win-pc",
+        local_library_dir=str(lib_dir),
+    )
+    vault = SessionVault("ses_loc", "jwt_loc", "123:tok", int(time.time()) + 3600)
+    worker = WorkerClient(cfg, Ed25519KeyStore("ed25519_loc"), vault)
+    runner = NodeRunner(worker, vault, watch_mode=False)
+    runner.local_index = LocalLibraryIndex.scan(lib_dir)
+
+    import melora_node.engine.media as media_mod
+
+    monkeypatch.setattr(media_mod, "STAGING_ROOT", tmp_path / "staging")
+    yt_called: list[str] = []
+    monkeypatch.setattr(runner.matcher, "match", lambda tr: yt_called.append(tr.title) or (None, "no"))
+
+    captions: list[str] = []
+    committed: list[dict[str, Any]] = []
+
+    async def fake_upload(*args: Any, **kwargs: Any) -> BackendUploadResult:
+        captions.append(str(kwargs.get("caption") or ""))
+        return BackendUploadResult("FID_LOC", 301, 4096)
+
+    monkeypatch.setattr(runner.tg, "upload_to_backend", fake_upload)
+    monkeypatch.setattr(worker, "commit_tracks", lambda items: _async_val(committed.extend(items)))
+    monkeypatch.setattr(worker, "commit_playlist", lambda pl: _async_val(None))
+    monkeypatch.setattr(runner.tg, "create_forum_topic", lambda *a, **k: _async_val(88))
+    monkeypatch.setattr(runner.tg, "send_frontend_bundle", lambda *a, **k: _async_val([401]))
+
+    try:
+        await runner._sync_single_playlist(
+            job_id=10,
+            slug="local.csv",
+            previous_slug=None,
+            display_name="Local",
+            csv_sha256="sha_l",
+            tracks=[
+                CsvTrack(0, "spotify:track:loc1", "Local Master", "Archive Artist", "Alb", "2026", "", 1000, None)
+            ],
+            existing_refs=[],
+            cached_map={},
+            old_thread_id=None,
+            fe_chat=-1001,
+            be_chat=-1002,
+            be_topic=10,
+            reorder_guard=50,
+            force_rotation=False,
+        )
+        assert yt_called == []
+        assert committed and committed[0]["match_source"] == "local"
+        assert committed[0]["yt_video_id"] is None
+        assert "LOCAL 16-BIT" in captions[0]
+        assert "YouTube" not in captions[0]
+    finally:
+        await runner.tg.aclose()
+        await worker.aclose()
+
+
 async def _async_val(val: Any) -> Any:
     return val

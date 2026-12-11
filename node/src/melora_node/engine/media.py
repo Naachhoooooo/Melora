@@ -55,6 +55,7 @@ class PreparedMedia:
     duration_sec: int
     file_size_bytes: int
     work_dir: Path
+    codec_label: str = "AAC"
 
     def cleanup(self) -> None:
         shutil.rmtree(self.work_dir, ignore_errors=True)
@@ -245,6 +246,136 @@ def _tag_m4a(audio_path: Path, track: CsvTrack, cover_path: Path | None) -> int:
     )
 
 
+def _run_ffmpeg_audio(src_path: Path, out_m4a: Path, audio_args: list[str]) -> None:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-vn",
+        *audio_args,
+        "-movflags",
+        "+faststart",
+        str(out_m4a),
+    ]
+    subprocess.run(
+        cmd,
+        check=True,
+        timeout=120,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=_subprocess_flags(),
+    )
+
+
+def _finalize_m4a_container(
+    src_path: Path,
+    work_dir: Path,
+    track: CsvTrack,
+    *,
+    is_lossless: bool,
+    copy_if_aac: bool,
+) -> PreparedMedia:
+    """Package audio as 16-bit ALAC (.m4a) when lossless & <= 48 MB, else 256k AAC (.m4a)."""
+    embed_cover, thumb_path = _prepare_cover_art(track.album_image_url, work_dir)
+    tag_headroom = (
+        (embed_cover.stat().st_size if embed_cover and embed_cover.exists() else 0) + 128 * 1024
+    )
+    audio_budget = MAX_UPLOAD_BYTES - tag_headroom
+    audio_m4a = work_dir / "track.m4a"
+    codec_label = "AAC 256k"
+
+    try:
+        if is_lossless:
+            # First try bit-clean 16-bit/44.1kHz ALAC; copy directly if already 16-bit ALAC <= budget
+            can_copy_alac = False
+            if src_path.suffix.lower() == ".m4a":
+                try:
+                    info = MP4(str(src_path)).info
+                    can_copy_alac = (
+                        getattr(info, "codec", "") == "alac"
+                        and getattr(info, "bits_per_sample", 16) <= 16
+                        and src_path.stat().st_size <= audio_budget
+                    )
+                except Exception:
+                    can_copy_alac = False
+            if can_copy_alac:
+                _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "copy"])
+            else:
+                _run_ffmpeg_audio(
+                    src_path,
+                    audio_m4a,
+                    ["-c:a", "alac", "-sample_fmt", "s16p", "-ar", "44100"],
+                )
+            if audio_m4a.stat().st_size <= audio_budget:
+                codec_label = "ALAC 16-bit"
+            else:
+                # Backward-compatible 256k AAC fallback if lossless track exceeds 48 MB guard
+                _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "aac", "-b:a", "256k"])
+                codec_label = "AAC 256k"
+        elif copy_if_aac:
+            _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "copy"])
+            codec_label = "AAC"
+        else:
+            _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "aac", "-b:a", "256k"])
+            codec_label = "AAC 256k"
+    except Exception as exc:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise RuntimeError(f"ffmpeg container prep failed: {exc}") from exc
+
+    size_bytes = audio_m4a.stat().st_size
+    if size_bytes > MAX_UPLOAD_BYTES:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise RuntimeError(
+            f"Track size {size_bytes / (1024 * 1024):.1f} MB exceeds 48 MB Telegram Bot API guard"
+        )
+
+    duration_sec = _tag_m4a(audio_m4a, track, embed_cover)
+    final_size = audio_m4a.stat().st_size
+    if final_size > MAX_UPLOAD_BYTES:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise RuntimeError(
+            f"Tagged track size {final_size / (1024 * 1024):.1f} MB exceeds 48 MB Telegram Bot API guard"
+        )
+
+    return PreparedMedia(
+        audio_path=audio_m4a,
+        thumb_path=thumb_path,
+        duration_sec=duration_sec,
+        file_size_bytes=final_size,
+        work_dir=work_dir,
+        codec_label=codec_label,
+    )
+
+
+def prepare_local_media(
+    job_id: int,
+    track: CsvTrack,
+    source_path: Path,
+    on_progress: Callable[[TransferProgress], None] | None = None,
+    *,
+    is_lossless: bool = False,
+) -> PreparedMedia:
+    """Prepare a local audio file for Telegram upload (16-bit ALAC preferred, 256k AAC fallback)."""
+    track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
+    work_dir = STAGING_ROOT / f"job_{job_id}" / f"{track_hash}_loc"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if on_progress is not None:
+        src_sz = source_path.stat().st_size if source_path.exists() else 0
+        on_progress(TransferProgress(phase="process", done_bytes=src_sz, total_bytes=src_sz))
+
+    copy_if_aac = (not is_lossless) and source_path.suffix.lower() == ".m4a"
+    return _finalize_m4a_container(
+        source_path,
+        work_dir,
+        track,
+        is_lossless=is_lossless,
+        copy_if_aac=copy_if_aac,
+    )
+
+
 def download_and_prepare(
     job_id: int,
     track: CsvTrack,
@@ -354,58 +485,14 @@ def download_and_prepare(
         dl_size = downloaded.stat().st_size if downloaded.exists() else 0
         on_progress(TransferProgress(phase="process", done_bytes=dl_size, total_bytes=dl_size))
 
-    audio_m4a = work_dir / "track.m4a"
     acodec = str(info.get("acodec") or "").lower()
     is_aac = downloaded.suffix.lower() == ".m4a" or acodec.startswith("mp4a") or acodec == "aac"
-    audio_args = ["-c:a", "copy"] if is_aac else ["-c:a", "aac", "-b:a", "256k"]
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-loglevel",
-        "error",
-        "-i",
-        str(downloaded),
-        "-vn",
-        *audio_args,
-        "-movflags",
-        "+faststart",
-        str(audio_m4a),
-    ]
-    try:
-        subprocess.run(
-            cmd,
-            check=True,
-            timeout=90,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=_subprocess_flags(),
-        )
-    except Exception as exc:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        raise RuntimeError(f"ffmpeg container prep failed: {exc}") from exc
-
-    size_bytes = audio_m4a.stat().st_size
-    if size_bytes > MAX_UPLOAD_BYTES:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        raise RuntimeError(
-            f"Track size {size_bytes / (1024 * 1024):.1f} MB exceeds 48 MB Telegram Bot API guard"
-        )
-
-    embed_cover, thumb_path = _prepare_cover_art(track.album_image_url, work_dir)
-    duration_sec = _tag_m4a(audio_m4a, track, embed_cover)
-    final_size = audio_m4a.stat().st_size
-    if final_size > MAX_UPLOAD_BYTES:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        raise RuntimeError(
-            f"Tagged track size {final_size / (1024 * 1024):.1f} MB exceeds 48 MB Telegram Bot API guard"
-        )
-
-    return PreparedMedia(
-        audio_path=audio_m4a,
-        thumb_path=thumb_path,
-        duration_sec=duration_sec,
-        file_size_bytes=final_size,
-        work_dir=work_dir,
+    return _finalize_m4a_container(
+        downloaded,
+        work_dir,
+        track,
+        is_lossless=False,
+        copy_if_aac=is_aac,
     )
 
 
