@@ -1,6 +1,6 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "melora-worker",
+	"name": "melora",
 	"main": "src/index.ts",
 	"compatibility_date": "2026-12-11",
 	"compatibility_flags": [
