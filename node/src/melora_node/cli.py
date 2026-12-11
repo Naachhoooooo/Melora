@@ -7,11 +7,13 @@ import asyncio
 import socket
 import time
 
+from pathlib import Path
+
 import typer
 
 from .api_client import WorkerClient
 from .auth import Ed25519KeyStore, SessionVault
-from .config import NodeConfig
+from .config import VALID_LIBRARY_LAYOUTS, NodeConfig
 from .engine.media import detect_js_runtimes, purge_all_staging
 from .engine.runner import NodeRunner, RunEvent
 from .tui.app import MeloraNodeApp
@@ -56,6 +58,67 @@ def cmd_key() -> None:
     cfg = NodeConfig.load()
     pub_b64 = Ed25519KeyStore(cfg.key_id).public_key_b64()
     typer.echo(f"{cfg.key_id} {pub_b64} {cfg.hostname}")
+
+
+@app.command("config")
+def cmd_config(
+    cookies_file: str | None = typer.Option(None, "--cookies-file", help="Path to Netscape cookies.txt for YouTube auth"),
+    cookies_browser: str | None = typer.Option(None, "--cookies-browser", help="Browser name for cookies (e.g. firefox, chrome, edge)"),
+    clear_cookies: bool = typer.Option(False, "--clear-cookies", help="Clear stored cookies_file and cookies_browser"),
+    library_dir: str | None = typer.Option(None, "--library-dir", help="Priority-0 local music archive directory"),
+    library_layout: str | None = typer.Option(None, "--library-layout", help="Archive folder layout: flat, artist, or artist_album"),
+    musicbrainz: bool | None = typer.Option(None, "--musicbrainz/--no-musicbrainz", help="Enable Tier 2.5 MusicBrainz ISRC alias fallback"),
+) -> None:
+    """View or update local node settings in ~/.melora/config.json safely."""
+    cfg = NodeConfig.load()
+    changed = False
+
+    if clear_cookies:
+        cfg.cookies_file = None
+        cfg.cookies_browser = None
+        changed = True
+    if cookies_file is not None:
+        resolved = Path(cookies_file).expanduser().resolve()
+        if not resolved.is_file():
+            typer.echo(f"Error: cookies file not found: {resolved}", err=True)
+            raise typer.Exit(code=1)
+        cfg.cookies_file = str(resolved)
+        cfg.cookies_browser = None
+        changed = True
+    if cookies_browser is not None:
+        cfg.cookies_browser = cookies_browser.strip() or None
+        cfg.cookies_file = None
+        changed = True
+    if library_dir is not None:
+        cleaned_dir = library_dir.strip()
+        cfg.local_library_dir = str(Path(cleaned_dir).expanduser()) if cleaned_dir else None
+        changed = True
+    if library_layout is not None:
+        norm_layout = library_layout.strip().lower()
+        if norm_layout not in VALID_LIBRARY_LAYOUTS:
+            typer.echo(
+                f"Error: invalid layout '{library_layout}'. Choose from: {', '.join(VALID_LIBRARY_LAYOUTS)}",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        cfg.local_library_layout = norm_layout
+        changed = True
+    if musicbrainz is not None:
+        cfg.enable_musicbrainz_enrichment = musicbrainz
+        changed = True
+
+    if changed:
+        cfg.save()
+
+    runtimes = ", ".join(detect_js_runtimes().keys()) or "none detected (install deno or node)"
+    typer.echo(f"Worker URL   {cfg.worker_url}")
+    typer.echo(f"Key ID       {cfg.key_id}")
+    typer.echo(f"Hostname     {cfg.hostname}")
+    typer.echo(f"JS Runtime   {runtimes}")
+    typer.echo(f"Cookies File {cfg.cookies_file or 'none'}")
+    typer.echo(f"Cookies Brws {cfg.cookies_browser or 'none'}")
+    typer.echo(f"Library Dir  {cfg.local_library_dir or 'none'} ({cfg.local_library_layout})")
+    typer.echo(f"MusicBrainz  {'enabled' if cfg.enable_musicbrainz_enrichment else 'disabled'}")
 
 
 async def _run_plain(cfg: NodeConfig, watch: bool) -> list[str]:

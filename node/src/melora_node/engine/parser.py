@@ -1,4 +1,4 @@
-"""Exportify CSV & ZIP parser preserving exact row order and computing SHA-256."""
+"""Exportify CSV & ZIP parser preserving exact row order, explicit flags, normalized ISRCs, and SHA-256."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_CSV_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+_ISRC_CLEAN_RE = re.compile(r"[\s-]+")
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ class CsvTrack:
     album_image_url: str
     duration_ms: int
     isrc: str | None
+    explicit: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ class ParsedPlaylist:
     sha256: str
     tracks: list[CsvTrack]
     skipped_non_tracks: int = 0
+    duplicate_tracks: int = 0
 
 
 def slug_to_title(filename: str) -> str:
@@ -45,6 +48,24 @@ def _clean_artist(raw: str) -> str:
     return re.sub(r"\s*,\s*", ", ", raw.replace(r"\,", ",").replace(";", ",")).strip()
 
 
+def _parse_bool_flag(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    low = raw.strip().lower()
+    if low in ("true", "1", "yes"):
+        return True
+    if low in ("false", "0", "no"):
+        return False
+    return None
+
+
+def _normalize_isrc(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = _ISRC_CLEAN_RE.sub("", raw).upper()
+    return cleaned or None
+
+
 def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist:
     sha = hashlib.sha256(raw_bytes).hexdigest()
     text = raw_bytes.decode("utf-8-sig", errors="replace")
@@ -54,6 +75,7 @@ def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist
     seen_uris: set[str] = set()
     pos = 0
     skipped_non_tracks = 0
+    duplicate_tracks = 0
 
     for row in reader:
         uri = (row.get("Track URI") or "").strip()
@@ -62,13 +84,13 @@ def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist
             if sid:
                 uri = f"spotify:track:{sid}"
         if uri.startswith("spotify:") and not uri.startswith("spotify:track:"):
-            # Skip podcast episodes, local files, shows, and album rows cleanly.
             skipped_non_tracks += 1
             continue
         title = (row.get("Track Name") or "").strip()
         if not uri or not title:
             continue
         if uri in seen_uris:
+            duplicate_tracks += 1
             continue
         seen_uris.add(uri)
 
@@ -76,7 +98,8 @@ def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist
         album = (row.get("Album Name") or "").strip()
         rel = (row.get("Album Release Date") or "").strip()[:4]
         img = (row.get("Album Image URL") or "").strip()
-        isrc_raw = (row.get("ISRC") or "").strip().upper()
+        isrc_norm = _normalize_isrc(row.get("ISRC"))
+        explicit = _parse_bool_flag(row.get("Explicit"))
         try:
             dur_ms = int(float((row.get("Track Duration (ms)") or "0").strip() or "0"))
         except ValueError:
@@ -92,7 +115,8 @@ def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist
                 release_year=rel,
                 album_image_url=img,
                 duration_ms=dur_ms,
-                isrc=isrc_raw or None,
+                isrc=isrc_norm,
+                explicit=explicit,
             )
         )
         pos += 1
@@ -104,6 +128,7 @@ def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist
         sha256=sha,
         tracks=tracks,
         skipped_non_tracks=skipped_non_tracks,
+        duplicate_tracks=duplicate_tracks,
     )
 
 

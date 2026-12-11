@@ -23,6 +23,7 @@ import {
   esc,
   formatRelativeAge,
   formatTimestamp,
+  resolveTzOffsetMinutes,
   menuHeader,
   renderOrEdit,
   truncateLabel,
@@ -148,7 +149,7 @@ export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
             ? `Trusted (${formatRemaining(k.trusted_until)} left)`
             : "Approval required";
         lines.push(`● <b>${esc(k.label)}</b> · <i>${trustText}</i>`);
-        lines.push(`<code>${esc(k.key_id)}</code> · <i>Added ${formatTimestamp(k.created_at)}</i>`);
+        lines.push(`<code>${esc(k.key_id)}</code> · <i>Added ${formatTimestamp(k.created_at, resolveTzOffsetMinutes(env.TZ_OFFSET_MINUTES))}</i>`);
         if (idx < slice.length - 1) lines.push("");
         kb.text(truncateLabel(`Revoke ${k.label}`, 48), `srv:rk:${k.key_id}:${safePage}`).row();
       });

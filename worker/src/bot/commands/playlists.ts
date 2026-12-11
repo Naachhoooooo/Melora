@@ -18,6 +18,7 @@ import {
   esc,
   formatBytes,
   formatTimestamp,
+  resolveTzOffsetMinutes,
   menuHeader,
   renderOrEdit,
   truncateLabel,
@@ -106,7 +107,7 @@ export async function renderPlaylistDetail(
     `<b>Tracks</b> · <code>${p.track_count} synced · ${dlCount} dead-letter</code>`,
     `<b>Total Size</b> · <code>${formatBytes(p.total_size_bytes)}</code>`,
     `<b>Average Size</b> · <code>${avgMb}</code>`,
-    `<b>Last Synced</b> · <code>${formatTimestamp(p.last_synced_at)}</code>`,
+    `<b>Last Synced</b> · <code>${formatTimestamp(p.last_synced_at, resolveTzOffsetMinutes(env.TZ_OFFSET_MINUTES))}</code>`,
   ].join("\n");
 
   const kb = new InlineKeyboard()

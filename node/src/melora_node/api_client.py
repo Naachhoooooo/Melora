@@ -1,8 +1,9 @@
-"""Signed async HTTPS pull client for Cloudflare Worker /api/node/*."""
+"""Signed async HTTPS pull client for Cloudflare Worker /api/node/* with HTTP/2 pooling."""
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 from typing import Any
 
@@ -12,15 +13,28 @@ from .auth import Ed25519KeyStore, SessionVault
 from .config import NodeConfig
 
 
+def _has_h2() -> bool:
+    return importlib.util.find_spec("h2") is not None
+
+
 class WorkerClient:
     def __init__(self, cfg: NodeConfig, keystore: Ed25519KeyStore, vault: SessionVault) -> None:
         self.cfg = cfg
         self.keystore = keystore
         self.vault = vault
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
+        self._http = httpx.AsyncClient(
+            http2=_has_h2(),
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            limits=httpx.Limits(
+                max_keepalive_connections=8,
+                max_connections=16,
+                keepalive_expiry=60.0,
+            ),
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()
+        self.keystore.clear()
 
     async def _request(
         self,

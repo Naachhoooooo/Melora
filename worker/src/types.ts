@@ -3,6 +3,7 @@
 export type Env = Omit<Cloudflare.Env, "BOT_INFO"> & {
   BOT_INFO: string;
   SETUP_SECRET?: string;
+  TZ_OFFSET_MINUTES?: string;
 };
 
 export interface GroupConfig {

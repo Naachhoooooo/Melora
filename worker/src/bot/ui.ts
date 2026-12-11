@@ -58,16 +58,36 @@ export function formatRelativeAge(unixSec: number | null | undefined): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-export function formatTimestamp(unixSec: number | null | undefined): string {
+export function resolveTzOffsetMinutes(raw?: string): number {
+  if (raw === undefined || raw === "") return 330; // Default IST (UTC+5:30)
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < -720 || parsed > 840) return 0;
+  return Math.trunc(parsed);
+}
+
+export function formatTimestamp(
+  unixSec: number | null | undefined,
+  tzOffsetMinutes = 330
+): string {
   if (!unixSec) return "Never";
-  // Render IST (UTC+5:30) cleanly without relying on locale tables
-  const ist = new Date((unixSec + 19800) * 1000);
-  const y = ist.getUTCFullYear();
-  const mo = String(ist.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(ist.getUTCDate()).padStart(2, "0");
-  const h = String(ist.getUTCHours()).padStart(2, "0");
-  const mi = String(ist.getUTCMinutes()).padStart(2, "0");
-  return `${y}-${mo}-${d} ${h}:${mi} IST`;
+  const safeOffset = Number.isFinite(tzOffsetMinutes) ? Math.trunc(tzOffsetMinutes) : 0;
+  const dt = new Date((unixSec + safeOffset * 60) * 1000);
+  const y = dt.getUTCFullYear();
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  const h = String(dt.getUTCHours()).padStart(2, "0");
+  const mi = String(dt.getUTCMinutes()).padStart(2, "0");
+  let label = "UTC";
+  if (safeOffset === 330) {
+    label = "IST";
+  } else if (safeOffset !== 0) {
+    const sign = safeOffset > 0 ? "+" : "-";
+    const absMin = Math.abs(safeOffset);
+    const oh = String(Math.floor(absMin / 60)).padStart(2, "0");
+    const om = String(absMin % 60).padStart(2, "0");
+    label = `UTC${sign}${oh}:${om}`;
+  }
+  return `${y}-${mo}-${d} ${h}:${mi} ${label}`;
 }
 
 export function renderProgressBar(done: number, total: number, width = 16): string {

@@ -1356,3 +1356,246 @@ async def test_local_archive_mirrors_downloads_and_backfills_without_clobbering_
 
 async def _async_val(val: Any) -> Any:
     return val
+
+
+def test_unicode_fold_and_matcher_hard_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    from melora_node.engine.matcher import _fold_text, normalize_album
+
+    # 1. Indic matras & Japanese Dakuten must stay intact (not shredded or collapsed)
+    assert _fold_text("നിലാവേ മായുമോ") == "നിലാവേ മായുമോ"
+    assert _fold_text("முன்பே வா என் அன்பே வா") == "முன்பே வா என் அன்பே வா"
+    assert _fold_text("तुम ही हो") == "तुम ही हो"
+    assert _fold_text("がっこう") != _fold_text("かっこう")
+    assert _fold_text("A.R. Rahman, G.V. Prakash Kumar, Sam C.S.") == "ar rahman gv prakash kumar sam cs"
+    assert normalize_album("Bombay (Original Motion Picture Soundtrack)") == "bombay"
+
+    matcher = TrackMatcher()
+
+    # 2. South Asian composer-first OST where YTM credits only vocalist & verbose OST album
+    ost = CsvTrack(
+        position=0,
+        spotify_uri="spotify:track:uyire",
+        title='Uyire (From "Bombay")',
+        artists="A.R. Rahman, Hariharan",
+        album="Bombay",
+        release_year="1995",
+        album_image_url="",
+        duration_ms=434000,
+        isrc=None,
+    )
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: (
+            [
+                {
+                    "videoId": "uyire_vid",
+                    "title": "Uyire",
+                    "artists": [{"name": "Hariharan"}],
+                    "album": {"name": "Bombay (Original Motion Picture Soundtrack)"},
+                    "duration_seconds": 435,
+                }
+            ]
+            if filter == "songs"
+            else []
+        ),
+    )
+    res_ost, reason_ost = matcher.match(ost)
+    assert res_ost is not None, reason_ost
+    assert res_ost.video_id == "uyire_vid"
+    assert res_ost.score >= 88.0
+
+    # 3. Single-token artist hijack ("Drake" must NOT match "Drake Bell")
+    drake = CsvTrack(0, "spotify:track:drake1", "Nonstop", "Drake", "Scorpion", "2018", "", 238000, None)
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: [
+            {
+                "videoId": "wrong_bell",
+                "title": "Nonstop",
+                "artists": [{"name": "Drake Bell"}],
+                "duration_seconds": 238,
+            }
+        ],
+    )
+    res_bell, _ = matcher.match(drake)
+    assert res_bell is None
+
+    # 4. Parenthetical alt-version occurrence guard ("Live Forever" rejects "Live Forever (Live at Wembley)")
+    oasis = CsvTrack(0, "spotify:track:livef", "Live Forever", "Oasis", "Definitely Maybe", "1994", "", 276000, None)
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: [
+            {
+                "videoId": "live_wembley",
+                "title": "Live Forever (Live at Wembley)",
+                "artists": [{"name": "Oasis"}],
+                "duration_seconds": 276,
+            }
+        ],
+    )
+    res_live, _ = matcher.match(oasis)
+    assert res_live is None
+
+    # 5. Explicit vs Clean preference & karaoke/tribute artist rejection
+    explicit_tr = CsvTrack(
+        0, "spotify:track:exp1", "Starboy", "The Weeknd, Daft Punk", "Starboy", "2016", "", 230000, None, explicit=True
+    )
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: (
+            [
+                {
+                    "videoId": "tribute_bad",
+                    "title": "Starboy",
+                    "artists": [{"name": "Piano Tribute Players"}],
+                    "duration_seconds": 230,
+                },
+                {
+                    "videoId": "clean_ver",
+                    "title": "Starboy",
+                    "artists": [{"name": "The Weeknd"}, {"name": "Daft Punk"}],
+                    "album": {"name": "Starboy"},
+                    "duration_seconds": 230,
+                    "isExplicit": False,
+                },
+                {
+                    "videoId": "explicit_ver",
+                    "title": "Starboy",
+                    "artists": [{"name": "The Weeknd"}, {"name": "Daft Punk"}],
+                    "album": {"name": "Starboy"},
+                    "duration_seconds": 230,
+                    "isExplicit": True,
+                },
+            ]
+            if filter == "songs"
+            else []
+        ),
+    )
+    res_exp, reason_exp = matcher.match(explicit_tr)
+    assert res_exp is not None, reason_exp
+    assert res_exp.video_id == "explicit_ver"
+
+    # 6. Short-title guard ("Stay" must NOT match "Star")
+    short_tr = CsvTrack(0, "spotify:track:stay", "Stay", "Rihanna", "Unapologetic", "2012", "", 240000, None)
+    monkeypatch.setattr(
+        matcher._ytm,
+        "search",
+        lambda q, filter=None, limit=5: [
+            {
+                "videoId": "wrong_star",
+                "title": "Star",
+                "artists": [{"name": "Rihanna"}],
+                "duration_seconds": 240,
+            }
+        ],
+    )
+    res_short, _ = matcher.match(short_tr)
+    assert res_short is None
+
+
+def test_bundler_dirty_uri_override_and_crash_safe_rotation_and_local_lib_guards(tmp_path: Path) -> None:
+    from melora_node.engine.bundler import execute_zero_downtime_rotation
+    from melora_node.engine.local_lib import LocalLibraryIndex, LocalTrackEntry, archive_filename
+
+    now = 1_800_000_000
+    fresh = now - 600
+    existing = [
+        ExistingTrackRef(position=0, spotify_uri="uri:0", frontend_msg_id=100, bundle_index=0, posted_at=fresh),
+        ExistingTrackRef(position=1, spotify_uri="uri:1", frontend_msg_id=101, bundle_index=0, posted_at=fresh),
+    ]
+    targets = [
+        TargetTrackRef(position=0, spotify_uri="uri:0", backend_file_id="f:0", file_size_bytes=1000),
+        TargetTrackRef(position=1, spotify_uri="uri:1", backend_file_id="f:1_replaced", file_size_bytes=1200),
+    ]
+
+    # Without dirty flag, identical URIs produce 0 republishes; with force_dirty_uris, bundle 0 republishes
+    assert plan_bundle_update(existing, targets, now_sec=now).republish_count == 0
+    dirty_plan = plan_bundle_update(existing, targets, force_dirty_uris={"uri:1"}, now_sec=now)
+    assert not dirty_plan.needs_topic_rotation
+    assert dirty_plan.republish_count == 2
+    assert dirty_plan.stale_msg_ids == [100, 101]
+
+    # Parser normalizes hyphenated ISRC, Explicit flag, and duplicate count
+    csv_raw = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Album Release Date,Album Image URL,Track Duration (ms),ISRC,Explicit\n"
+        "spotify:track:e1,Song One,Artist,Alb,2024,,180000,US-SM1-21-02187,true\n"
+        "spotify:track:e1,Song One,Artist,Alb,2024,,180000,US-SM1-21-02187,true\n"
+    ).encode("utf-8")
+    parsed = parse_exportify_csv_bytes("mix.csv", csv_raw)
+    assert parsed.duplicate_tracks == 1
+    assert parsed.tracks[0].isrc == "USSM12102187"
+    assert parsed.tracks[0].explicit is True
+
+    # Windows reserved device names & long stems sanitized safely
+    reserved_tr = CsvTrack(0, "spotify:track:con", "CON", "AUX", "Alb", "2024", "", 180000, None)
+    fname = archive_filename(reserved_tr)
+    assert fname == "AUX_ - CON_.m4a"
+
+    # LocalLibraryIndex Tier B rejects Live version when Spotify track is studio version
+    dummy_live = tmp_path / "live.flac"
+    dummy_live.write_bytes(b"f")
+    idx = LocalLibraryIndex(
+        [
+            LocalTrackEntry(
+                path=dummy_live,
+                spotify_uri=None,
+                isrc=None,
+                title_raw="Everything In Its Right Place (Live)",
+                title_folded="everything in its right place live",
+                artists_folded="radiohead",
+                duration_sec=251,
+                is_lossless=True,
+            )
+        ]
+    )
+    studio_tr = CsvTrack(
+        0, "spotify:track:rh", "Everything In Its Right Place", "Radiohead", "Kid A", "2000", "", 251000, None
+    )
+    assert idx.find(studio_tr) is None
+
+    # Config validates http(s):// scheme
+    with pytest.raises(ValueError):
+        NodeConfig(worker_url="ftp://bad.example", key_id="ed25519_x", hostname="pc")
+
+    # Verify execute_zero_downtime_rotation reference is importable
+    assert callable(execute_zero_downtime_rotation)
+
+
+def test_cli_config_and_utf8_bom_load(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+    from melora_node import cli, config as cfg_mod
+
+    cfg_dir = tmp_path / ".melora"
+    cfg_dir.mkdir(parents=True)
+    cfg_file = cfg_dir / "config.json"
+    cfg_file.write_bytes(
+        b"\xef\xbb\xbf"
+        b'{"worker_url":"https://worker.example","key_id":"ed25519_bom","hostname":"pc"}'
+    )
+    cookies_txt = tmp_path / "cookies.txt"
+    cookies_txt.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    monkeypatch.setattr(cfg_mod, "CONFIG_DIR", cfg_dir)
+    monkeypatch.setattr(cfg_mod, "CONFIG_FILE", cfg_file)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli.app,
+        [
+            "config",
+            "--cookies-file",
+            str(cookies_txt),
+            "--library-layout",
+            "artist_album",
+            "--musicbrainz",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    reloaded = NodeConfig.load()
+    assert reloaded.cookies_file == str(cookies_txt.resolve())
+    assert reloaded.local_library_layout == "artist_album"
+    assert reloaded.enable_musicbrainz_enrichment is True

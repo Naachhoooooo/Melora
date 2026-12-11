@@ -34,7 +34,7 @@ import {
 const PICKER_PAGE_SIZE = 6;
 const MAX_TG_FILE_BYTES = 19 * 1024 * 1024;
 const YT_URL_RE =
-  /(https?:\/\/(?:www\.|music\.)?(?:youtube\.com\/watch\?[^\s]+|youtu\.be\/[A-Za-z0-9_-]+))/i;
+  /(https?:\/\/(?:www\.|music\.|m\.)?(?:youtube\.com\/(?:watch\?[^\s<>()\[\]]+|(?:shorts|live|embed)\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]]+)?)|youtu\.be\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]]+)?))/i;
 
 async function fetchTelegramFileBytes(env: Env, fileId: string): Promise<ArrayBuffer | null> {
   try {
@@ -688,7 +688,7 @@ export async function handleDeadLetterReply(
   const urlMatch = YT_URL_RE.exec(msg.text);
   if (!urlMatch) return false;
 
-  const overrideUrl = urlMatch[1]!;
+  const overrideUrl = urlMatch[1]!.replace(/[.,;!?)'"]+$/, "");
   const dl = await getDeadLetterByMsgId(env.DB, reply.message_id);
   if (dl) {
     const updated = await env.DB.prepare(

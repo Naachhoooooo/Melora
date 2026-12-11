@@ -502,6 +502,13 @@ describe("Melora Worker Production Suite", () => {
       body: cpBody,
     });
     expect(cpRes.status).toBe(200);
+    await vi.waitFor(() => {
+      const hit = tg.calls
+        .filter((c) => c.url.includes("/sendMessage"))
+        .map((c) => JSON.parse(c.body) as Record<string, unknown>)
+        .find((b) => b.message_thread_id === 12);
+      expect(hit).toBeDefined();
+    });
     const plMsg = tg.calls
       .filter((c) => c.url.includes("/sendMessage"))
       .map((c) => JSON.parse(c.body) as Record<string, unknown>)
@@ -1032,6 +1039,9 @@ describe("Melora Worker Production Suite", () => {
       body: hbBody,
     });
     expect(res.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(tg.calls.some((c) => c.url.endsWith("/editMessageText"))).toBe(true);
+    });
     const editCall = tg.calls.find((c) => c.url.endsWith("/editMessageText"));
     expect(editCall).toBeDefined();
     expect(editCall!.body).toContain("<b>Playlist</b> · <code>Alpha Frequency</code>");
@@ -1137,6 +1147,9 @@ describe("Melora Worker Production Suite", () => {
       body: hbBody,
     });
     expect(hbRes.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(tg.calls.filter((c) => c.url.endsWith("/editMessageText")).length).toBe(2);
+    });
     const hbEdits = tg.calls.filter((c) => c.url.endsWith("/editMessageText"));
     expect(hbEdits.length).toBe(2);
     expect(hbEdits.some((c) => c.body.includes(`"chat_id":${env.OWNER_ID}`) && c.body.includes(`"message_id":501`))).toBe(true);
@@ -1158,5 +1171,192 @@ describe("Melora Worker Production Suite", () => {
     expect(compRes.status).toBe(200);
     const compEdits = tg.calls.filter((c) => c.url.endsWith("/editMessageText") && c.body.includes("Sync Complete"));
     expect(compEdits.length).toBe(2);
+  });
+
+  it("enforces body size guard, validates /commit/tracks schema, and supports incremental replace_from_position", async () => {
+    mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'opt', ?)"
+      ).bind(keyId, pubB64, now),
+      env.DB.prepare(
+        "INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_opt', ?, 'opt', '1.2.3.4', 'drain', 'approved', ?, ?)"
+      ).bind(keyId, now + 3600, now),
+    ]);
+
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_opt");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_opt", {
+        headers: pollH,
+      })
+    ).json()) as { session_jwt: string };
+
+    // 1. Oversized Content-Length rejected with 413 before hashing or D1 writes
+    const hugeH = await signHeaders(keyId, privateKey, "POST", "/api/node/commit/tracks", "{}");
+    const hugeRes = await exports.default.fetch("https://example.com/api/node/commit/tracks", {
+      method: "POST",
+      headers: {
+        ...hugeH,
+        Authorization: `Bearer ${session_jwt}`,
+        "Content-Type": "application/json",
+        "Content-Length": String(3 * 1024 * 1024),
+      },
+      body: "{}",
+    });
+    expect(hugeRes.status).toBe(413);
+
+    // 2. Malformed track entry returns HTTP 400 (not 500)
+    const badBody = JSON.stringify({ tracks: [{ spotify_uri: "spotify:track:bad" }] });
+    const badH = await signHeaders(keyId, privateKey, "POST", "/api/node/commit/tracks", badBody);
+    const badRes = await exports.default.fetch("https://example.com/api/node/commit/tracks", {
+      method: "POST",
+      headers: { ...badH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: badBody,
+    });
+    expect(badRes.status).toBe(400);
+
+    // 3. Seed 3 tracks and commit initial 2-track playlist, then incrementally append position 2
+    const seedTracks = JSON.stringify({
+      tracks: [0, 1, 2].map((i) => ({
+        spotify_uri: `spotify:track:inc${i}`,
+        isrc: null,
+        title: `Track ${i}`,
+        artists: "Artist",
+        album: "Album",
+        duration_ms: 180000,
+        yt_video_id: `vid${i}`,
+        backend_file_id: `BF_${i}`,
+        backend_msg_id: 200 + i,
+        file_size_bytes: 1000,
+        match_source: "fuzzy",
+      })),
+    });
+    const seedH = await signHeaders(keyId, privateKey, "POST", "/api/node/commit/tracks", seedTracks);
+    expect(
+      (
+        await exports.default.fetch("https://example.com/api/node/commit/tracks", {
+          method: "POST",
+          headers: { ...seedH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+          body: seedTracks,
+        })
+      ).status
+    ).toBe(200);
+
+    const initPl = JSON.stringify({
+      slug: "inc.csv",
+      display_name: "Incremental",
+      frontend_thread_id: 500,
+      status: "active",
+      csv_sha256: "sha_init",
+      total_size_bytes: 2000,
+      tracks: [
+        { position: 0, spotify_uri: "spotify:track:inc0", frontend_msg_id: 1000, bundle_index: 0, posted_at: now - 5000 },
+        { position: 1, spotify_uri: "spotify:track:inc1", frontend_msg_id: 1001, bundle_index: 0, posted_at: now - 5000 },
+      ],
+    });
+    const initH = await signHeaders(keyId, privateKey, "POST", "/api/node/commit/playlist", initPl);
+    expect(
+      (
+        await exports.default.fetch("https://example.com/api/node/commit/playlist", {
+          method: "POST",
+          headers: { ...initH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+          body: initPl,
+        })
+      ).status
+    ).toBe(200);
+
+    const tailPl = JSON.stringify({
+      slug: "inc.csv",
+      display_name: "Incremental",
+      frontend_thread_id: 500,
+      status: "active",
+      csv_sha256: "sha_tail",
+      total_size_bytes: 3000,
+      replace_from_position: 2,
+      track_count: 3,
+      tracks: [
+        { position: 2, spotify_uri: "spotify:track:inc2", frontend_msg_id: 1002, bundle_index: 0, posted_at: now },
+      ],
+    });
+    const tailH = await signHeaders(keyId, privateKey, "POST", "/api/node/commit/playlist", tailPl);
+    expect(
+      (
+        await exports.default.fetch("https://example.com/api/node/commit/playlist", {
+          method: "POST",
+          headers: { ...tailH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+          body: tailPl,
+        })
+      ).status
+    ).toBe(200);
+
+    const rows = (
+      await env.DB.prepare(
+        "SELECT position, spotify_uri, frontend_msg_id FROM playlist_tracks WHERE playlist_slug = 'inc.csv' ORDER BY position ASC"
+      ).all<{ position: number; spotify_uri: string; frontend_msg_id: number }>()
+    ).results;
+    expect(rows).toEqual([
+      { position: 0, spotify_uri: "spotify:track:inc0", frontend_msg_id: 1000 },
+      { position: 1, spotify_uri: "spotify:track:inc1", frontend_msg_id: 1001 },
+      { position: 2, spotify_uri: "spotify:track:inc2", frontend_msg_id: 1002 },
+    ]);
+  });
+
+  it("notifies owner when a trusted key auto-approves from a new IP and accepts mobile/shorts override URLs", async () => {
+    const tg = mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO node_keys (key_id, public_key_b64, label, created_at, trusted_until) VALUES (?, ?, 'roam', ?, ?)"
+      ).bind(keyId, pubB64, now, now + 86400),
+      env.DB.prepare(
+        "INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_old_ip', ?, 'roam', '203.0.113.10', 'drain', 'revoked', ?, ?)"
+      ).bind(keyId, now + 3600, now - 60),
+      env.DB.prepare(
+        "INSERT INTO dead_letter (id, playlist_slug, spotify_uri, title, artists, isrc, duration_ms, reason, dl_msg_id, status, created_at) VALUES (91, 'mix.csv', 'spotify:track:mob1', 'Short Song', 'Artist', NULL, 120000, 'no match', 777, 'open', ?)"
+      ).bind(now),
+    ]);
+
+    const reqBody = JSON.stringify({ hostname: "roam", mode: "drain" });
+    const reqH = await signHeaders(keyId, privateKey, "POST", "/api/node/session/request", reqBody);
+    const reqRes = await exports.default.fetch("https://example.com/api/node/session/request", {
+      method: "POST",
+      headers: { ...reqH, "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+      body: reqBody,
+    });
+    expect(reqRes.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes("Trusted Key New IP"))).toBe(true);
+    });
+
+    const dlRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 95,
+        message: {
+          message_id: 778,
+          date: now,
+          chat: { id: -100222, type: "supergroup", title: "Backend" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "Try this one: (https://m.youtube.com/watch?v=abcDEF12345).",
+          reply_to_message: {
+            message_id: 777,
+            date: now - 10,
+            chat: { id: -100222, type: "supergroup", title: "Backend" },
+          },
+        },
+      }),
+    });
+    expect(dlRes.status).toBe(200);
+    const job = await env.DB.prepare("SELECT payload_json FROM jobs ORDER BY id DESC LIMIT 1").first<{ payload_json: string }>();
+    const parsed = JSON.parse(job!.payload_json) as { override_url: string };
+    expect(parsed.override_url).toBe("https://m.youtube.com/watch?v=abcDEF12345");
   });
 });

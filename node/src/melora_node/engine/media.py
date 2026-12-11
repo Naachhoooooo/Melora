@@ -1,8 +1,10 @@
-"""Zero-transcode M4A downloader (yt-dlp + Deno/Node fallback), ffmpeg art normalizer, mutagen tagger."""
+"""Zero-transcode M4A downloader (yt-dlp + Deno/Node fallback), parallel ffmpeg art normalizer, mutagen tagger."""
 
 from __future__ import annotations
 
+import atexit
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +28,7 @@ from .parser import CsvTrack
 MAX_UPLOAD_BYTES = 48 * 1024 * 1024  # 48 MB guard below Telegram's 50 MB Bot API ceiling
 MAX_THUMB_BYTES = 195 * 1024         # Strictly below Telegram's 200 KB thumbnail limit
 MAX_EMBED_COVER_BYTES = 512 * 1024   # HD cover art budget embedded directly in M4A covr atom
+ALAC_SKIP_DURATION_SEC = 540         # >9m stereo 16-bit/44.1kHz ALAC almost always exceeds 48 MB; encode 256k AAC directly
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _BOT_CHECK_RE = re.compile(
     r"confirm you['’]?re not a bot|sign in to confirm", re.IGNORECASE
@@ -72,7 +76,40 @@ def detect_js_runtimes() -> dict[str, dict[str, str]]:
 
 
 _ORIG_HTTPX_CLIENT = httpx.Client
-_COVER_TLS = threading.local()
+_COVER_CLIENT_LOCK = threading.Lock()
+_SHARED_COVER_CLIENT: httpx.Client | None = None
+_COVER_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="melora-cover")
+
+
+def _has_h2() -> bool:
+    return importlib.util.find_spec("h2") is not None
+
+
+def _get_shared_cover_client() -> httpx.Client:
+    global _SHARED_COVER_CLIENT
+    with _COVER_CLIENT_LOCK:
+        if _SHARED_COVER_CLIENT is None or _SHARED_COVER_CLIENT.is_closed:
+            _SHARED_COVER_CLIENT = httpx.Client(
+                http2=_has_h2(),
+                timeout=15.0,
+                follow_redirects=True,
+                limits=httpx.Limits(max_keepalive_connections=6, max_connections=12),
+            )
+        return _SHARED_COVER_CLIENT
+
+
+def close_media_resources() -> None:
+    global _SHARED_COVER_CLIENT
+    with _COVER_CLIENT_LOCK:
+        if _SHARED_COVER_CLIENT is not None and not _SHARED_COVER_CLIENT.is_closed:
+            try:
+                _SHARED_COVER_CLIENT.close()
+            except Exception:
+                pass
+            _SHARED_COVER_CLIENT = None
+
+
+atexit.register(close_media_resources)
 
 
 def _download_cover_bytes(cover_url: str) -> bytes:
@@ -81,10 +118,7 @@ def _download_cover_bytes(cover_url: str) -> bytes:
             r = client.get(cover_url)
             r.raise_for_status()
             return r.content
-    client = getattr(_COVER_TLS, "client", None)
-    if client is None:
-        client = httpx.Client(timeout=15.0, follow_redirects=True)
-        _COVER_TLS.client = client
+    client = _get_shared_cover_client()
     r = client.get(cover_url)
     r.raise_for_status()
     return r.content
@@ -281,9 +315,13 @@ def _finalize_m4a_container(
     *,
     is_lossless: bool,
     copy_if_aac: bool,
+    prefetched_cover: tuple[Path | None, Path | None] | None = None,
 ) -> PreparedMedia:
     """Package audio as 16-bit ALAC (.m4a) when lossless & <= 48 MB, else 256k AAC (.m4a)."""
-    embed_cover, thumb_path = _prepare_cover_art(track.album_image_url, work_dir)
+    if prefetched_cover is not None:
+        embed_cover, thumb_path = prefetched_cover
+    else:
+        embed_cover, thumb_path = _prepare_cover_art(track.album_image_url, work_dir)
     tag_headroom = (
         (embed_cover.stat().st_size if embed_cover and embed_cover.exists() else 0) + 128 * 1024
     )
@@ -293,32 +331,35 @@ def _finalize_m4a_container(
 
     try:
         if is_lossless:
-            # First try bit-clean 16-bit/44.1kHz ALAC; copy directly if already 16-bit ALAC <= budget
-            can_copy_alac = False
-            if src_path.suffix.lower() == ".m4a":
-                try:
-                    info = MP4(str(src_path)).info
-                    can_copy_alac = (
-                        getattr(info, "codec", "") == "alac"
-                        and getattr(info, "bits_per_sample", 16) <= 16
-                        and src_path.stat().st_size <= audio_budget
-                    )
-                except Exception:
-                    can_copy_alac = False
-            if can_copy_alac:
-                _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "copy"])
-            else:
-                _run_ffmpeg_audio(
-                    src_path,
-                    audio_m4a,
-                    ["-c:a", "alac", "-sample_fmt", "s16p", "-ar", "44100"],
-                )
-            if audio_m4a.stat().st_size <= audio_budget:
-                codec_label = "ALAC 16-bit"
-            else:
-                # Backward-compatible 256k AAC fallback if lossless track exceeds 48 MB guard
+            est_sec = round(track.duration_ms / 1000) if track.duration_ms else 0
+            if est_sec > ALAC_SKIP_DURATION_SEC:
                 _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "aac", "-b:a", "256k"])
                 codec_label = "AAC 256k"
+            else:
+                can_copy_alac = False
+                if src_path.suffix.lower() == ".m4a":
+                    try:
+                        info = MP4(str(src_path)).info
+                        can_copy_alac = (
+                            getattr(info, "codec", "") == "alac"
+                            and getattr(info, "bits_per_sample", 16) <= 16
+                            and src_path.stat().st_size <= audio_budget
+                        )
+                    except Exception:
+                        can_copy_alac = False
+                if can_copy_alac:
+                    _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "copy"])
+                else:
+                    _run_ffmpeg_audio(
+                        src_path,
+                        audio_m4a,
+                        ["-c:a", "alac", "-sample_fmt", "s16p", "-ar", "44100"],
+                    )
+                if audio_m4a.stat().st_size <= audio_budget:
+                    codec_label = "ALAC 16-bit"
+                else:
+                    _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "aac", "-b:a", "256k"])
+                    codec_label = "AAC 256k"
         elif copy_if_aac:
             _run_ffmpeg_audio(src_path, audio_m4a, ["-c:a", "copy"])
             codec_label = "AAC"
@@ -389,10 +430,16 @@ def download_and_prepare(
     cookies_browser: str | None = None,
     cookies_file: str | None = None,
 ) -> PreparedMedia:
-    """Download highest-quality audio (preferring >=128k native AAC, else 256k AAC), remux +faststart, and tag HD art + ISRC."""
+    """Download highest-quality audio in parallel with cover-art normalization, remux +faststart, and tag HD art + ISRC."""
     track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
     work_dir = STAGING_ROOT / f"job_{job_id}" / track_hash
     work_dir.mkdir(parents=True, exist_ok=True)
+
+    cover_future: Future[tuple[Path | None, Path | None]] | None = (
+        _COVER_POOL.submit(_prepare_cover_art, track.album_image_url, work_dir)
+        if track.album_image_url
+        else None
+    )
 
     out_tmpl = str(work_dir / "audio.%(ext)s")
     base_opts: dict[str, object] = {
@@ -462,7 +509,6 @@ def download_and_prepare(
         work_dir.mkdir(parents=True, exist_ok=True)
         attempt_opts = dict(base_opts)
         if attempt > 0:
-            # Guard against transient .part / Windows AV handle issues on first attempt
             for partial in work_dir.glob("*.part"):
                 partial.unlink(missing_ok=True)
             attempt_opts["nopart"] = True
@@ -474,6 +520,8 @@ def download_and_prepare(
         except Exception as exc:
             clean_msg = _strip_ansi(str(exc))
             if _BOT_CHECK_RE.search(clean_msg):
+                if cover_future is not None:
+                    cover_future.cancel()
                 shutil.rmtree(work_dir, ignore_errors=True)
                 raise BotCheckError(clean_msg) from exc
             last_exc = exc
@@ -481,6 +529,8 @@ def download_and_prepare(
                 time.sleep(0.6)
 
     if downloaded is None:
+        if cover_future is not None:
+            cover_future.cancel()
         shutil.rmtree(work_dir, ignore_errors=True)
         clean_err = _strip_ansi(str(last_exc or "unknown error"))
         raise RuntimeError(f"yt-dlp download failed: {clean_err}") from last_exc
@@ -489,14 +539,25 @@ def download_and_prepare(
         dl_size = downloaded.stat().st_size if downloaded.exists() else 0
         on_progress(TransferProgress(phase="process", done_bytes=dl_size, total_bytes=dl_size))
 
+    prefetched_cover: tuple[Path | None, Path | None] = (None, None)
+    if cover_future is not None:
+        try:
+            prefetched_cover = cover_future.result(timeout=45)
+        except Exception:
+            prefetched_cover = (None, None)
+
     acodec = str(info.get("acodec") or "").lower()
-    is_aac = downloaded.suffix.lower() == ".m4a" or acodec.startswith("mp4a") or acodec == "aac"
+    if acodec and acodec != "none":
+        is_aac = acodec.startswith("mp4a") or acodec == "aac"
+    else:
+        is_aac = downloaded.suffix.lower() == ".m4a"
     return _finalize_m4a_container(
         downloaded,
         work_dir,
         track,
         is_lossless=False,
         copy_if_aac=is_aac,
+        prefetched_cover=prefetched_cover,
     )
 
 

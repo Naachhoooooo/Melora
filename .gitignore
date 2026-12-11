@@ -5,6 +5,8 @@
 *.pem
 *.key
 Backup.zip
+melora_codebase.zip
+melora_full_codebase.txt
 
 # Cloudflare / Wrangler
 worker/.wrangler/

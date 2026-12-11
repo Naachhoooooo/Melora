@@ -123,7 +123,17 @@ class TelegramMediaClient:
         self.vault = vault
         self.frontend_limiter = GroupRateLimiter(max_per_minute=19)
         self.backend_limiter = GroupRateLimiter(max_per_minute=19)
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0))
+        # Keep Telegram Bot API uploads on HTTP/1.1 so multi-MB M4A multipart streams
+        # avoid pure-Python h2 64 KB window ACK throttling.
+        self._http = httpx.AsyncClient(
+            http2=False,
+            timeout=httpx.Timeout(120.0, connect=15.0),
+            limits=httpx.Limits(
+                max_keepalive_connections=8,
+                max_connections=16,
+                keepalive_expiry=60.0,
+            ),
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()

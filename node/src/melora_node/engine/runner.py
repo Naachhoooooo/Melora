@@ -10,10 +10,12 @@ from collections import deque
 from urllib.parse import parse_qs, urlparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable
 
 from ..api_client import WorkerClient
 from ..auth import SessionVault
+from ..config import NodeConfig
 from .bundler import (
     DELETE_WINDOW_SEC,
     ExistingTrackRef,
@@ -27,6 +29,7 @@ from .matcher import MatchResult, TrackMatcher
 from .media import (
     BotCheckError,
     PreparedMedia,
+    close_media_resources,
     TransferProgress,
     download_and_prepare,
     prepare_local_media,
@@ -226,9 +229,11 @@ class NodeRunner:
         self.worker = worker
         self.vault = vault
         self.tg = TelegramMediaClient(vault)
-        self.matcher = TrackMatcher()
+        self.matcher = TrackMatcher(
+            enable_musicbrainz=getattr(worker.cfg, "enable_musicbrainz_enrichment", False)
+        )
         self.local_index = LocalLibraryIndex([])
-        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="melora-media")
+        self.executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="melora-media")
         self.snapshot = LiveSnapshot(watch_mode=watch_mode)
         self._on_event = on_event
         self._on_snapshot = on_snapshot
@@ -310,6 +315,8 @@ class NodeRunner:
     async def close(self) -> None:
         self._stop_event.set()
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self.matcher.close()
+        close_media_resources()
         await self.tg.aclose()
         await self.worker.end_session()
         await self.worker.aclose()
@@ -365,7 +372,7 @@ class NodeRunner:
             except Exception as exc:
                 self.emit("WARN", f"Heartbeat warning: {exc}")
             self.push_snapshot()
-            await self._sleep_interruptible(10.0)
+            await self._sleep_interruptible(10.0 if self.snapshot.job_id is not None else 25.0)
 
     async def _await_confirmation(
         self,
@@ -463,7 +470,11 @@ class NodeRunner:
             if self.worker.cfg.local_library_dir:
                 loop = asyncio.get_running_loop()
                 self.local_index = await loop.run_in_executor(
-                    self.executor, LocalLibraryIndex.scan, self.worker.cfg.local_library_dir
+                    self.executor,
+                    lambda: LocalLibraryIndex.scan(
+                        self.worker.cfg.local_library_dir,
+                        previous=self.local_index,
+                    ),
                 )
                 if self.local_index.entries:
                     self.emit(
@@ -867,6 +878,15 @@ class NodeRunner:
             cookies_file=self.worker.cfg.cookies_file,
         )
 
+    def _reload_cookies_config(self) -> None:
+        """Best-effort reload of cookies_browser / cookies_file from config.json after BotCheckError pause."""
+        try:
+            fresh = NodeConfig.load()
+            self.worker.cfg.cookies_browser = fresh.cookies_browser
+            self.worker.cfg.cookies_file = fresh.cookies_file
+        except Exception:
+            pass
+
     def _mirror_audio_to_local(
         self,
         track: CsvTrack,
@@ -885,6 +905,7 @@ class NodeRunner:
                 src_path=src_path,
                 raw_bytes=raw_bytes,
                 overwrite=overwrite,
+                layout=getattr(self.worker.cfg, "local_library_layout", "flat"),
             )
         except Exception as exc:
             self.emit("WARN", f"Local archive save failed ({track.title}): {exc}")
@@ -1060,40 +1081,62 @@ class NodeRunner:
                     )
                 )
 
-            plan = plan_bundle_update(existing_refs, targets)
+            # Flag the overridden URI as dirty so in-place #backend replacements republish affected bundles
+            plan = plan_bundle_update(
+                existing_refs,
+                targets,
+                force_dirty_uris={track.spotify_uri},
+            )
             old_tid = int(db_pl["frontend_thread_id"])
             disp = str(db_pl["display_name"])
             if plan.republish_count > 0:
-                if plan.needs_topic_rotation:
+                total_sz = sum(t.file_size_bytes for t in targets)
+
+                async def _commit_override_rotation(new_tid: int, all_rows: list[dict[str, Any]]) -> None:
+                    await self.worker.commit_playlist(
+                        {
+                            "slug": target_slug,
+                            "display_name": disp,
+                            "frontend_thread_id": new_tid,
+                            "status": "active",
+                            "csv_sha256": None,
+                            "total_size_bytes": total_sz,
+                            "tracks": all_rows,
+                        }
+                    )
+
+                needs_rot = plan.needs_topic_rotation
+                if not needs_rot and plan.stale_msg_ids:
+                    try:
+                        await self.tg.delete_messages_batched(fe_chat, plan.stale_msg_ids)
+                    except RuntimeError as exc:
+                        if "can't be deleted" in str(exc).lower():
+                            needs_rot = True
+                        else:
+                            raise
+
+                if needs_rot:
                     dec = await self._await_confirmation(
                         "Topic Rotation Required",
                         disp,
                         (
                             f"<b>Topic Rotation Required · {html.escape(disp)}</b>\n"
-                            "<i>Adding this override affects a bundle older than 47 hours.</i>"
+                            "<i>Updating this override affects a bundle older than 47 hours.</i>"
                         ),
                         "Rotate Topic",
                         "Backend Only",
                     )
                     if dec == "ok":
-                        thread_id, all_rows = await execute_zero_downtime_rotation(
-                            self.tg, fe_chat, old_tid, disp, targets
-                        )
-                        await self.worker.commit_playlist(
-                            {
-                                "slug": target_slug,
-                                "display_name": disp,
-                                "frontend_thread_id": thread_id,
-                                "status": "active",
-                                "csv_sha256": None,
-                                "total_size_bytes": sum(t.file_size_bytes for t in targets),
-                                "tracks": all_rows,
-                            }
+                        await execute_zero_downtime_rotation(
+                            self.tg,
+                            fe_chat,
+                            old_tid,
+                            disp,
+                            targets,
+                            on_before_delete_old=_commit_override_rotation,
                         )
                         updated_playlists.append(disp)
                 else:
-                    if plan.stale_msg_ids:
-                        await self.tg.delete_messages_batched(fe_chat, plan.stale_msg_ids)
                     new_tail = await publish_bundles_to_topic(
                         self.tg,
                         fe_chat,
@@ -1101,17 +1144,6 @@ class NodeRunner:
                         plan.tail_targets,
                         start_position=plan.unchanged_prefix_count,
                     )
-                    preserved = [
-                        {
-                            "position": e.position,
-                            "spotify_uri": e.spotify_uri,
-                            "frontend_msg_id": e.frontend_msg_id,
-                            "bundle_index": e.bundle_index,
-                            "posted_at": e.posted_at,
-                        }
-                        for e in existing_refs
-                        if e.position < plan.unchanged_prefix_count
-                    ]
                     await self.worker.commit_playlist(
                         {
                             "slug": target_slug,
@@ -1119,8 +1151,10 @@ class NodeRunner:
                             "frontend_thread_id": old_tid,
                             "status": "active",
                             "csv_sha256": None,
-                            "total_size_bytes": sum(t.file_size_bytes for t in targets),
-                            "tracks": preserved + new_tail,
+                            "total_size_bytes": total_sz,
+                            "replace_from_position": plan.unchanged_prefix_count,
+                            "track_count": len(targets),
+                            "tracks": new_tail,
                         }
                     )
                     updated_playlists.append(disp)
@@ -1165,11 +1199,16 @@ class NodeRunner:
         stale_be_msg_ids: list[int] = []
         commit_lock = asyncio.Lock()
         active_commit_task: asyncio.Task[None] | None = None
+        last_commit_ts = time.monotonic()
+        COMMIT_BATCH_SIZE = 10
+        COMMIT_MAX_AGE_SEC = 15.0
+        PREFETCH_DEPTH = 2
         now_ts = time.time()
         track_durations: deque[float] = deque(maxlen=15)
         self.snapshot.eta_label = "Calculating..." if tracks else "-"
 
         async def _flush_pending_commits(*, raise_on_error: bool = False) -> None:
+            nonlocal last_commit_ts
             async with commit_lock:
                 if not pending_track_commits:
                     return
@@ -1178,6 +1217,7 @@ class NodeRunner:
                 try:
                     await self.worker.commit_tracks(batch)
                     del pending_track_commits[: len(batch)]
+                    last_commit_ts = time.monotonic()
                     if stale_batch:
                         await self.tg.delete_messages_batched(
                             be_chat, stale_batch, ignore_errors=True
@@ -1201,7 +1241,7 @@ class NodeRunner:
         async def _prepare_uncached(
             cand: CsvTrack, progress_cb: Any
         ) -> tuple[str, Any, PreparedMedia | None]:
-            local_hit = self.local_index.find(cand)
+            local_hit = await loop.run_in_executor(self.executor, self.local_index.find, cand)
             if local_hit is not None:
                 try:
                     prep = await loop.run_in_executor(
@@ -1251,24 +1291,76 @@ class NodeRunner:
             except Exception as exc:
                 return "dl_fail", (match, str(exc)[:180]), None
 
-        prefetch_idx = -1
-        prefetch_task: asyncio.Task[tuple[str, Any, PreparedMedia | None]] | None = None
-        backfill_sem = asyncio.Semaphore(2)
-        backfill_tasks: list[asyncio.Task[None]] = []
+        prefetch_queue: dict[int, asyncio.Task[tuple[str, Any, PreparedMedia | None]]] = {}
 
-        async def _backfill_cached_to_local(tr: CsvTrack, file_id: str) -> None:
-            async with backfill_sem:
-                if self._stop_event.is_set() or self._abort_job:
-                    return
+        async def _cancel_all_prefetches() -> None:
+            if not prefetch_queue:
+                return
+            items = list(prefetch_queue.values())
+            prefetch_queue.clear()
+            for task in items:
+                if not task.done():
+                    task.cancel()
+            for task in items:
                 try:
-                    raw = await self.tg.download_file_bytes(file_id)
+                    _, _, orphan = await task
+                    if orphan is not None:
+                        orphan.cleanup()
+                except BaseException:
+                    pass
+
+        def _schedule_prefetches(current_idx: int) -> None:
+            if self.snapshot.paused or self._abort_job or self._stop_event.is_set():
+                return
+            scheduled_uris = {tracks[current_idx].spotify_uri}
+            for p_idx in prefetch_queue:
+                scheduled_uris.add(tracks[p_idx].spotify_uri)
+            scan = current_idx + 1
+            while scan < len(tracks) and len(prefetch_queue) < PREFETCH_DEPTH:
+                cand = tracks[scan]
+                if (
+                    scan not in prefetch_queue
+                    and cand.spotify_uri not in cached_map
+                    and cand.spotify_uri not in scheduled_uris
+                ):
+                    scheduled_uris.add(cand.spotify_uri)
+                    prefetch_queue[scan] = asyncio.create_task(_prepare_uncached(cand, None))
+                scan += 1
+
+        # Bounded backfill queue prevents unbounded Task RAM growth on large cached playlists
+        backfill_queue: asyncio.Queue[tuple[CsvTrack, str] | None] = asyncio.Queue(maxsize=32)
+        backfill_workers: list[asyncio.Task[None]] = []
+        backfill_enabled = bool(
+            self.worker.cfg.local_library_dir and self.worker.cfg.mirror_local_library
+        )
+
+        async def _backfill_worker() -> None:
+            while True:
+                item = await backfill_queue.get()
+                try:
+                    if item is None:
+                        return
+                    tr, fid = item
+                    if self._stop_event.is_set() or self._abort_job:
+                        continue
+                    already = await loop.run_in_executor(self.executor, self.local_index.find, tr)
+                    if already is not None:
+                        continue
+                    raw = await self.tg.download_file_bytes(fid)
                     await loop.run_in_executor(
                         self.executor,
-                        lambda: self._mirror_audio_to_local(tr, raw_bytes=raw),
+                        lambda t=tr, b=raw: self._mirror_audio_to_local(t, raw_bytes=b),
                     )
                 except Exception as exc:
-                    self.emit("WARN", f"Local backfill skipped ({tr.title}): {exc}")
+                    if item is not None:
+                        self.emit("WARN", f"Local backfill skipped ({item[0].title}): {exc}")
+                finally:
+                    backfill_queue.task_done()
 
+        if backfill_enabled:
+            backfill_workers = [asyncio.create_task(_backfill_worker()) for _ in range(2)]
+
+        normal_completion = False
         try:
             for idx, track in enumerate(tracks):
                 if self._abort_job or self._stop_event.is_set():
@@ -1281,17 +1373,8 @@ class NodeRunner:
                 cached = cached_map.get(track.spotify_uri)
                 if cached:
                     cached_size = int(cached.get("file_size_bytes") or 0)
-                    if (
-                        self.worker.cfg.local_library_dir
-                        and self.worker.cfg.mirror_local_library
-                        and 0 < cached_size <= 19 * 1024 * 1024
-                        and self.local_index.find(track) is None
-                    ):
-                        backfill_tasks.append(
-                            asyncio.create_task(
-                                _backfill_cached_to_local(track, str(cached["backend_file_id"]))
-                            )
-                        )
+                    if backfill_enabled and 0 < cached_size <= 19 * 1024 * 1024:
+                        await backfill_queue.put((track, str(cached["backend_file_id"])))
                     playlist_cached += 1
                     self.snapshot.cached += 1
                     self.snapshot.stage = "Reusing #backend cache"
@@ -1315,15 +1398,14 @@ class NodeRunner:
                     self.push_snapshot()
                     continue
 
-                if prefetch_task is not None and prefetch_idx == idx:
-                    if not prefetch_task.done():
+                if idx in prefetch_queue:
+                    task = prefetch_queue.pop(idx)
+                    if not task.done():
                         self.snapshot.track_size_label = "Pending"
                         self.snapshot.stage = "Preparing Next Track"
                         self._reset_file_transfer("DL")
                         self.push_snapshot()
-                    prep_kind, prep_info, media = await prefetch_task
-                    prefetch_task = None
-                    prefetch_idx = -1
+                    prep_kind, prep_info, media = await task
                     if prep_kind in ("ok", "bot_check", "dl_fail"):
                         m_obj = prep_info[0] if isinstance(prep_info, tuple) else prep_info
                         isrc_tag = f" · {track.isrc}" if track.isrc else ""
@@ -1341,24 +1423,12 @@ class NodeRunner:
                             )
                             self.snapshot.track_meta = f"{m_obj.source.upper()} · yt:{m_obj.video_id}"
                 else:
-                    if prefetch_task is not None:
-                        old_task = prefetch_task
-                        prefetch_task = None
-                        prefetch_idx = -1
-                        old_task.cancel()
-                        try:
-                            _, _, orphan = await old_task
-                            if orphan is not None:
-                                orphan.cleanup()
-                        except BaseException:
-                            pass
-
                     self.snapshot.track_size_label = "Pending"
                     self.snapshot.stage = "Matching Audio"
                     self._reset_file_transfer("-")
                     self.push_snapshot()
 
-                    local_hit = self.local_index.find(track)
+                    local_hit = await loop.run_in_executor(self.executor, self.local_index.find, track)
                     prep_kind = ""
                     prep_info = None
                     media = None
@@ -1454,11 +1524,14 @@ class NodeRunner:
                             "reason": reason,
                         }
                     )
+                    _schedule_prefetches(idx)
                     _update_eta(idx, iter_t0)
                     self.push_snapshot()
                     continue
 
                 if prep_kind == "bot_check":
+                    # Stop lookahead immediately so queued tracks do not hammer YouTube during sign-in gate
+                    await _cancel_all_prefetches()
                     match, bot_err = prep_info
                     dl_track = (
                         replace(track, album_image_url=match.thumb_url)
@@ -1472,12 +1545,13 @@ class NodeRunner:
                         self._reset_file_transfer("-")
                         self.emit(
                             "WARN",
-                            f"YouTube sign-in check triggered on '{track.title}'. Sign in via browser/cookies or switch IP, then press Resume. ({bot_err})",
+                            f"YouTube sign-in check triggered on '{track.title}'. Refresh cookies in config.json or switch IP, then press Resume. ({bot_err})",
                         )
                         self.push_snapshot()
                         await self._wait_if_paused()
                         if self._abort_job or self._stop_event.is_set():
                             return ""
+                        self._reload_cookies_config()
                         self.snapshot.stage = "Downloading M4A + HD Art"
                         self._reset_file_transfer("DL")
                         self.push_snapshot()
@@ -1517,30 +1591,15 @@ class NodeRunner:
                             "reason": dl_failed_reason or "Download failed",
                         }
                     )
+                    _schedule_prefetches(idx)
                     _update_eta(idx, iter_t0)
                     self.push_snapshot()
                     continue
 
                 match = prep_info
                 try:
-                    # Pipeline lookahead for track idx+1 while track idx uploads to Telegram
-                    next_idx = idx + 1
-                    if (
-                        prefetch_task is None
-                        and next_idx < len(tracks)
-                        and not self.snapshot.paused
-                        and not self._abort_job
-                        and not self._stop_event.is_set()
-                    ):
-                        next_tr = tracks[next_idx]
-                        if (
-                            next_tr.spotify_uri not in cached_map
-                            and next_tr.spotify_uri != track.spotify_uri
-                        ):
-                            prefetch_idx = next_idx
-                            prefetch_task = asyncio.create_task(
-                                _prepare_uncached(next_tr, None)
-                            )
+                    # Maintain 2-track lookahead while uploading current track to Telegram
+                    _schedule_prefetches(idx)
 
                     size_str = _fmt_bytes_short(media.file_size_bytes)
                     self.snapshot.stage = "Uploading to #backend"
@@ -1606,7 +1665,13 @@ class NodeRunner:
                         )
                         if stale_id:
                             stale_be_msg_ids.append(stale_id)
-                    if active_commit_task is None or active_commit_task.done():
+
+                    # Batch D1 track commits (every 10 tracks or 15s) to cut Worker calls & auth_nonces by ~90%
+                    should_flush = (
+                        len(pending_track_commits) >= COMMIT_BATCH_SIZE
+                        or (time.monotonic() - last_commit_ts) >= COMMIT_MAX_AGE_SEC
+                    )
+                    if should_flush and (active_commit_task is None or active_commit_task.done()):
                         if active_commit_task is not None and active_commit_task.done():
                             await active_commit_task
                         active_commit_task = asyncio.create_task(_flush_pending_commits())
@@ -1626,28 +1691,27 @@ class NodeRunner:
                     media.cleanup()
                     _update_eta(idx, iter_t0)
                     self.push_snapshot()
+            normal_completion = True
         finally:
-            if prefetch_task is not None:
-                if not prefetch_task.done():
-                    prefetch_task.cancel()
-                try:
-                    _, _, orphan_media = await prefetch_task
-                    if orphan_media is not None:
-                        orphan_media.cleanup()
-                except BaseException:
-                    pass
+            await _cancel_all_prefetches()
             if active_commit_task is not None:
                 try:
                     await active_commit_task
                 except Exception as exc:
                     self.emit("WARN", f"Deferred track commit check: {exc}")
-            if backfill_tasks:
-                await asyncio.gather(*backfill_tasks, return_exceptions=True)
-            if pending_track_commits:
+            if backfill_workers:
+                for _ in backfill_workers:
+                    await backfill_queue.put(None)
+                await asyncio.gather(*backfill_workers, return_exceptions=True)
+            if not normal_completion and pending_track_commits:
                 try:
-                    await _flush_pending_commits(raise_on_error=True)
-                except Exception as exc:
-                    self.emit("WARN", f"Failed to flush committed tracks: {exc}")
+                    await _flush_pending_commits(raise_on_error=False)
+                except Exception:
+                    pass
+
+        # P0 Safety Gate: Guarantee every uploaded track exists in D1 BEFORE mutating Frontend topics
+        if pending_track_commits:
+            await _flush_pending_commits(raise_on_error=True)
 
         plan = plan_bundle_update(
             existing_refs,
@@ -1714,7 +1778,48 @@ class NodeRunner:
                 f"<i>Skipped ({playlist_failed} failed)</i>"
             )
 
-        if plan.needs_topic_rotation or old_thread_id is None:
+        total_size = sum(t.file_size_bytes for t in resolved_targets)
+        playlist_stats = {
+            "cached": playlist_cached,
+            "uploaded": playlist_uploaded,
+            "removed": removed_count,
+            "failed": playlist_failed,
+        }
+
+        async def _commit_full_playlist(target_tid: int, rows_payload: list[dict[str, Any]]) -> None:
+            await self.worker.commit_playlist(
+                {
+                    "slug": slug,
+                    "previous_slug": previous_slug,
+                    "display_name": display_name,
+                    "frontend_thread_id": target_tid,
+                    "status": "active",
+                    "csv_sha256": csv_sha256 if playlist_failed == 0 else "",
+                    "total_size_bytes": total_size,
+                    "tracks": rows_payload,
+                    "notify": True,
+                    "stats": playlist_stats,
+                }
+            )
+
+        needs_rotation_now = plan.needs_topic_rotation or old_thread_id is None
+        if not needs_rotation_now and plan.stale_msg_ids:
+            try:
+                await self.tg.delete_messages_batched(fe_chat, plan.stale_msg_ids)
+                self.emit(
+                    "BUNDLE", f"Wiped {len(plan.stale_msg_ids)} stale tail msgs via deleteMessages"
+                )
+            except RuntimeError as exc:
+                if "can't be deleted" in str(exc).lower():
+                    self.emit(
+                        "WARN",
+                        f"48h Telegram delete cutoff hit on {display_name}; falling back to Zero-Downtime Rotation",
+                    )
+                    needs_rotation_now = True
+                else:
+                    raise
+
+        if needs_rotation_now:
             self.snapshot.prefix_note = "Zero-Downtime Topic Rotation"
             self.push_snapshot()
             thread_id, all_rows = await execute_zero_downtime_rotation(
@@ -1724,20 +1829,17 @@ class NodeRunner:
                 display_name,
                 resolved_targets,
                 on_bundle_sent=_on_bundle,
+                on_before_delete_old=_commit_full_playlist,
             )
+            synced_count = len(all_rows)
         else:
             thread_id = old_thread_id
+            assert thread_id is not None
             intact_bundles = plan.unchanged_prefix_count // 10
             self.snapshot.prefix_note = (
                 f"Bundles 0-{max(0, intact_bundles - 1)} intact · Tail from #{plan.unchanged_prefix_count}"
             )
             self.push_snapshot()
-            if plan.stale_msg_ids:
-                await self.tg.delete_messages_batched(fe_chat, plan.stale_msg_ids)
-                self.emit(
-                    "BUNDLE", f"Wiped {len(plan.stale_msg_ids)} stale tail msgs via deleteMessages"
-                )
-
             new_tail_rows = await publish_bundles_to_topic(
                 self.tg,
                 fe_chat,
@@ -1746,43 +1848,43 @@ class NodeRunner:
                 start_position=plan.unchanged_prefix_count,
                 on_bundle_sent=_on_bundle,
             )
-            preserved = [
-                {
-                    "position": e.position,
-                    "spotify_uri": e.spotify_uri,
-                    "frontend_msg_id": e.frontend_msg_id,
-                    "bundle_index": e.bundle_index,
-                    "posted_at": e.posted_at,
-                }
-                for e in existing_refs
-                if e.position < plan.unchanged_prefix_count
-            ]
-            all_rows = preserved + new_tail_rows
-
-        total_size = sum(t.file_size_bytes for t in resolved_targets)
-        await self.worker.commit_playlist(
-            {
-                "slug": slug,
-                "previous_slug": previous_slug,
-                "display_name": display_name,
-                "frontend_thread_id": thread_id,
-                "status": "active",
-                "csv_sha256": csv_sha256 if playlist_failed == 0 else "",
-                "total_size_bytes": total_size,
-                "tracks": all_rows,
-                "notify": True,
-                "stats": {
-                    "cached": playlist_cached,
-                    "uploaded": playlist_uploaded,
-                    "removed": removed_count,
-                    "failed": playlist_failed,
-                },
-            }
-        )
+            if previous_slug:
+                preserved = [
+                    {
+                        "position": e.position,
+                        "spotify_uri": e.spotify_uri,
+                        "frontend_msg_id": e.frontend_msg_id,
+                        "bundle_index": e.bundle_index,
+                        "posted_at": e.posted_at,
+                    }
+                    for e in existing_refs
+                    if e.position < plan.unchanged_prefix_count
+                ]
+                await _commit_full_playlist(thread_id, preserved + new_tail_rows)
+                synced_count = len(preserved) + len(new_tail_rows)
+            else:
+                # Incremental tail-only D1 write preserves intact prefix rows cleanly
+                synced_count = len(resolved_targets)
+                await self.worker.commit_playlist(
+                    {
+                        "slug": slug,
+                        "previous_slug": None,
+                        "display_name": display_name,
+                        "frontend_thread_id": thread_id,
+                        "status": "active",
+                        "csv_sha256": csv_sha256 if playlist_failed == 0 else "",
+                        "total_size_bytes": total_size,
+                        "replace_from_position": plan.unchanged_prefix_count,
+                        "track_count": synced_count,
+                        "tracks": new_tail_rows,
+                        "notify": True,
+                        "stats": playlist_stats,
+                    }
+                )
 
         delta_tag = f"+{len(diff_lines)}" + (f" / -{removed_count}" if removed_count else "")
         if not diff_lines:
-            return f"<b>{html.escape(display_name)}</b> · <code>{len(all_rows)} tracks</code> <i>(rebuilt in exact CSV order)</i>"
+            return f"<b>{html.escape(display_name)}</b> · <code>{synced_count} tracks</code> <i>(rebuilt in exact CSV order)</i>"
         body = "\n".join(diff_lines[:60])
         if len(diff_lines) > 60:
             body += f"\n… and {len(diff_lines) - 60} more"

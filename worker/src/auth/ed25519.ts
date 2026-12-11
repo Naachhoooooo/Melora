@@ -2,6 +2,8 @@ import { Env } from "../types";
 
 const enc = new TextEncoder();
 const NONCE_RE = /^[a-fA-F0-9_-]{16,64}$/;
+export const MAX_NODE_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap prevents Worker isolate OOM
+const MAX_CANONICAL_PATH_LEN = 2048;
 
 export function b64ToBytes(b64: string): Uint8Array {
   const norm = b64.replace(/-/g, "+").replace(/_/g, "/");
@@ -91,98 +93,139 @@ export async function verifySignedNodeRequest(
   if (!Number.isFinite(ts) || Math.abs(now - ts) > 30) {
     return { ok: false, status: 401, error: "Timestamp skew exceeded (>30s)" };
   }
-    if (!NONCE_RE.test(nonce)) {
-      return { ok: false, status: 401, error: "Invalid nonce" };
-    }
+  if (!NONCE_RE.test(nonce)) {
+    return { ok: false, status: 401, error: "Invalid nonce" };
+  }
 
-    const keyRow = await env.DB.prepare(
-      "SELECT key_id, public_key_b64, revoked_at, trusted_until FROM node_keys WHERE key_id = ?"
+  const contentLenHeader = req.headers.get("Content-Length");
+  if (contentLenHeader !== null) {
+    const declaredLen = Number(contentLenHeader);
+    if (!Number.isFinite(declaredLen) || declaredLen < 0 || declaredLen > MAX_NODE_BODY_BYTES) {
+      return { ok: false, status: 413, error: "Request payload too large" };
+    }
+  }
+
+  const url = new URL(req.url);
+  const pathWithQuery = `${url.pathname}${url.search}`;
+  if (pathWithQuery.length > MAX_CANONICAL_PATH_LEN) {
+    return { ok: false, status: 414, error: "Request URI too long" };
+  }
+
+  const keyRow = await env.DB.prepare(
+    "SELECT key_id, public_key_b64, revoked_at, trusted_until FROM node_keys WHERE key_id = ?"
+  )
+    .bind(keyId)
+    .first<{
+      key_id: string;
+      public_key_b64: string;
+      revoked_at: number | null;
+      trusted_until: number | null;
+    }>();
+
+  if (!keyRow || keyRow.revoked_at !== null) {
+    return { ok: false, status: 401, error: "Unknown or revoked node key" };
+  }
+
+  const rawBuf = await req.arrayBuffer();
+  if (rawBuf.byteLength > MAX_NODE_BODY_BYTES) {
+    return { ok: false, status: 413, error: "Request payload too large" };
+  }
+  const rawBytes = new Uint8Array(rawBuf);
+  const bodyText = new TextDecoder("utf-8").decode(rawBytes);
+  const bodyHash = await sha256Hex(rawBytes);
+  const canonical = `${req.method.toUpperCase()}\n${pathWithQuery}\n${tsStr}\n${nonce}\n${bodyHash}`;
+
+  // Verify cryptographic signature BEFORE mutating auth_nonces to block unauthenticated D1 write spam
+  const valid = await verifyEd25519Signature(keyRow.public_key_b64, sigB64, canonical);
+  if (!valid) {
+    return { ok: false, status: 401, error: "Invalid Ed25519 signature" };
+  }
+
+  try {
+    await env.DB.prepare(
+      "INSERT INTO auth_nonces (nonce, purpose, expires_at) VALUES (?, 'node_sig', ?)"
     )
-      .bind(keyId)
-      .first<{ key_id: string; public_key_b64: string; revoked_at: number | null; trusted_until: number | null }>();
+      .bind(nonce, now + 90)
+      .run();
+  } catch {
+    return { ok: false, status: 401, error: "Replay nonce detected" };
+  }
 
-    if (!keyRow || keyRow.revoked_at !== null) {
-      return { ok: false, status: 401, error: "Unknown or revoked node key" };
-    }
+  return {
+    ok: true,
+    data: {
+      keyId,
+      bodyText,
+      trustedUntil: keyRow.trusted_until ?? null,
+    },
+  };
+}
 
-    const bodyText = await req.text();
-    const bodyHash = await sha256Hex(bodyText);
-    const url = new URL(req.url);
-    const pathWithQuery = `${url.pathname}${url.search}`;
-    const canonical = `${req.method.toUpperCase()}\n${pathWithQuery}\n${tsStr}\n${nonce}\n${bodyHash}`;
+export interface SessionClaims {
+  sid: string;
+  kid: string;
+  exp: number;
+}
 
-    // Verify cryptographic signature BEFORE mutating auth_nonces to block unauthenticated D1 write spam
-    const valid = await verifyEd25519Signature(keyRow.public_key_b64, sigB64, canonical);
-    if (!valid) {
-      return { ok: false, status: 401, error: "Invalid Ed25519 signature" };
-    }
+async function importHmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
+  );
+}
 
-    try {
-      await env.DB.prepare(
-        "INSERT INTO auth_nonces (nonce, purpose, expires_at) VALUES (?, 'node_sig', ?)"
-      )
-        .bind(nonce, now + 90)
-        .run();
-    } catch {
-      return { ok: false, status: 401, error: "Replay nonce detected" };
-    }
+export async function signSessionJwt(secret: string, claims: SessionClaims): Promise<string> {
+  const header = bytesToB64Url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+  const payload = bytesToB64Url(enc.encode(JSON.stringify(claims)));
+  const input = `${header}.${payload}`;
+  const key = await importHmacKey(secret);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(input)));
+  return `${input}.${bytesToB64Url(sig)}`;
+}
 
-    return {
-      ok: true,
-      data: {
-        keyId,
-        bodyText,
-        trustedUntil: keyRow.trusted_until ?? null,
-      },
+export async function verifySessionJwt(
+  secret: string,
+  token: string
+): Promise<SessionClaims | null> {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
+    const header = JSON.parse(new TextDecoder().decode(b64ToBytes(headerB64))) as {
+      alg?: unknown;
+      typ?: unknown;
     };
-  }
-
-  export interface SessionClaims {
-    sid: string;
-    kid: string;
-    exp: number;
-  }
-
-  async function importHmacKey(secret: string): Promise<CryptoKey> {
-    return crypto.subtle.importKey(
-      "raw",
-      enc.encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"]
-    );
-  }
-
-  export async function signSessionJwt(secret: string, claims: SessionClaims): Promise<string> {
-    const header = bytesToB64Url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
-    const payload = bytesToB64Url(enc.encode(JSON.stringify(claims)));
-    const input = `${header}.${payload}`;
-    const key = await importHmacKey(secret);
-    const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(input)));
-    return `${input}.${bytesToB64Url(sig)}`;
-  }
-
-  export async function verifySessionJwt(
-    secret: string,
-    token: string
-  ): Promise<SessionClaims | null> {
-    try {
-      const parts = token.split(".");
-      if (parts.length !== 3) return null;
-      const [header, payload, sigB64] = parts as [string, string, string];
-      const key = await importHmacKey(secret);
-      const ok = await crypto.subtle.verify(
-        "HMAC",
-        key,
-        b64ToBytes(sigB64),
-        enc.encode(`${header}.${payload}`)
-      );
-      if (!ok) return null;
-      const claims = JSON.parse(new TextDecoder().decode(b64ToBytes(payload))) as SessionClaims;
-      const now = Math.floor(Date.now() / 1000);
-      if (!claims.sid || !claims.kid || claims.exp <= now) return null;
-      return claims;
-    } catch {
+    if (header.alg !== "HS256" || (header.typ !== undefined && header.typ !== "JWT")) {
       return null;
     }
+    const key = await importHmacKey(secret);
+    const ok = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      b64ToBytes(sigB64),
+      enc.encode(`${headerB64}.${payloadB64}`)
+    );
+    if (!ok) return null;
+    const claims = JSON.parse(
+      new TextDecoder().decode(b64ToBytes(payloadB64))
+    ) as Partial<SessionClaims>;
+    const now = Math.floor(Date.now() / 1000);
+    if (
+      typeof claims.sid !== "string" ||
+      !claims.sid ||
+      typeof claims.kid !== "string" ||
+      !claims.kid ||
+      typeof claims.exp !== "number" ||
+      !Number.isFinite(claims.exp) ||
+      claims.exp <= now
+    ) {
+      return null;
+    }
+    return { sid: claims.sid, kid: claims.kid, exp: claims.exp };
+  } catch {
+    return null;
   }
+}

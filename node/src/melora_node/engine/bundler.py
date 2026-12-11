@@ -1,4 +1,4 @@
-"""Prefix-Match 10-Track Bundle Planner & 47-Hour Zero-Downtime Topic Rotation."""
+"""Prefix-Match 10-Track Bundle Planner & Crash-Safe 47-Hour Zero-Downtime Topic Rotation."""
 
 from __future__ import annotations
 
@@ -43,11 +43,14 @@ def plan_bundle_update(
     targets: list[TargetTrackRef],
     *,
     force_full_rotation: bool = False,
+    force_dirty_uris: set[str] | None = None,
     now_sec: int | None = None,
 ) -> BundlePlan:
     """
     Compute exact Prefix-Match bundle plan:
     - Keeps every intact 10-track bundle before the first divergent position.
+    - Treats any URI in `force_dirty_uris` (e.g., in-place #backend track replacement) as divergent
+      even when position and spotify_uri are unchanged.
     - Checks whether any message to delete is >= 47h old; if so, flags Topic Rotation.
     - Pure appends after a full 10-track boundary require zero deletions regardless of age.
     """
@@ -63,9 +66,13 @@ def plan_bundle_update(
 
     existing_sorted = sorted(existing, key=lambda x: x.position)
     min_len = min(len(existing_sorted), len(targets))
+    dirty = force_dirty_uris or set()
     first_diff = min_len
     for i in range(min_len):
-        if existing_sorted[i].spotify_uri != targets[i].spotify_uri:
+        if (
+            existing_sorted[i].spotify_uri != targets[i].spotify_uri
+            or targets[i].spotify_uri in dirty
+        ):
             first_diff = i
             break
 
@@ -150,13 +157,16 @@ async def execute_zero_downtime_rotation(
     targets: list[TargetTrackRef],
     *,
     on_bundle_sent: Callable[[int, int, int], Awaitable[None]] | None = None,
+    on_before_delete_old: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """
-    Zero-Downtime Topic Rotation:
+    Crash-Safe Zero-Downtime Topic Rotation:
     1. Create `<Name> (Syncing)` topic so listeners keep the live playlist during upload.
     2. Publish all tracks in exact CSV order as clean 10-track bundles.
-    3. Delete old topic via deleteForumTopic (bypasses 48h message cutoff).
-    4. Rename new topic cleanly to `<Name>`.
+    3. Optionally persist new thread_id to D1 (`on_before_delete_old`) BEFORE deleting old topic so
+       a commit failure never leaves D1 pointing at a deleted topic.
+    4. Delete old topic via deleteForumTopic (bypasses 48h message cutoff).
+    5. Rename new topic cleanly to `<Name>`.
     """
     temp_name = f"{display_name[:115]} (Syncing)" if old_thread_id else display_name
     new_thread_id = await tg.create_forum_topic(frontend_chat_id, temp_name)
@@ -170,8 +180,10 @@ async def execute_zero_downtime_rotation(
             start_position=0,
             on_bundle_sent=on_bundle_sent,
         )
+        if on_before_delete_old is not None:
+            await on_before_delete_old(new_thread_id, rows)
     except Exception:
-        # Clean up orphaned (Syncing) topic if publishing fails partway through
+        # Clean up orphaned (Syncing) topic if publishing or D1 commit fails partway through
         try:
             await tg.delete_forum_topic(frontend_chat_id, new_thread_id)
         except Exception:
@@ -183,6 +195,9 @@ async def execute_zero_downtime_rotation(
             await tg.delete_forum_topic(frontend_chat_id, old_thread_id)
         except Exception:
             pass
-        await tg.edit_forum_topic(frontend_chat_id, new_thread_id, display_name)
+        try:
+            await tg.edit_forum_topic(frontend_chat_id, new_thread_id, display_name)
+        except Exception:
+            pass
 
     return new_thread_id, rows

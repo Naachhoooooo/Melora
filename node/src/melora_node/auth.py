@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -33,10 +34,12 @@ def _b64_decode(val: str) -> bytes:
 
 
 class Ed25519KeyStore:
-    """Stores Ed25519 private key strictly in the OS credential store."""
+    """Stores Ed25519 private key strictly in the OS credential store with RAM-only caching."""
 
     def __init__(self, key_id: str) -> None:
         self.key_id = key_id
+        self._cached_priv: Ed25519PrivateKey | None = None
+        self._lock = threading.Lock()
 
     @classmethod
     def generate_and_store(cls) -> tuple[str, str]:
@@ -56,12 +59,21 @@ class Ed25519KeyStore:
         return key_id, _b64_std(pub_bytes)
 
     def load_private_key(self) -> Ed25519PrivateKey:
-        stored = keyring.get_password(KEYRING_SERVICE, self.key_id)
-        if not stored:
-            raise RuntimeError(
-                f"Private key '{self.key_id}' not found in OS keyring. Re-run `melora-node init`."
-            )
-        return Ed25519PrivateKey.from_private_bytes(_b64_decode(stored))
+        with self._lock:
+            if self._cached_priv is not None:
+                return self._cached_priv
+            stored = keyring.get_password(KEYRING_SERVICE, self.key_id)
+            if not stored:
+                raise RuntimeError(
+                    f"Private key '{self.key_id}' not found in OS keyring. Re-run `melora-node init`."
+                )
+            self._cached_priv = Ed25519PrivateKey.from_private_bytes(_b64_decode(stored))
+            return self._cached_priv
+
+    def clear(self) -> None:
+        """Drop the cached in-memory key handle cleanly on shutdown."""
+        with self._lock:
+            self._cached_priv = None
 
     def public_key_b64(self) -> str:
         pub = self.load_private_key().public_key()
