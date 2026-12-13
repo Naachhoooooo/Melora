@@ -230,7 +230,9 @@ export async function handleDocumentUpload(
     }
   }
 
-  const playlists = await listPlaylists(env.DB);
+  const [playlists, patterns] = isCsv
+    ? [await listPlaylists(env.DB), [] as string[]]
+    : await Promise.all([listPlaylists(env.DB), getActiveIgnorePatterns(env.DB)]);
   const bySlug = new Map(playlists.map((p) => [p.slug.toLowerCase(), p]));
 
   if (isCsv) {
@@ -279,7 +281,6 @@ export async function handleDocumentUpload(
     return true;
   }
 
-  const patterns = await getActiveIgnorePatterns(env.DB);
   const entries: PickerEntry[] = zipCsvs.map((raw) => {
     const slug = raw.toLowerCase();
     const existing = bySlug.get(slug);

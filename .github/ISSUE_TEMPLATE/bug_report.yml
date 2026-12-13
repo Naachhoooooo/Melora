@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a defect in the Melora Cloudflare Worker or Local Media Node
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Cloudflare Worker (worker/)
+        - Local Media Node Desktop App (node/gui)
+        - Local Media Node Engine / CLI (node/engine)
+        - Packaging / GitHub Release
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "e.g. v2.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (redact any tokens or chat IDs)
+      render: text

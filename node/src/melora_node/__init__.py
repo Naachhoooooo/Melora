@@ -1,3 +1,3 @@
-"""Melora v2.0 Manual Local Media Node."""
+"""Melora v2.1 Manual Local Media Node."""
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"

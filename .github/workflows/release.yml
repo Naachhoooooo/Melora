@@ -1,0 +1,103 @@
+name: Release Melora Node Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (e.g. v2.1.0)"
+        required: true
+        default: "v2.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            archive_ext: zip
+          - os: macos-latest
+            target: macos-arm64
+            archive_ext: zip
+          - os: ubuntu-latest
+            target: linux-x64
+            archive_ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Tk support
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-tk
+
+      - name: Install Melora Node and PyInstaller
+        working-directory: node
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[packaging]"
+
+      - name: Build standalone desktop bundle
+        working-directory: node
+        run: pyinstaller --clean --noconfirm packaging/melora_node.spec
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag_name || github.ref_name }}"
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Compress-Archive -Path "node/dist/MeloraNode/*" -DestinationPath "release-assets/MeloraNode-${tag}-${{ matrix.target }}.zip"
+
+      - name: Package macOS archive
+        if: runner.os == 'macOS'
+        run: |
+          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          mkdir -p release-assets
+          ditto -c -k --sequesterRsrc --keepParent "node/dist/MeloraNode.app" "release-assets/MeloraNode-${TAG}-${{ matrix.target }}.zip"
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          mkdir -p release-assets
+          tar -czf "release-assets/MeloraNode-${TAG}-${{ matrix.target }}.tar.gz" -C node/dist MeloraNode
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melora-node-${{ matrix.target }}
+          path: release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist-artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-artifacts/*

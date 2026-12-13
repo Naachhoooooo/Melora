@@ -10,11 +10,40 @@ from typing import Any
 import httpx
 
 from .auth import Ed25519KeyStore, SessionVault
-from .config import NodeConfig
+from .config import NodeConfig, _validate_worker_url
 
 
 def _has_h2() -> bool:
     return importlib.util.find_spec("h2") is not None
+
+
+async def check_worker_health(worker_url: str, *, timeout: float = 8.0) -> tuple[bool, str]:
+    """Verify Worker URL reachability against GET /health without requiring auth."""
+    try:
+        clean_url = _validate_worker_url(worker_url)
+    except ValueError as exc:
+        return False, str(exc)
+
+    try:
+        async with httpx.AsyncClient(
+            http2=_has_h2(),
+            timeout=httpx.Timeout(timeout, connect=5.0),
+        ) as client:
+            resp = await client.get(f"{clean_url}/health")
+            if resp.status_code != 200:
+                return False, f"HTTP {resp.status_code} from {clean_url}/health"
+            try:
+                data = resp.json()
+            except ValueError:
+                return False, "Unexpected non-JSON response from /health"
+            if isinstance(data, dict) and data.get("ok"):
+                service = str(data.get("service") or "melora-worker")
+                return True, f"Healthy ({service})"
+            return False, "Worker /health did not return ok=true"
+    except httpx.TimeoutException:
+        return False, "Connection timed out"
+    except httpx.HTTPError as exc:
+        return False, f"Connection error: {exc}"
 
 
 class WorkerClient:

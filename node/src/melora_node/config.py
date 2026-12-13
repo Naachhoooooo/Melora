@@ -14,6 +14,11 @@ STAGING_ROOT = CONFIG_DIR / "staging"
 VALID_LIBRARY_LAYOUTS = ("flat", "playlist", "artist", "artist_album")
 
 
+MIN_PREFETCH_DEPTH = 1
+MAX_PREFETCH_DEPTH = 4
+DEFAULT_PREFETCH_DEPTH = 2
+
+
 def _validate_worker_url(raw_url: str) -> str:
     cleaned = raw_url.strip().rstrip("/")
     parsed = urlparse(cleaned)
@@ -35,11 +40,21 @@ class NodeConfig:
     mirror_local_library: bool = True
     local_library_layout: str = "flat"
     enable_musicbrainz_enrichment: bool = False
+    prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
 
     def __post_init__(self) -> None:
         self.worker_url = _validate_worker_url(self.worker_url)
         if self.local_library_layout not in VALID_LIBRARY_LAYOUTS:
             self.local_library_layout = "flat"
+        try:
+            depth = int(self.prefetch_depth)
+        except (TypeError, ValueError):
+            depth = DEFAULT_PREFETCH_DEPTH
+        self.prefetch_depth = max(MIN_PREFETCH_DEPTH, min(MAX_PREFETCH_DEPTH, depth))
+
+    @classmethod
+    def exists(cls) -> bool:
+        return CONFIG_FILE.exists()
 
     @classmethod
     def load(cls) -> NodeConfig:
@@ -55,6 +70,7 @@ class NodeConfig:
         mirror = True if mirror_raw is None else bool(mirror_raw)
         layout = str(raw.get("local_library_layout") or "flat").strip().lower()
         mb_enrich = bool(raw.get("enable_musicbrainz_enrichment", False))
+        prefetch_raw = raw.get("prefetch_depth", DEFAULT_PREFETCH_DEPTH)
         return cls(
             worker_url=str(raw["worker_url"]),
             key_id=str(raw["key_id"]),
@@ -65,6 +81,7 @@ class NodeConfig:
             mirror_local_library=mirror,
             local_library_layout=layout,
             enable_musicbrainz_enrichment=mb_enrich,
+            prefetch_depth=prefetch_raw,
         )
 
     def save(self) -> None:
@@ -73,6 +90,7 @@ class NodeConfig:
             "mirror_local_library": True,
             "local_library_layout": "flat",
             "enable_musicbrainz_enrichment": False,
+            "prefetch_depth": DEFAULT_PREFETCH_DEPTH,
         }
         payload = {
             k: v

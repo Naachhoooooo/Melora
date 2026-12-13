@@ -4,15 +4,15 @@ All code under `node/` runs on the operator's local machine (Python 3.12+) under
 
 ## 1. Security & Secrets Hygiene
 
-- **Zero Disk Secrets**: Never write `BOT_TOKEN`, `session_jwt`, or raw Ed25519 private keys to `~/.melora/config.json`, logs, TUI snapshots, or staging files.
-- **Lifecycle Cleanup**: Always invoke `purge_all_staging()` and `SessionVault.clear()` + `worker.end_session()` in `finally` blocks on normal exit, abort, or unhandled exception (`cli.py`, `runner.py`, `tui/app.py`).
+- **Zero Disk Secrets**: Never write `BOT_TOKEN`, `session_jwt`, or raw Ed25519 private keys to `~/.melora/config.json`, logs, UI snapshots, or staging files.
+- **Lifecycle Cleanup**: Always invoke `purge_all_staging()` and `SessionVault.clear()` + `worker.end_session()` in `finally` blocks on normal exit, abort, or unhandled exception (`cli.py`, `engine/runner.py`, `gui/bridge.py`, `gui/app.py`).
 - **Subprocess Safety**: Always invoke `ffmpeg` with explicit argument lists (`shell=False`), timeouts, and `CREATE_NO_WINDOW` on Windows (`src/melora_node/engine/media.py`).
 
 ## 2. Worker API Client & Resiliency (`api_client.py`)
 
 - **Fresh Signatures on Retries**: If retrying transient HTTP 5xx/network failures in `WorkerClient._request`, recompute `sign_headers(...)` (fresh timestamp + fresh 16-byte hex nonce) on every attempt. Never retry a failed request with stale `X-Node-Nonce`.
 - **Single-Pass Reads & Timeouts**: Keep `httpx.AsyncClient` timeouts explicit. Prefer single round-trips (e.g., avoid duplicate `/api/node/state/playlist` calls during rebuilds).
-- **Heartbeat Discipline (`engine/runner.py`)**:
+- **Heartbeat Discipline (`engine/runner.py`, `engine/sync_pipeline.py`, `engine/job_handlers.py`)**:
   - Maintain `<= 10s–15s` heartbeats during active jobs so the 180s lease does not expire, while avoiding redundant progress card spam when state/counts have not changed.
   - Stop or flush `_heartbeat_loop` cleanly before calling `worker.complete_job()` so an in-flight heartbeat cannot overwrite the final `#ingest` status card.
 

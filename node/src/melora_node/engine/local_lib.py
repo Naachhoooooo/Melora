@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -249,6 +250,7 @@ class LocalLibraryIndex:
                 prev_by_path = dict(previous._by_path)
 
         entries: list[LocalTrackEntry] = []
+        to_inspect: list[tuple[Path, os.stat_result]] = []
         for root, _, files in os.walk(base):
             for fname in files:
                 if fname.endswith(".tmp"):
@@ -268,9 +270,25 @@ class LocalLibraryIndex:
                 ):
                     entries.append(cached)
                     continue
-                entry = _inspect_audio_file(p, stat_res=st)
-                if entry is not None:
-                    entries.append(entry)
+                to_inspect.append((p, st))
+
+        if len(to_inspect) == 1:
+            p, st = to_inspect[0]
+            entry = _inspect_audio_file(p, stat_res=st)
+            if entry is not None:
+                entries.append(entry)
+        elif len(to_inspect) > 1:
+            workers = min(8, os.cpu_count() or 4, len(to_inspect))
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="melora-scan"
+            ) as pool:
+                for entry in pool.map(
+                    lambda item: _inspect_audio_file(item[0], stat_res=item[1]),
+                    to_inspect,
+                ):
+                    if entry is not None:
+                        entries.append(entry)
+
         return cls(entries)
 
     @staticmethod

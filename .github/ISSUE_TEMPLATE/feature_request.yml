@@ -1,0 +1,29 @@
+name: Feature Request
+description: Propose an improvement to Melora
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      options:
+        - Cloudflare Worker (worker/)
+        - Local Media Node Desktop App (node/gui)
+        - Local Media Node Engine / CLI (node/engine)
+        - Documentation / Tooling
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: Explain the workflow gap or improvement you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+    validations:
+      required: true

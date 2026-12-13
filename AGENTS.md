@@ -1,6 +1,6 @@
-# Melora v2.0 — Engineering & Production Codebase Rules
+# Melora v2.1 — Engineering & Production Codebase Rules
 
-These rules govern all changes across the **Melora v2.0** split-plane repository (`worker/` + `node/`). Both components share strict security, Telegram Bot API, and Cloudflare Workers Free Tier invariants.
+These rules govern all changes across the **Melora v2.1** split-plane repository (`worker/` + `node/`). Both components share strict security, Telegram Bot API, and Cloudflare Workers Free Tier invariants.
 
 ## 1. Split-Plane Architecture Invariants
 
@@ -8,9 +8,9 @@ These rules govern all changes across the **Melora v2.0** split-plane repository
   - `worker/` (Cloudflare Workers + D1): Control plane ONLY. Handles Telegram webhooks, bot UI menus, zero-decompression Exportify ZIP central-directory inspection, D1 metadata/job queue state, and signed `/api/node/*` endpoints. **Never** run audio matching, `yt-dlp`, `ffmpeg`, media transcoding, or large file streaming inside the Worker.
   - `node/` (Python 3.12+ Local Media Node): Heavy execution plane ONLY. Runs `ytmusicapi` + `rapidfuzz` matching, `yt-dlp` M4A download, `ffmpeg` 320x320 JPEG cover normalization, `mutagen` MP4 tagging, and Telegram Bot API media uploads (`#backend` indexing + 10-track Frontend bundles).
 - **Zero-Trust Credential Model**:
-  - `BOT_TOKEN`, `TG_WEBHOOK_SECRET`, `JWT_SECRET`, and `OWNER_ID` live strictly in Cloudflare Worker Secrets (`wrangler secret put`) — **never** in `wrangler.toml`, `node/config.json`, or source files.
+  - `BOT_TOKEN`, `TG_WEBHOOK_SECRET`, `JWT_SECRET`, and `OWNER_ID` live strictly in Cloudflare Worker Secrets (Dashboard Variables & Secrets / `wrangler secret put`) — **never** in `wrangler.jsonc`, `node/config.json`, or source files.
   - Local node Ed25519 private keys live strictly in the OS keyring (`melora-node-ed25519` via `keyring`); `BOT_TOKEN` and session JWTs live strictly in RAM (`SessionVault`) and are never written to disk or logged (`repr()` must redact secrets).
-  - Non-secret node config (`~/.melora/config.json`) stores only `worker_url`, `key_id`, and `hostname`.
+  - Non-secret node config (`~/.melora/config.json`) stores only `worker_url`, `key_id`, `hostname`, and local preferences (`cookies_*`, `local_library_*`, `enable_musicbrainz_enrichment`, `prefetch_depth`).
 - **Single-Owner Authorization**:
   - All Telegram updates (`message`, `callback_query`) must enforce `ctx.from?.id === Number(env.OWNER_ID)` in middleware before touching D1 state.
   - Note: Owner must not enable Telegram's "Remain Anonymous" admin toggle in linked Frontend/Backend supergroups (`ctx.from.id` becomes `1087968824`).
@@ -34,7 +34,7 @@ These rules govern all changes across the **Melora v2.0** split-plane repository
 
 ## 3. Code Quality & Change Verification
 
-- **Schema & API Sync**: Any change to `worker/migrations/` must update `worker/src/types.ts`, `worker/src/db/queries.ts`, and affected payloads in `node/src/melora_node/api_client.py` + `engine/runner.py`.
+- **Schema & API Sync**: Any change to `worker/migrations/` must update `worker/src/types.ts`, `worker/src/db/queries.ts`, and affected payloads in `node/src/melora_node/api_client.py` + `node/src/melora_node/engine/`.
 - **Pre-Deploy Checks**:
   - Run `npm run typecheck` in `worker/` before every `wrangler deploy`.
   - Apply D1 migrations (`npm run db:migrate:local` then `npm run db:migrate:remote`) before deploying Worker code that depends on new columns/tables.

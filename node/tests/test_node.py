@@ -23,7 +23,7 @@ from melora_node.engine.matcher import TrackMatcher, normalize_title
 from melora_node.engine.parser import CsvTrack, extract_selected_from_zip, parse_exportify_csv_bytes
 from melora_node.engine.runner import LiveSnapshot, NodeRunner, RunEvent, format_backend_caption
 from melora_node.engine.tg_upload import TelegramMediaClient
-from melora_node.tui.app import MeloraNodeApp
+from melora_node.gui.bridge import NodeController
 
 
 def test_session_vault_redacts_secrets() -> None:
@@ -198,29 +198,37 @@ async def test_tg_upload_rewinds_multipart_stream_on_retry(tmp_path: Path) -> No
         await tg.aclose()
 
 
-@pytest.mark.asyncio
-async def test_textual_tui_escapes_brackets_and_handles_keybindings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_desktop_controller_lifecycle_and_safe_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     priv = Ed25519PrivateKey.generate()
-    pub_b64 = base64.b64encode(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+    pub_b64 = base64.b64encode(
+        priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    ).decode("ascii")
     assert len(base64.b64decode(pub_b64)) == 32
 
     monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
-    cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_tui", hostname="win-pc")
-    tui = MeloraNodeApp(cfg, watch_mode=False)
+    cfg = NodeConfig(
+        worker_url="https://worker.example",
+        key_id="ed25519_gui",
+        hostname="desktop-node",
+        prefetch_depth=3,
+    )
+    assert cfg.prefetch_depth == 3
 
-    # Mock HTTP so TUI connects, drains 0 jobs after we inspect UI, or stays in watch until 'q'
-    tui.watch_mode = True
+    ended = {"called": False}
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/api/node/session/request":
-            return httpx.Response(200, json={"session_id": "ses_tui"})
+            return httpx.Response(200, json={"session_id": "ses_gui"})
         if path == "/api/node/session/poll":
             return httpx.Response(
                 200,
                 json={
                     "status": "approved",
-                    "session_jwt": "jwt_tui",
-                    "bot_token": "tok_tui",
+                    "session_jwt": "jwt_gui",
+                    "bot_token": "tok_gui",
                     "expires_at": int(time.time()) + 3600,
                 },
             )
@@ -239,56 +247,46 @@ async def test_textual_tui_escapes_brackets_and_handles_keybindings(monkeypatch:
         if path == "/api/node/lease":
             return httpx.Response(200, json={"job": None})
         if path == "/api/node/session/end":
+            ended["called"] = True
             return httpx.Response(200, json={"ok": True})
         return httpx.Response(404, json={"error": "not found"})
 
-    await tui.worker._http.aclose()
-    tui.worker._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    def make_worker(c: NodeConfig, ks: Ed25519KeyStore, v: SessionVault) -> WorkerClient:
+        w = WorkerClient(c, ks, v)
+        w._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return w
 
-    async with tui.run_test() as pilot:
-        await pilot.pause(0.3)
-        # Bracketed events & snapshots must render without Rich MarkupError
-        assert tui.runner is not None
-        assert tui.runner.snapshot.completed_jobs == []
-        tui._on_event(RunEvent("MATCH", "[ISRC 100%] Song [Deluxe] — Artist [feat. X]"))
-        tui._on_snapshot(
-            LiveSnapshot(
-                frontend_title="FE [Mix]",
-                backend_title="BE [Vault]",
-                playlist_name="Hits [2026]",
-                queued_playlists=4,
-                stage="Uploading to #backend",
-                track_label="Track [Remastered]",
-                track_isrc="CA5KR2072406",
-                track_size_label="3.12 MB",
-                file_phase="DL",
-                file_done_bytes=int(1.56 * 1024 * 1024),
-                file_total_bytes=int(3.12 * 1024 * 1024),
-                file_speed_label="2.4 MB/s",
-                file_eta_label="~1s",
-                eta_label="~04m 10s",
-                done=3,
-                total=10,
-                watch_mode=True,
-            )
-        )
-        from textual.widgets import RichLog, Static
+    controller = NodeController(worker_factory=make_worker, poll_interval_sec=0.05)
+    assert controller.start(cfg, watch_mode=True) is True
 
-        rendered_active = str(tui.query_one("#active-panel", Static).render())
-        assert "4 playlists" in rendered_active
-        assert "CA5KR2072406" in rendered_active
-        assert "3.12 MB" in rendered_active
-        assert "2.4 MB/s" in rendered_active
-        assert "50%" in rendered_active
-        assert "~04m 10s" in rendered_active
-        assert "Prefix" not in rendered_active
-        await pilot.press("p")
-        assert tui.runner.snapshot.paused is True
-        await pilot.press("l")
-        assert tui._log_only_warn is True
-        assert "WARN / ERROR" in str(tui.query_one("#event-log", RichLog).border_title)
-        await pilot.press("q")
-        await pilot.pause(0.2)
+    collected = []
+    connected = False
+    paused_seen = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        for msg in controller.drain_messages():
+            collected.append(msg)
+            if msg.kind == "state" and msg.payload.get("status") == "connected" and not connected:
+                connected = True
+                controller.toggle_pause()
+            elif msg.kind == "state" and msg.payload.get("status") == "paused" and not paused_seen:
+                paused_seen = True
+                controller.stop()
+        if paused_seen and not controller.is_running:
+            break
+        time.sleep(0.03)
+
+    controller.wait_until_stopped(timeout=3.0)
+    collected.extend(controller.drain_messages())
+
+    assert connected is True
+    assert paused_seen is True
+    assert ended["called"] is True
+    assert controller.vault_unlocked is False
+    assert any(m.kind == "handshake" and m.payload["session_id"] == "ses_gui" for m in collected)
+    assert any(m.kind == "snapshot" and m.payload.frontend_title == "FE [Mix]" for m in collected)
+    assert any(m.kind == "summary" for m in collected)
+    assert any(m.kind == "state" and m.payload.get("status") == "offline" for m in collected)
 
 
 @pytest.mark.asyncio
@@ -1592,6 +1590,8 @@ def test_cli_config_and_utf8_bom_load(monkeypatch: pytest.MonkeyPatch, tmp_path:
             "--library-layout",
             "artist_album",
             "--musicbrainz",
+            "--prefetch-depth",
+            "3",
         ],
     )
     assert res.exit_code == 0, res.output
@@ -1599,6 +1599,11 @@ def test_cli_config_and_utf8_bom_load(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert reloaded.cookies_file == str(cookies_txt.resolve())
     assert reloaded.local_library_layout == "artist_album"
     assert reloaded.enable_musicbrainz_enrichment is True
+    assert reloaded.prefetch_depth == 3
+
+    # Clamping bounds check
+    assert NodeConfig(worker_url="https://w.example", key_id="k", hostname="h", prefetch_depth=0).prefetch_depth == 1
+    assert NodeConfig(worker_url="https://w.example", key_id="k", hostname="h", prefetch_depth=9).prefetch_depth == 4
 
 
 def test_local_library_playlist_layout_shared_tracks(tmp_path: Path) -> None:
@@ -1715,3 +1720,82 @@ def test_matcher_ost_dash_version_parens_and_pipe_segments(monkeypatch: pytest.M
     res_p, reason_p = matcher.match(pipe_tr)
     assert res_p is not None, reason_p
     assert res_p.video_id == "kaad_vid"
+
+
+@pytest.mark.asyncio
+async def test_check_worker_health_rejects_invalid_scheme() -> None:
+    from melora_node.api_client import check_worker_health
+
+    ok, detail = await check_worker_health("ftp://invalid.example")
+    assert ok is False
+    assert "http://" in detail
+
+
+@pytest.mark.asyncio
+async def test_parallel_rename_detection_fetches_missing_states_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from melora_node.engine.parser import ParsedPlaylist
+
+    priv = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(Ed25519KeyStore, "load_private_key", lambda self: priv)
+    cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_rn", hostname="pc")
+    vault = SessionVault("ses_rn", "jwt_rn", "123:tok", int(time.time()) + 3600)
+    worker = WorkerClient(cfg, Ed25519KeyStore("ed25519_rn"), vault)
+    runner = NodeRunner(worker, vault, watch_mode=False)
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def fake_fetch(slug: str, uris: list[str], *, include_cached: bool = False) -> dict[str, Any]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.04)
+        in_flight -= 1
+        if slug == "old_match.csv":
+            return {
+                "playlist_tracks": [
+                    {"position": i, "spotify_uri": f"spotify:track:t{i}", "frontend_msg_id": 10 + i, "bundle_index": 0, "posted_at": 1000}
+                    for i in range(4)
+                ],
+                "cached_tracks": {},
+            }
+        return {
+            "playlist_tracks": [
+                {"position": i, "spotify_uri": f"spotify:track:other{i}", "frontend_msg_id": 20 + i, "bundle_index": 0, "posted_at": 1000}
+                for i in range(4)
+            ],
+            "cached_tracks": {},
+        }
+
+    monkeypatch.setattr(worker, "fetch_playlist_state", fake_fetch)
+    monkeypatch.setattr(runner, "_await_confirmation", lambda *a, **k: _async_val("ok"))
+
+    pl = ParsedPlaylist(
+        slug="new_name.csv",
+        display_name="New Name",
+        sha256="abc",
+        tracks=[
+            CsvTrack(i, f"spotify:track:t{i}", f"Song {i}", "Artist", "Alb", "2025", "", 180000, None)
+            for i in range(4)
+        ],
+    )
+    missing_active = {
+        "other_a.csv": {"display_name": "Other A", "frontend_thread_id": 1},
+        "other_b.csv": {"display_name": "Other B", "frontend_thread_id": 2},
+        "old_match.csv": {"display_name": "Old Match", "frontend_thread_id": 3},
+    }
+    missing_states: dict[str, dict[str, Any]] = {}
+
+    try:
+        hit = await runner._detect_rename_candidate(pl, missing_active, missing_states)
+        assert hit is not None
+        assert hit[0] == "old_match.csv"
+        assert max_in_flight >= 2
+        assert set(missing_states.keys()) == set(missing_active.keys())
+    finally:
+        await runner.tg.aclose()
+        await worker.aclose()
+

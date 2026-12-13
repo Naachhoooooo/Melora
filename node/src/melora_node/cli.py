@@ -1,33 +1,70 @@
-
-"""CLI entrypoint for melora-node (init, key, default drain, --watch, --plain)."""
+"""CLI and Desktop launcher entrypoint for melora-node."""
 
 from __future__ import annotations
 
 import asyncio
 import socket
 import time
-
 from pathlib import Path
 
 import typer
 
+from . import __version__
 from .api_client import WorkerClient
 from .auth import Ed25519KeyStore, SessionVault
-from .config import VALID_LIBRARY_LAYOUTS, NodeConfig
+from .config import (
+    MAX_PREFETCH_DEPTH,
+    MIN_PREFETCH_DEPTH,
+    VALID_LIBRARY_LAYOUTS,
+    NodeConfig,
+)
 from .engine.media import detect_js_runtimes, purge_all_staging
 from .engine.runner import NodeRunner, RunEvent
-from .tui.app import MeloraNodeApp
 
 app = typer.Typer(
     name="melora-node",
-    help="Melora v2.0 Manual Local Media Node (Zero-Trust Ed25519 + Textual TUI)",
+    help=f"Melora v{__version__} Manual Local Media Node (Zero-Trust Ed25519 + Tkinter Desktop App & CLI)",
     no_args_is_help=False,
 )
 
 
+def _start_desktop_gui(*, watch: bool) -> None:
+    try:
+        from .gui.app import launch_gui
+    except ModuleNotFoundError as exc:
+        typer.echo(
+            f"Tkinter desktop UI is unavailable ({exc}). "
+            "Install Python Tk support (e.g. python3-tk) or run headless with `melora-node --cli`.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+
+    try:
+        launch_gui(watch_mode=watch)
+    except Exception as exc:
+        if "no display" in str(exc).lower() or "couldn't connect to display" in str(exc).lower():
+            typer.echo(
+                "No graphical display detected. Run headless with `melora-node --cli`.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
+        raise
+
+
+@app.command("gui")
+def cmd_gui(
+    watch: bool = typer.Option(False, "--watch", "-w", help="Start desktop app with Watch Mode enabled"),
+) -> None:
+    """Launch the Melora Node Tkinter desktop application."""
+    _start_desktop_gui(watch=watch)
+
+
 @app.command("init")
 def cmd_init(
-    worker_url: str = typer.Option(..., prompt="Cloudflare Worker URL (https://... or http://127.0.0.1:8787)"),
+    worker_url: str = typer.Option(
+        ...,
+        prompt="Cloudflare Worker URL (https://... or http://127.0.0.1:8787)",
+    ),
     label: str = typer.Option(socket.gethostname(), prompt="Node label"),
 ) -> None:
     """Generate an Ed25519 keypair in your OS Keyring and print the public key for /server."""
@@ -41,13 +78,15 @@ def cmd_init(
 
     runtimes = list(detect_js_runtimes().keys()) or ["none detected (install deno or node)"]
     typer.echo("")
-    typer.echo("MELORA NODE · Initialized")
+    typer.echo(f"MELORA NODE v{__version__} · Initialized")
     typer.echo("──────────────────────────────────────────────────────────")
     typer.echo(f"Worker URL   {cfg.worker_url}")
     typer.echo(f"JS Runtime   {', '.join(runtimes)}")
     typer.echo("Private Key  Stored securely in OS Keyring")
     typer.echo("")
-    typer.echo("Paste this line into Telegram -> /server -> Manage Public Keys -> Register Public Key:")
+    typer.echo(
+        "Paste this line into Telegram -> /server -> Manage Public Keys -> Register Public Key:"
+    )
     typer.echo(f"{key_id} {pub_b64} {cfg.hostname}")
     typer.echo("")
 
@@ -62,12 +101,33 @@ def cmd_key() -> None:
 
 @app.command("config")
 def cmd_config(
-    cookies_file: str | None = typer.Option(None, "--cookies-file", help="Path to Netscape cookies.txt for YouTube auth"),
-    cookies_browser: str | None = typer.Option(None, "--cookies-browser", help="Browser name for cookies (e.g. firefox, chrome, edge)"),
-    clear_cookies: bool = typer.Option(False, "--clear-cookies", help="Clear stored cookies_file and cookies_browser"),
-    library_dir: str | None = typer.Option(None, "--library-dir", help="Priority-0 local music archive directory"),
-    library_layout: str | None = typer.Option(None, "--library-layout", help="Archive folder layout: flat, playlist, artist, or artist_album"),
-    musicbrainz: bool | None = typer.Option(None, "--musicbrainz/--no-musicbrainz", help="Enable Tier 2.5 MusicBrainz ISRC alias fallback"),
+    cookies_file: str | None = typer.Option(
+        None, "--cookies-file", help="Path to Netscape cookies.txt for YouTube auth"
+    ),
+    cookies_browser: str | None = typer.Option(
+        None, "--cookies-browser", help="Browser name for cookies (e.g. firefox, chrome, edge)"
+    ),
+    clear_cookies: bool = typer.Option(
+        False, "--clear-cookies", help="Clear stored cookies_file and cookies_browser"
+    ),
+    library_dir: str | None = typer.Option(
+        None, "--library-dir", help="Priority-0 local music archive directory"
+    ),
+    library_layout: str | None = typer.Option(
+        None,
+        "--library-layout",
+        help="Archive folder layout: flat, playlist, artist, or artist_album",
+    ),
+    musicbrainz: bool | None = typer.Option(
+        None,
+        "--musicbrainz/--no-musicbrainz",
+        help="Enable Tier 2.5 MusicBrainz ISRC alias fallback",
+    ),
+    prefetch_depth: int | None = typer.Option(
+        None,
+        "--prefetch-depth",
+        help=f"Lookahead track prefetch concurrency ({MIN_PREFETCH_DEPTH}-{MAX_PREFETCH_DEPTH})",
+    ),
 ) -> None:
     """View or update local node settings in ~/.melora/config.json safely."""
     cfg = NodeConfig.load()
@@ -106,6 +166,15 @@ def cmd_config(
     if musicbrainz is not None:
         cfg.enable_musicbrainz_enrichment = musicbrainz
         changed = True
+    if prefetch_depth is not None:
+        if not (MIN_PREFETCH_DEPTH <= prefetch_depth <= MAX_PREFETCH_DEPTH):
+            typer.echo(
+                f"Error: --prefetch-depth must be between {MIN_PREFETCH_DEPTH} and {MAX_PREFETCH_DEPTH}.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        cfg.prefetch_depth = prefetch_depth
+        changed = True
 
     if changed:
         cfg.save()
@@ -119,6 +188,7 @@ def cmd_config(
     typer.echo(f"Cookies Brws {cfg.cookies_browser or 'none'}")
     typer.echo(f"Library Dir  {cfg.local_library_dir or 'none'} ({cfg.local_library_layout})")
     typer.echo(f"MusicBrainz  {'enabled' if cfg.enable_musicbrainz_enrichment else 'disabled'}")
+    typer.echo(f"Prefetch     {cfg.prefetch_depth} track(s)")
 
 
 async def _run_plain(cfg: NodeConfig, watch: bool) -> list[str]:
@@ -169,10 +239,24 @@ async def _run_plain(cfg: NodeConfig, watch: bool) -> list[str]:
 def main(
     ctx: typer.Context,
     watch: bool = typer.Option(False, "--watch", "-w", help="Stay connected after draining queue"),
-    plain: bool = typer.Option(False, "--plain", help="Disable Textual TUI and stream monochrome logs"),
+    cli_mode: bool = typer.Option(
+        False,
+        "--cli",
+        "--plain",
+        help="Run headless monochrome CLI mode instead of the Tkinter desktop app",
+    ),
+    version: bool = typer.Option(False, "--version", "-V", help="Print melora-node version and exit"),
 ) -> None:
-    """Start Melora Local Media Node (defaults to Drain & Exit mode with Textual TUI)."""
+    """Start Melora Local Media Node (launches Tkinter desktop app by default; use --cli for headless)."""
+    if version:
+        typer.echo(f"melora-node {__version__}")
+        raise typer.Exit(code=0)
+
     if ctx.invoked_subcommand is not None:
+        return
+
+    if not cli_mode:
+        _start_desktop_gui(watch=watch)
         return
 
     cfg = NodeConfig.load()
@@ -180,11 +264,7 @@ def main(
     lines: list[str] = []
 
     try:
-        if plain:
-            lines = asyncio.run(_run_plain(cfg, watch=watch))
-        else:
-            tui = MeloraNodeApp(cfg, watch_mode=watch)
-            lines = tui.run() or []
+        lines = asyncio.run(_run_plain(cfg, watch=watch))
     except KeyboardInterrupt:
         lines = ["Interrupted by user"]
     except typer.Exit:
@@ -195,7 +275,7 @@ def main(
     elapsed = int(time.monotonic() - started)
     m, s = divmod(elapsed, 60)
     typer.echo("")
-    typer.echo(f"MELORA NODE · Session Closed ({m}m {s:02d}s)")
+    typer.echo(f"MELORA NODE v{__version__} · Session Closed ({m}m {s:02d}s)")
     typer.echo("──────────────────────────────────────────────────────────")
     if lines:
         for line in lines:
