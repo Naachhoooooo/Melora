@@ -1,6 +1,6 @@
 <div align="center">
 
-#♫ Melora
+# ♫ Melora
 
 **Split-plane Spotify-to-Telegram music archiver and playlist synchronizer.**
 
