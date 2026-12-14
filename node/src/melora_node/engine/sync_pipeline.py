@@ -21,7 +21,7 @@ from .bundler import (
 )
 from .local_lib import is_higher_quality_than_cached, sync_local_playlist
 from .matcher import MatchResult
-from .media import BotCheckError, PreparedMedia
+from .media import MAX_BOT_GETFILE_BYTES, BotCheckError, PreparedMedia
 from .models import (
     _fmt_bytes_short,
     _fmt_eta_seconds,
@@ -220,6 +220,36 @@ class SyncPipelineMixin:
             except BotCheckError as exc:
                 return "bot_check", (match, str(exc)), None, None
             except Exception as exc:
+                if match.source != "ytdlp":
+                    alt = await loop.run_in_executor(
+                        self.executor,
+                        lambda: self.matcher.find_ytdlp_fallback(
+                            cand,
+                            exclude_video_ids={match.video_id} if match.video_id else None,
+                        ),
+                    )
+                    if alt is not None:
+                        alt_track = (
+                            replace(cand, album_image_url=alt.thumb_url)
+                            if not cand.album_image_url and alt.thumb_url
+                            else cand
+                        )
+                        try:
+                            prep_alt = await loop.run_in_executor(
+                                self.executor,
+                                lambda: self._download_media(
+                                    job_id,
+                                    alt_track,
+                                    alt.url,
+                                    progress_cb,
+                                    rich_metadata=self._rich_metadata,
+                                ),
+                            )
+                            return "ok", alt, prep_alt, None
+                        except BotCheckError as bot_exc:
+                            return "bot_check", (alt, str(bot_exc)), None, None
+                        except Exception:
+                            pass
                 return "dl_fail", (match, str(exc)[:180]), None, None
 
         prefetch_queue: dict[
@@ -265,6 +295,7 @@ class SyncPipelineMixin:
         backfill_workers: list[asyncio.Task[None]] = []
         backfill_enabled = bool(lib_dir and self.worker.cfg.mirror_local_library)
         backfilled_paths: dict[str, Path] = {}
+        backfill_skipped_oversize = 0
 
         async def _backfill_worker() -> None:
             while True:
@@ -360,8 +391,10 @@ class SyncPipelineMixin:
                                     ),
                                 )
                             local_ordered_tracks.append((track, local_path))
-                        elif backfill_enabled and 0 < cached_size <= 19 * 1024 * 1024:
+                        elif backfill_enabled and 0 < cached_size <= MAX_BOT_GETFILE_BYTES:
                             await backfill_queue.put((track, str(cached["backend_file_id"])))
+                        elif backfill_enabled and cached_size > MAX_BOT_GETFILE_BYTES:
+                            backfill_skipped_oversize += 1
                     playlist_cached += 1
                     self.snapshot.cached += 1
                     self.snapshot.stage = "Reusing #backend cache"
@@ -574,7 +607,55 @@ class SyncPipelineMixin:
                             except BotCheckError as exc:
                                 prep_kind, prep_info, media = "bot_check", (match, str(exc)), None
                             except Exception as exc:
-                                prep_kind, prep_info, media = "dl_fail", (match, str(exc)[:180]), None
+                                alt = (
+                                    await loop.run_in_executor(
+                                        self.executor,
+                                        lambda: self.matcher.find_ytdlp_fallback(
+                                            track,
+                                            exclude_video_ids={match.video_id}
+                                            if match.video_id
+                                            else None,
+                                        ),
+                                    )
+                                    if match.source != "ytdlp"
+                                    else None
+                                )
+                                if alt is not None:
+                                    self.emit(
+                                        "MATCH",
+                                        f"YTDLP-FALLBACK {alt.score:.0f}% · {track.title} (yt:{alt.video_id})",
+                                    )
+                                    alt_track = (
+                                        replace(track, album_image_url=alt.thumb_url)
+                                        if not track.album_image_url and alt.thumb_url
+                                        else track
+                                    )
+                                    try:
+                                        media = await loop.run_in_executor(
+                                            self.executor,
+                                            lambda: self._download_media(
+                                                job_id,
+                                                alt_track,
+                                                alt.url,
+                                                transfer_cb,
+                                                rich_metadata=self._rich_metadata,
+                                            ),
+                                        )
+                                        prep_kind, prep_info = "ok", alt
+                                    except BotCheckError as bot_exc:
+                                        prep_kind, prep_info, media = (
+                                            "bot_check",
+                                            (alt, str(bot_exc)),
+                                            None,
+                                        )
+                                    except Exception as alt_exc:
+                                        prep_kind, prep_info, media = (
+                                            "dl_fail",
+                                            (alt, str(alt_exc)[:180]),
+                                            None,
+                                        )
+                                else:
+                                    prep_kind, prep_info, media = "dl_fail", (match, str(exc)[:180]), None
 
                 if prep_kind == "match_fail":
                     reason = str(prep_info)
@@ -820,6 +901,13 @@ class SyncPipelineMixin:
                 for _ in backfill_workers:
                     await backfill_queue.put(None)
                 await asyncio.gather(*backfill_workers, return_exceptions=True)
+            if backfill_skipped_oversize > 0:
+                self.emit(
+                    "INFO",
+                    f"Skipped local getFile backfill for {backfill_skipped_oversize} track"
+                    f"{'s' if backfill_skipped_oversize != 1 else ''} > 19 MB "
+                    f"(Telegram 20 MB bot download limit); #backend file_ids reused in Telegram",
+                )
             if not normal_completion and pending_track_commits:
                 try:
                     await _flush_pending_commits(raise_on_error=False)

@@ -17,6 +17,7 @@ from ..config import (
     NodeConfig,
     _normalize_github_repo,
     _validate_worker_url,
+    default_cache_dir,
 )
 from ..engine.media import detect_js_runtimes, validate_cookies_file
 from ..updater import ApplyResult, UpdateInfo, is_frozen_binary
@@ -199,7 +200,12 @@ class SetupDialog(tk.Toplevel):
         label = self.var_label.get().strip() or socket.gethostname()
         try:
             key_id, pub_b64 = Ed25519KeyStore.generate_and_store()
-            cfg = NodeConfig(worker_url=clean_url, key_id=key_id, hostname=label)
+            cfg = NodeConfig(
+                worker_url=clean_url,
+                key_id=key_id,
+                hostname=label,
+                local_library_dir=str(default_cache_dir()),
+            )
             cfg.save()
         except Exception as exc:
             messagebox.showerror("Key Generation Failed", str(exc), parent=self)
@@ -337,8 +343,8 @@ class SettingsDialog(tk.Toplevel):
             width=18,
         ).grid(row=4, column=1, sticky="w", pady=4)
 
-        # Row 5: Local Library Dir
-        ttk.Label(card, text="Local Library Folder", style="FieldKey.TLabel").grid(
+        # Row 5: Local Cache / Library Dir
+        ttk.Label(card, text="Local Cache Folder", style="FieldKey.TLabel").grid(
             row=5, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         ld_row = ttk.Frame(card, style="Surface.TFrame")
@@ -352,13 +358,19 @@ class SettingsDialog(tk.Toplevel):
         ).grid(row=0, column=1, padx=(0, 4))
         ttk.Button(
             ld_row,
+            text="Default",
+            style="Secondary.TButton",
+            command=lambda: self.var_lib_dir.set(str(default_cache_dir())),
+        ).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(
+            ld_row,
             text="Clear",
             style="Secondary.TButton",
             command=lambda: self.var_lib_dir.set(""),
-        ).grid(row=0, column=2)
+        ).grid(row=0, column=3)
 
         # Row 6: Library Layout + Mirror
-        ttk.Label(card, text="Archive Layout", style="FieldKey.TLabel").grid(
+        ttk.Label(card, text="Cache Layout", style="FieldKey.TLabel").grid(
             row=6, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         lay_row = ttk.Frame(card, style="Surface.TFrame")
@@ -372,26 +384,26 @@ class SettingsDialog(tk.Toplevel):
         ).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(
             lay_row,
-            text="Mirror downloaded tracks to local folder",
+            text="Persist downloaded tracks in local cache",
             variable=self.var_mirror,
             style="Surface.TCheckbutton",
         ).pack(side="left")
 
-        # Row 7: Local Library Sync & Auto-Upgrade options
-        ttk.Label(card, text="Library Sync", style="FieldKey.TLabel").grid(
+        # Row 7: Local Cache Sync & Auto-Upgrade options
+        ttk.Label(card, text="Cache Options", style="FieldKey.TLabel").grid(
             row=7, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         lib_opts = ttk.Frame(card, style="Surface.TFrame")
         lib_opts.grid(row=7, column=1, sticky="w", pady=4)
         ttk.Checkbutton(
             lib_opts,
-            text="Auto-upgrade from lossless/HQ local files",
+            text="Auto-replace on higher quality",
             variable=self.var_auto_upgrade,
             style="Surface.TCheckbutton",
         ).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(
             lib_opts,
-            text="Sync folders",
+            text="Playlist folders + melora.json",
             variable=self.var_sync_pl,
             style="Surface.TCheckbutton",
         ).pack(side="left", padx=(0, 10))

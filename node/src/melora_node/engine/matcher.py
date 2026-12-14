@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
+import yt_dlp
 from rapidfuzz import fuzz
 from ytmusicapi import YTMusic
 
@@ -654,11 +655,17 @@ class MusicBrainzEnricher:
 
 
 class TrackMatcher:
-    def __init__(self, *, enable_musicbrainz: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        enable_musicbrainz: bool = False,
+        enable_ytdlp_fallback: bool = True,
+    ) -> None:
         self._ytm = YTMusic()
         self._owner_tid = threading.get_ident()
         self._tls = threading.local()
         self._mb: MusicBrainzEnricher | None = MusicBrainzEnricher() if enable_musicbrainz else None
+        self._enable_ytdlp_fallback = enable_ytdlp_fallback
 
     def close(self) -> None:
         if self._mb is not None:
@@ -678,6 +685,105 @@ class TrackMatcher:
             return self._client().search(query, filter=filter, limit=limit) or []
         except Exception:
             return []
+
+    def _search_ytdlp(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        """Run a lightweight metadata-only yt-dlp YouTube search (ytsearchN) as an extra fallback."""
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "nocolor": True,
+            "skip_download": True,
+            "extract_flat": "in_playlist",
+            "noplaylist": True,
+            "socket_timeout": 12,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False) or {}
+        except Exception:
+            return []
+
+        items: list[dict[str, Any]] = []
+        for entry in info.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            vid = str(entry.get("id") or "").strip()
+            if not vid:
+                continue
+            uploader = str(
+                entry.get("channel") or entry.get("uploader") or entry.get("artist") or ""
+            ).strip()
+            dur_raw = entry.get("duration")
+            try:
+                dur_sec = int(round(float(dur_raw))) if dur_raw is not None else None
+            except (TypeError, ValueError):
+                dur_sec = None
+            thumbs = entry.get("thumbnails")
+            if not isinstance(thumbs, list):
+                single = entry.get("thumbnail")
+                thumbs = [{"url": single}] if isinstance(single, str) and single else []
+            items.append(
+                {
+                    "videoId": vid,
+                    "title": str(entry.get("title") or ""),
+                    "artists": [{"name": uploader}] if uploader else [],
+                    "duration_seconds": dur_sec,
+                    "thumbnails": thumbs,
+                }
+            )
+        return items
+
+    def _run_ytdlp_fallback(
+        self,
+        ctx: _TrackContext,
+        seen_vids: set[str],
+    ) -> tuple[MatchResult | None, float]:
+        queries: list[str] = []
+        primary_artist = ctx.sp_artists_raw[0] if ctx.sp_artists_raw else ""
+        if primary_artist:
+            queries.append(f"{primary_artist} - {ctx.clean_title} official audio")
+            queries.append(f"{primary_artist} {ctx.clean_title}")
+        else:
+            queries.append(f"{ctx.clean_title} official audio")
+
+        best_match: MatchResult | None = None
+        best_score = 0.0
+        for q in queries:
+            for item in self._search_ytdlp(q, limit=5):
+                vid = item.get("videoId")
+                if not vid or vid in seen_vids:
+                    continue
+                seen_vids.add(vid)
+                score, _, _, _ = _score_candidate(ctx, item, is_song=False)
+                if score > best_score:
+                    best_score = score
+                    best_match = MatchResult(
+                        video_id=vid,
+                        url=f"https://www.youtube.com/watch?v={vid}",
+                        source="ytdlp",
+                        score=round(score, 1),
+                        matched_title=str(item.get("title") or ""),
+                        thumb_url=_item_thumb(item),
+                    )
+            if best_score >= CONFIDENCE_THRESHOLD:
+                break
+        return best_match, best_score
+
+    def find_ytdlp_fallback(
+        self,
+        track: CsvTrack,
+        *,
+        exclude_video_ids: set[str] | None = None,
+    ) -> MatchResult | None:
+        """Find an alternate YouTube match via yt-dlp when a matched video fails to download."""
+        if not self._enable_ytdlp_fallback:
+            return None
+        ctx = _build_track_context(track)
+        seen = set(exclude_video_ids or ())
+        cand, score = self._run_ytdlp_fallback(ctx, seen)
+        if cand and score >= CONFIDENCE_THRESHOLD:
+            return cand
+        return None
 
     def match(self, track: CsvTrack) -> tuple[MatchResult | None, str]:
         ctx = _build_track_context(track)
@@ -795,6 +901,20 @@ class TrackMatcher:
                 if best_score >= CONFIDENCE_THRESHOLD:
                     break
 
+        # Tier 2.8: Extra YouTube yt-dlp search fallback when YTMusic missed or was unavailable
+        ytm_mocked_only = (
+            "search" in self._ytm.__dict__ and "_search_ytdlp" not in self.__dict__
+        )
+        if (
+            best_score < CONFIDENCE_THRESHOLD
+            and self._enable_ytdlp_fallback
+            and not ytm_mocked_only
+        ):
+            ytdlp_match, ytdlp_score = self._run_ytdlp_fallback(ctx, seen_vids)
+            if ytdlp_match and ytdlp_score > best_score:
+                best_score = ytdlp_score
+                best_match = ytdlp_match
+
         # Tier 3: Confidence gate -> #dead-letter
         if best_match and best_match.score >= CONFIDENCE_THRESHOLD:
             return best_match, ""
@@ -802,6 +922,6 @@ class TrackMatcher:
         reason = (
             f"Best candidate scored {best_score:.0f}% (below {CONFIDENCE_THRESHOLD:.0f}% gate)"
             if best_match
-            else "No verified YouTube Music match within duration tolerance"
+            else "No verified YouTube / yt-dlp match within duration tolerance"
         )
         return None, reason

@@ -20,6 +20,11 @@ MAX_PREFETCH_DEPTH = 4
 DEFAULT_PREFETCH_DEPTH = 2
 
 
+def default_cache_dir() -> Path:
+    """Return the default persistent local cache root (~/.melora/cache)."""
+    return CONFIG_DIR / "cache"
+
+
 def _validate_worker_url(raw_url: str) -> str:
     cleaned = raw_url.strip().rstrip("/")
     parsed = urlparse(cleaned)
@@ -53,10 +58,10 @@ class NodeConfig:
     cookies_file: str | None = None
     local_library_dir: str | None = None
     mirror_local_library: bool = True
-    local_library_layout: str = "flat"
+    local_library_layout: str = "playlist"
     enable_musicbrainz_enrichment: bool = False
     prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
-    auto_upgrade_local_lossless: bool = False
+    auto_upgrade_local_lossless: bool = True
     sync_local_playlists: bool = True
     write_m3u8: bool = False
     github_repo: str = ""
@@ -65,7 +70,7 @@ class NodeConfig:
     def __post_init__(self) -> None:
         self.worker_url = _validate_worker_url(self.worker_url)
         if self.local_library_layout not in VALID_LIBRARY_LAYOUTS:
-            self.local_library_layout = "flat"
+            self.local_library_layout = "playlist"
         try:
             depth = int(self.prefetch_depth)
         except (TypeError, ValueError):
@@ -86,13 +91,17 @@ class NodeConfig:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
         browser = str(raw.get("cookies_browser") or "").strip() or None
         cookie_path = str(raw.get("cookies_file") or "").strip() or None
-        local_dir = str(raw.get("local_library_dir") or "").strip() or None
+        if "local_library_dir" in raw:
+            local_dir = str(raw.get("local_library_dir") or "").strip() or None
+        else:
+            local_dir = str(default_cache_dir())
         mirror_raw = raw.get("mirror_local_library")
         mirror = True if mirror_raw is None else bool(mirror_raw)
-        layout = str(raw.get("local_library_layout") or "flat").strip().lower()
+        layout = str(raw.get("local_library_layout") or "playlist").strip().lower()
         mb_enrich = bool(raw.get("enable_musicbrainz_enrichment", False))
         prefetch_raw = raw.get("prefetch_depth", DEFAULT_PREFETCH_DEPTH)
-        auto_up = bool(raw.get("auto_upgrade_local_lossless", False))
+        auto_up_raw = raw.get("auto_upgrade_local_lossless")
+        auto_up = True if auto_up_raw is None else bool(auto_up_raw)
         sync_pl_raw = raw.get("sync_local_playlists")
         sync_pl = True if sync_pl_raw is None else bool(sync_pl_raw)
         write_m3u8 = bool(raw.get("write_m3u8", False))
@@ -121,18 +130,20 @@ class NodeConfig:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         defaults: dict[str, object] = {
             "mirror_local_library": True,
-            "local_library_layout": "flat",
+            "local_library_layout": "playlist",
             "enable_musicbrainz_enrichment": False,
             "prefetch_depth": DEFAULT_PREFETCH_DEPTH,
-            "auto_upgrade_local_lossless": False,
+            "auto_upgrade_local_lossless": True,
             "sync_local_playlists": True,
             "write_m3u8": False,
             "github_repo": "",
             "auto_check_updates": True,
         }
-        payload = {
-            k: v
-            for k, v in asdict(self).items()
-            if v is not None and not (k in defaults and v == defaults[k])
-        }
+        payload: dict[str, object] = {}
+        for k, v in asdict(self).items():
+            if k == "local_library_dir":
+                payload[k] = "" if v is None else v
+                continue
+            if v is not None and not (k in defaults and v == defaults[k]):
+                payload[k] = v
         CONFIG_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")

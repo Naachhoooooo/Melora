@@ -405,18 +405,20 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
 
         try:
             if self.worker.cfg.local_library_dir:
+                cache_root = Path(self.worker.cfg.local_library_dir).expanduser()
+                cache_root.mkdir(parents=True, exist_ok=True)
                 loop = asyncio.get_running_loop()
                 self.local_index = await loop.run_in_executor(
                     self.executor,
                     lambda: LocalLibraryIndex.scan(
-                        self.worker.cfg.local_library_dir,
+                        cache_root,
                         previous=self.local_index,
                     ),
                 )
                 if self.local_index.entries:
                     self.emit(
                         "INFO",
-                        f"Indexed {len(self.local_index.entries)} local audio files (Priority 0)",
+                        f"Indexed {len(self.local_index.entries)} cached local audio files (Priority 0)",
                     )
             if job_type == "sync":
                 changelog_sections, unchanged_count = await self._run_sync_job(job, boot)

@@ -18,6 +18,7 @@ from .config import (
     VALID_LIBRARY_LAYOUTS,
     NodeConfig,
     _normalize_github_repo,
+    default_cache_dir,
 )
 from .engine.media import detect_js_runtimes, purge_all_staging, validate_cookies_file
 from .engine.runner import NodeRunner, RunEvent
@@ -80,6 +81,7 @@ def cmd_init(
         worker_url=worker_url.strip().rstrip("/"),
         key_id=key_id,
         hostname=label.strip() or socket.gethostname(),
+        local_library_dir=str(default_cache_dir()),
     )
     cfg.save()
 
@@ -88,6 +90,7 @@ def cmd_init(
     typer.echo(f"MELORA NODE v{__version__} · Initialized")
     typer.echo("──────────────────────────────────────────────────────────")
     typer.echo(f"Worker URL   {cfg.worker_url}")
+    typer.echo(f"Local Cache  {cfg.local_library_dir} ({cfg.local_library_layout})")
     typer.echo(f"JS Runtime   {', '.join(runtimes)}")
     typer.echo("Private Key  Stored securely in OS Keyring")
     typer.echo("")
@@ -118,22 +121,24 @@ def cmd_config(
         False, "--clear-cookies", help="Clear stored cookies_file and cookies_browser"
     ),
     library_dir: str | None = typer.Option(
-        None, "--library-dir", help="Priority-0 local music archive directory"
+        None,
+        "--library-dir",
+        help="Persistent local cache & playlist folder root (defaults to ~/.melora/cache)",
     ),
     library_layout: str | None = typer.Option(
         None,
         "--library-layout",
-        help=f"Archive folder layout: {', '.join(VALID_LIBRARY_LAYOUTS)}",
+        help=f"Cache folder layout (default playlist): {', '.join(VALID_LIBRARY_LAYOUTS)}",
     ),
     auto_upgrade: bool | None = typer.Option(
         None,
         "--auto-upgrade/--no-auto-upgrade",
-        help="Automatically upgrade cached tracks when higher-quality local masters exist",
+        help="Automatically replace cached tracks when higher-quality audio is found",
     ),
     sync_playlists: bool | None = typer.Option(
         None,
         "--sync-playlists/--no-sync-playlists",
-        help="Maintain ordered hardlinked local playlist folders + melora.json manifest",
+        help="Maintain ordered hardlinked local playlist folders + root melora.json manifest",
     ),
     m3u8: bool | None = typer.Option(
         None,
@@ -247,7 +252,7 @@ def cmd_config(
     typer.echo(f"JS Runtime    {runtimes}")
     typer.echo(f"Cookies File  {cfg.cookies_file or 'none'}")
     typer.echo(f"Cookies Brws  {cfg.cookies_browser or 'none'}")
-    typer.echo(f"Library Dir   {cfg.local_library_dir or 'none'} ({cfg.local_library_layout})")
+    typer.echo(f"Cache Dir     {cfg.local_library_dir or 'disabled'} ({cfg.local_library_layout})")
     typer.echo(f"Auto Upgrade  {'enabled' if cfg.auto_upgrade_local_lossless else 'disabled'}")
     typer.echo(f"Sync Folders  {'enabled' if cfg.sync_local_playlists else 'disabled'} (m3u8: {'on' if cfg.write_m3u8 else 'off'})")
     typer.echo(f"MusicBrainz   {'enabled' if cfg.enable_musicbrainz_enrichment else 'disabled'}")

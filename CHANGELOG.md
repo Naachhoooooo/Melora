@@ -4,6 +4,35 @@ All notable changes to Melora are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-14
+
+### Changed
+- **50 MB Telegram Bot Upload Ceiling & Full-Length 16-Bit ALAC (`node/src/melora_node/engine/media.py`, `tg_upload.py`, `sync_pipeline.py`)**:
+  - Raised `MAX_UPLOAD_BYTES` to **48 MB** (strictly under Telegram's 50 MB bot `sendAudio` upload limit) while decoupling `MAX_BOT_GETFILE_BYTES = 19 MB` strictly for Telegram's separate 20 MB `getFile` download cap.
+  - Raised `ALAC_SKIP_DURATION_SEC` from `180s` to `450s` (~7.5 minutes) and aligned the ALAC byte budget with the full 48 MB upload ceiling so studio lossless masters (FLAC, WAV, ALAC, AIFF, and direct lossless URLs) upload as true **16-bit/44.1kHz ALAC (`.m4a`)**, falling back smoothly through the adaptive `320k -> 256k -> 192k -> 160k -> 128k` AAC ladder only when lossless exceeds 48 MB.
+  - Increased Telegram upload HTTP timeout from `120s` to `300s` (with pre-upload 48 MB guard) so 20–48 MB lossless uploads complete reliably on slower residential uplinks.
+  - Updated `#backend` -> local backfill to skip tracks `> 19 MB` cleanly (respecting Telegram's 20 MB `getFile` download limit) and emit one concise per-playlist summary note while reusing `#backend` `file_id`s seamlessly in Telegram and relying on the persistent `~/.melora/cache` copy on the uploading machine.
+
+## [2.3.0] - 2026-12-14
+
+### Added
+- **Audiophile `.m4a` Packaging Targeting 10–15 MB (`<= 19 MB` Bot-Safe Ceiling) (`node/src/melora_node/engine/media.py`)**:
+  - Enforced `MAX_BOT_SAFE_BYTES = 19 MB` (strictly under Telegram's 20 MB bot `getFile` limit) and `TARGET_AUDIO_MAX_BYTES = 15 MB` across local lossless transcoding and YouTube packaging.
+  - Preserves 16-bit ALAC (`.m4a`) whenever lossless audio fits `<= 15 MB`, and encodes larger lossless masters or high-bitrate non-AAC streams using an adaptive AAC bitrate ladder (`320k -> 256k -> 192k -> 160k -> 128k`) so high-fidelity tracks land cleanly in the 10–15 MB target window while never exceeding 19 MB.
+  - Upgraded `yt-dlp` audio stream preference to select `>= 256k` M4A first, then `>= 160k` Opus/WebM transcoded cleanly to high-bitrate AAC `.m4a`, then `>= 128k` M4A copy.
+- **Tier 2.8 `yt-dlp` YouTube Search & Download-Time Alternate Fallback (`node/src/melora_node/engine/matcher.py`, `node/src/melora_node/engine/sync_pipeline.py`)**:
+  - Added `TrackMatcher` Tier 2.8 fallback querying YouTube via `yt-dlp` (`ytsearch5`) whenever YouTube Music tiers miss, reusing Melora's duration, version-token, and fuzzy title/artist scoring.
+  - Added automatic download-time recovery (`find_ytdlp_fallback`) in both prefetch and foreground sync paths so an unavailable/blocked primary YouTube Music video automatically retries with an alternate YouTube match before dead-lettering.
+- **Persistent Cross-Run Local Cache, Automatic Higher-Quality Replacement, & Root `melora.json` Manifest (`node/src/melora_node/engine/local_lib.py`, `config.py`, `runner.py`, `gui/dialogs.py`, `cli.py`)**:
+  - Enabled persistent local caching by default (`~/.melora/cache`, `playlist` layout, `auto_upgrade_local_lossless = True`) so tracks survive across runs and never need re-downloading.
+  - Stores deduplicated canonical audio in `<cache_root>/.cache/`, maintains ordered hardlinked `<cache_root>/<Playlist Name>/001 - Artist - Title.<ext>` folders, and writes a unified root `<cache_root>/melora.json` manifest (schema v2) tracking both `"cache"` track quality metadata and `"playlists"` memberships.
+  - Automatically replaces lower-quality cached copies (both lossy -> lossless and lower -> higher bitrate) without ever downgrading lossless or higher-quality files.
+
+### Changed
+- **Fast Windows & Linux Release Pipeline (`.github/workflows/release.yml`, `node/packaging/melora_node.spec`)**:
+  - Scoped automated desktop release builds strictly to **Windows (`windows-x64`)** and **Linux (`linux-x64`)** (removing slow macOS runner queue delays).
+  - Replaced eager `collect_submodules("yt_dlp.extractor")` (~1,800 module imports at spec time) with static `yt_dlp` extractor hidden imports in `melora_node.spec`, added GitHub Actions `pip` caching (`--prefer-binary`), multithreaded Windows `7z` compression, workflow concurrency cancellation, and explicit job timeouts (`20m` build / `10m` publish).
+
 ## [2.2.3] - 2026-12-14
 
 ### Added

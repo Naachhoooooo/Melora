@@ -7,13 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag (e.g. v2.2.3)"
+        description: "Release tag (e.g. v2.3.1)"
         required: true
-        default: "v2.2.3"
+        default: "v2.3.1"
       publish_release:
         description: "Create/attach assets to a GitHub Release"
         type: boolean
         default: true
+
+concurrency:
+  group: release-${{ inputs.tag_name || github.ref_name }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -22,15 +26,13 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             target: windows-x64
-            archive_ext: zip
-          - os: macos-latest
-            target: macos-arm64
             archive_ext: zip
           - os: ubuntu-latest
             target: linux-x64
@@ -41,6 +43,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "node/pyproject.toml"
 
       - name: Install Linux Tk support
         if: runner.os == 'Linux'
@@ -48,9 +52,7 @@ jobs:
 
       - name: Install Melora Node and PyInstaller
         working-directory: node
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[packaging]"
+        run: pip install --prefer-binary -e ".[packaging]"
 
       - name: Verify package syntax
         working-directory: node
@@ -66,14 +68,12 @@ jobs:
         run: |
           $tag = "${{ inputs.tag_name || github.ref_name }}"
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Compress-Archive -Path "node/dist/MeloraNode/*" -DestinationPath "release-assets/MeloraNode-${tag}-${{ matrix.target }}.zip"
-
-      - name: Package macOS archive
-        if: runner.os == 'macOS'
-        run: |
-          TAG="${{ inputs.tag_name || github.ref_name }}"
-          mkdir -p release-assets
-          ditto -c -k --sequesterRsrc --keepParent "node/dist/MeloraNode.app" "release-assets/MeloraNode-${TAG}-${{ matrix.target }}.zip"
+          $dest = "release-assets/MeloraNode-${tag}-${{ matrix.target }}.zip"
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            7z a -tzip -mx=5 $dest "./node/dist/MeloraNode/*" | Out-Null
+          } else {
+            Compress-Archive -Path "node/dist/MeloraNode/*" -DestinationPath $dest
+          }
 
       - name: Package Linux archive
         if: runner.os == 'Linux'
@@ -91,6 +91,7 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     permissions:
       contents: write

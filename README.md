@@ -4,11 +4,11 @@
 
 **Split-plane Spotify-to-Telegram music archiver and playlist synchronizer.**
 
-[![Version](https://img.shields.io/badge/version-v2.2.3-0F172A?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.3.1-0F172A?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-15803D?style=flat-square)](LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-Free%20Tier-F38020?style=flat-square&logo=cloudflare&logoColor=white)](worker/)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-1D4ED8?style=flat-square&logo=python&logoColor=white)](node/)
-[![Desktop](https://img.shields.io/badge/Desktop-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square)](../../releases)
+[![Desktop](https://img.shields.io/badge/Desktop-Windows%20%7C%20Linux-475569?style=flat-square)](../../releases)
 
 <br />
 
@@ -48,9 +48,9 @@ For deep design details, signing specs, and module diagrams, see **[ARCHITECTURE
 | --- | --- |
 | **Serverless Control Plane** | Cloudflare Workers Free Tier + D1 SQLite (FTS5 track search, zero-decompression Exportify ZIP central-directory reader, 3-tier D1 quota circuit breaker, serverless Cloud Soft Rebuild Workflow, daily cleanup cron) |
 | **Zero-Trust Security** | Ed25519 private keys stored strictly in OS Keyring, per-request replay nonces, 1-tap Telegram approval, SSRF-checked direct URL overrides, and a RAM-only `SessionVault` zeroed on disconnect |
-| **Desktop App & Auto-Updater** | Zero-extra-dependency standard-library `tkinter` + `ttk` desktop product packaged for Windows, macOS, and Linux, plus headless `--cli` mode and startup GitHub Releases update checking with strict `SHA256SUMS.txt` verification |
-| **Priority-0 Local Archive** | Parallel FLAC/WAV/ALAC/M4A scanner, automatic local lossless/HQ upgrade + cross-playlist fan-out, ordered hardlinked playlist folders (`melora.json` + optional `.m3u8`), and `playlist`, `flat`, `artist`, `artist_album`, or `vault` layouts |
-| **3-Tier Audio Matching & Plugins** | Tier 1 exact ISRC (`±5s`) → optional `~/.melora/plugins/*.py` providers → Tier 2 normalized title/artist fuzzy match → optional Tier 2.5 MusicBrainz ISRC lookup → Tier 3 `#dead-letter` URL / file override |
+| **Desktop App & Auto-Updater** | Zero-extra-dependency standard-library `tkinter` + `ttk` desktop product packaged for Windows and Linux, plus headless `--cli` mode and startup GitHub Releases update checking with strict `SHA256SUMS.txt` verification |
+| **Persistent Local Cache** | Cross-run local cache (`~/.melora/cache` by default) storing deduplicated canonical audio in `.cache/`, ordered hardlinked `<Playlist Name>/` folders, a unified root `melora.json` manifest, and automatic replacement whenever higher-quality audio is found |
+| **Audiophile Packaging & Multi-Tier Fallback** | High-fidelity `.m4a` packaging up to **48 MB** (`< 50 MB` Telegram `sendAudio` bot upload limit): preserves full-length **16-bit ALAC** (up to ~7.5 min / 48 MB) with adaptive `320k -> 128k` AAC fallback; Tier 1 ISRC → plugins → Tier 2 YTMusic → Tier 2.5 MusicBrainz → Tier 2.8 `yt-dlp` YouTube search & download-time fallback → Tier 3 `#dead-letter` override |
 | **Exact Playlist Fidelity** | 10-track Telegram audio bundles, surgical in-place `editMessageMedia` swaps (<=10 tracks), pinned Message #1 playlist header cards, Frontend Lobby index, Safety Fuse + Reorder Guard, and Zero-Downtime Topic Rotation |
 | **Discovery & Minimal UI** | Emoji-free minimal UI across every button, header, menu, and desktop screen, paired with `/random` discovery weighted by native Telegram message reactions |
 
@@ -162,7 +162,7 @@ curl "https://<your-worker>.workers.dev/health"
 
 ### Option A — Download Standalone Desktop App
 
-Download the latest release for **Windows (`x64`)**, **macOS (`arm64`)**, or **Linux (`x64`)** from **[GitHub Releases](../../releases)** and verify the archive against `SHA256SUMS.txt`.
+Download the latest release for **Windows (`x64`)** or **Linux (`x64`)** from **[GitHub Releases](../../releases)** and verify the archive against `SHA256SUMS.txt`.
 
 ### Option B — Install from Source (Python 3.12+)
 
@@ -205,7 +205,7 @@ On startup (or whenever you click **Updates** or run `melora-node update`), Melo
 
 1. Queries `https://api.github.com/repos/<owner>/<repo>/releases/latest` over HTTPS and compares SemVer versions.
 2. Prompts you with the new version and release notes before downloading anything.
-3. Downloads `SHA256SUMS.txt` and the matching OS archive (`windows-x64.zip`, `macos-arm64.zip`, or `linux-x64.tar.gz`), verifying an exact SHA-256 match and blocking path traversal/symlinks during extraction.
+3. Downloads `SHA256SUMS.txt` and the matching OS archive (`windows-x64.zip` or `linux-x64.tar.gz`), verifying an exact SHA-256 match and blocking path traversal/symlinks during extraction.
 4. For standalone PyInstaller binaries, schedules a clean post-exit swap and relaunch; for Python source installs, prints the exact `git pull && pip install -e ./node` command.
 
 ### Building & Publishing a Release
@@ -213,11 +213,11 @@ On startup (or whenever you click **Updates** or run `melora-node update`), Melo
 Push a SemVer git tag (or trigger **Actions → Release Melora Node Desktop → Run workflow** in GitHub):
 
 ```bash
-git tag v2.2.3
-git push origin v2.2.3
+git tag v2.3.1
+git push origin v2.3.1
 ```
 
-`.github/workflows/release.yml` automatically builds standalone PyInstaller bundles on Windows, macOS, and Linux, generates `SHA256SUMS.txt`, and attaches every archive to the GitHub Release.
+`.github/workflows/release.yml` automatically builds standalone PyInstaller bundles for Windows (`x64`) and Linux (`x64`) with pip caching and fast multithreaded archiving, generates `SHA256SUMS.txt`, and publishes `Melora Node <tag>` to GitHub Releases.
 
 To build locally on your own machine:
 
@@ -225,7 +225,7 @@ To build locally on your own machine:
 cd node
 pip install -e ".[packaging]"
 pyinstaller --clean --noconfirm packaging/melora_node.spec
-# Output: node/dist/MeloraNode/ (and node/dist/MeloraNode.app on macOS)
+# Output: node/dist/MeloraNode/
 ```
 
 ---
@@ -293,10 +293,10 @@ melora-node config \
 | `--cookies-file` | Path | Netscape `cookies.txt` for YouTube Music sign-in challenges (validated on save) |
 | `--cookies-browser` | `chrome`, `firefox`, `edge`, `brave`, `safari` | Read cookies directly from a local browser profile |
 | `--clear-cookies` | Flag | Remove stored cookie configuration |
-| `--library-dir` | Directory | Priority-0 local music folder (scanned in parallel before YouTube) |
-| `--library-layout` | `playlist`, `flat`, `artist`, `artist_album`, `vault` | Folder structure when mirroring archived audio locally |
-| `--auto-upgrade` / `--no-auto-upgrade` | Toggle | Auto-upgrade cached `#backend` tracks from higher-quality local masters |
-| `--sync-playlists` / `--no-sync-playlists` | Toggle | Maintain ordered hardlinked local playlist folders + unified `melora.json` |
+| `--library-dir` | Directory | Persistent local cache root (defaults to `~/.melora/cache`, scanned at Priority 0 before YouTube) |
+| `--library-layout` | `playlist`, `flat`, `artist`, `artist_album`, `vault` | Cache folder structure (`playlist` default; stores canonical audio in `.cache/` + hardlinked playlist folders) |
+| `--auto-upgrade` / `--no-auto-upgrade` | Toggle | Auto-replace cached local & `#backend` tracks whenever higher-quality audio is found (enabled by default) |
+| `--sync-playlists` / `--no-sync-playlists` | Toggle | Maintain ordered hardlinked `<Playlist Name>/` folders + root `melora.json` manifest (enabled by default) |
 | `--m3u8` / `--no-m3u8` | Toggle | Generate portable `.m3u8` files alongside local playlist folders |
 | `--prefetch-depth` | `1`–`4` (default `2`) | Concurrent tracks matched & prepared ahead of Telegram upload |
 | `--musicbrainz` / `--no-musicbrainz` | Toggle | Enable Tier 2.5 MusicBrainz ISRC alias fallback |

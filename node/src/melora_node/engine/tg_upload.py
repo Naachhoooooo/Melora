@@ -14,9 +14,9 @@ from typing import Any, Callable
 import httpx
 
 from ..auth import SessionVault
-from .media import TransferProgress
+from .media import MAX_UPLOAD_BYTES, TransferProgress
 
-MAX_GETFILE_BYTES = 20 * 1024 * 1024
+MAX_GETFILE_BYTES = 20 * 1024 * 1024  # Telegram Bot API hard limit for getFile downloads
 
 
 class GroupRateLimiter:
@@ -131,7 +131,7 @@ class TelegramMediaClient:
         # avoid pure-Python h2 64 KB window ACK throttling.
         self._http = httpx.AsyncClient(
             http2=False,
-            timeout=httpx.Timeout(120.0, connect=15.0),
+            timeout=httpx.Timeout(300.0, connect=15.0),
             limits=httpx.Limits(
                 max_keepalive_connections=8,
                 max_connections=16,
@@ -270,6 +270,10 @@ class TelegramMediaClient:
             data["parse_mode"] = parse_mode
 
         audio_size = audio_path.stat().st_size
+        if audio_size > MAX_UPLOAD_BYTES:
+            raise RuntimeError(
+                f"Audio file ({audio_size / (1024 * 1024):.1f} MB) exceeds 48 MB Telegram bot upload ceiling"
+            )
 
         def _open_files() -> tuple[dict[str, Any], list[Any]]:
             handles: list[Any] = []

@@ -1139,7 +1139,7 @@ def test_local_library_scan_and_16bit_alac_with_256k_aac_fallback(
     monkeypatch.setattr(media_mod, "MAX_UPLOAD_BYTES", 280 * 1024)
     prep_aac = media_mod.prepare_local_media(92, track, noise_flac, is_lossless=True)
     try:
-        assert prep_aac.codec_label == "AAC 256k"
+        assert prep_aac.codec_label in ("AAC 320k", "AAC 256k")
         mp4_aac = MP4(str(prep_aac.audio_path))
         assert str(mp4_aac.info.codec).startswith("mp4a")
     finally:
@@ -2093,6 +2093,223 @@ def test_zero_downtime_rotation_uses_final_name_color_and_syncing_header_transit
     assert edited_headers[0][0] == -100111
     assert edited_headers[0][1] == 7777
     assert "<b>Last Synced</b> · <tg-time" in edited_headers[0][2]
+
+
+def test_v231_audio_upload_ceiling_and_aac_ladder() -> None:
+    from melora_node.engine.media import (
+        AAC_BITRATE_LADDER_KBPS,
+        ALAC_SKIP_DURATION_SEC,
+        MAX_BOT_GETFILE_BYTES,
+        MAX_UPLOAD_BYTES,
+        _choose_aac_bitrate_kbps,
+    )
+
+    assert MAX_UPLOAD_BYTES == 48 * 1024 * 1024
+    assert MAX_BOT_GETFILE_BYTES == 19 * 1024 * 1024
+    assert ALAC_SKIP_DURATION_SEC == 450
+    assert AAC_BITRATE_LADDER_KBPS == (320, 256, 192, 160, 128)
+
+    # Under the 48 MB upload ceiling:
+    # 18 min track stays at transparent 320k (~43.2 MB <= 48 MB)
+    assert _choose_aac_bitrate_kbps(1080, MAX_UPLOAD_BYTES, preferred_kbps=320) == 320
+    # 22 min track steps down to 256k (~42.2 MB <= 48 MB)
+    assert _choose_aac_bitrate_kbps(1320, MAX_UPLOAD_BYTES, preferred_kbps=320) == 256
+    # 30 min track steps down to 192k (~43.2 MB <= 48 MB)
+    assert _choose_aac_bitrate_kbps(1800, MAX_UPLOAD_BYTES, preferred_kbps=320) == 192
+    # 45 min mix steps down cleanly to 128k (~43.2 MB <= 48 MB)
+    assert _choose_aac_bitrate_kbps(2700, MAX_UPLOAD_BYTES, preferred_kbps=320) == 128
+
+
+def test_v230_matcher_tier28_ytdlp_fallback_and_download_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    matcher = TrackMatcher()
+    tr = CsvTrack(
+        0,
+        "spotify:track:ytdlp_fb",
+        "Midnight Horizon",
+        "Echo Pulse",
+        "Horizons",
+        "2025",
+        "",
+        210000,
+        None,
+    )
+
+    # Simulate YTMusic returning nothing on songs & videos
+    monkeypatch.setattr(matcher._ytm, "search", lambda q, filter=None, limit=5: [])
+    monkeypatch.setattr(
+        matcher,
+        "_search_ytdlp",
+        lambda q, limit=5: [
+            {
+                "videoId": "ytdlp_vid_1",
+                "title": "Echo Pulse - Midnight Horizon (Official Audio)",
+                "artists": [{"name": "Echo Pulse"}],
+                "duration_seconds": 211,
+            },
+            {
+                "videoId": "ytdlp_vid_2",
+                "title": "Midnight Horizon - Echo Pulse",
+                "artists": [{"name": "Echo Pulse"}],
+                "duration_seconds": 210,
+            },
+        ],
+    )
+
+    res, reason = matcher.match(tr)
+    assert res is not None, reason
+    assert res.source == "ytdlp"
+    assert res.video_id == "ytdlp_vid_1"
+
+    # Download-time alternate skips the failed video ID
+    alt = matcher.find_ytdlp_fallback(tr, exclude_video_ids={"ytdlp_vid_1"})
+    assert alt is not None
+    assert alt.source == "ytdlp"
+    assert alt.video_id == "ytdlp_vid_2"
+
+
+def test_v230_persistent_cache_quality_upgrade_and_root_manifest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    from melora_node.engine import local_lib as ll_mod
+    from melora_node.engine.local_lib import (
+        CACHE_DIR_NAME,
+        LocalTrackEntry,
+        is_higher_quality_entry,
+        sync_local_playlist,
+    )
+
+    # Quality comparison never downgrades lossless or higher bitrates
+    low = LocalTrackEntry(
+        path=tmp_path / "low.m4a",
+        spotify_uri="spotify:track:cache1",
+        isrc=None,
+        title_raw="S",
+        title_folded="s",
+        artists_folded="a",
+        duration_sec=200,
+        is_lossless=False,
+        bitrate_kbps=128,
+    )
+    hq = LocalTrackEntry(
+        path=tmp_path / "hq.m4a",
+        spotify_uri="spotify:track:cache1",
+        isrc=None,
+        title_raw="S",
+        title_folded="s",
+        artists_folded="a",
+        duration_sec=200,
+        is_lossless=False,
+        bitrate_kbps=320,
+    )
+    lossless = LocalTrackEntry(
+        path=tmp_path / "hi.flac",
+        spotify_uri="spotify:track:cache1",
+        isrc=None,
+        title_raw="S",
+        title_folded="s",
+        artists_folded="a",
+        duration_sec=200,
+        is_lossless=True,
+        bitrate_kbps=950,
+    )
+
+    assert is_higher_quality_entry(hq, low) is True
+    assert is_higher_quality_entry(lossless, hq) is True
+    assert is_higher_quality_entry(hq, lossless) is False
+    assert is_higher_quality_entry(low, hq) is False
+
+    # Persistent .cache/ + playlist folder + root melora.json with auto-upgrade
+    root = tmp_path / "cache"
+    tr = CsvTrack(
+        0, "spotify:track:cache1", "Neon Drift", "Synth Wave", "Night", "2026", "", 200000, "USNEON260001"
+    )
+    src_low = tmp_path / "in_low.m4a"
+    src_low.write_bytes(b"low-128k-audio")
+    src_hi = tmp_path / "in_hi.m4a"
+    src_hi.write_bytes(b"high-320k-audio-bigger-payload")
+
+    def _fake_inspect(p: Path) -> LocalTrackEntry | None:
+        raw = p.read_bytes()
+        kbps = 320 if b"320k" in raw else 128
+        return LocalTrackEntry(
+            path=p,
+            spotify_uri="spotify:track:cache1",
+            isrc="USNEON260001",
+            title_raw="Neon Drift",
+            title_folded="neon drift",
+            artists_folded="synth wave",
+            duration_sec=200,
+            is_lossless=False,
+            file_size=len(raw),
+            bitrate_kbps=kbps,
+        )
+
+    monkeypatch.setattr(ll_mod, "_inspect_audio_file", _fake_inspect)
+
+    pl_dir, _ = sync_local_playlist(
+        root, "Night Drive", [(tr, src_low)], layout="playlist", playlist_slug="night_drive.csv"
+    )
+    cache_files = list((root / CACHE_DIR_NAME).iterdir())
+    assert len(cache_files) == 1
+    assert cache_files[0].read_bytes() == b"low-128k-audio"
+    pl_file = pl_dir / "001 - Synth Wave - Neon Drift.m4a"
+    assert pl_file.is_file()
+
+    manifest1 = json.loads((root / "melora.json").read_text(encoding="utf-8"))
+    assert manifest1["schema_version"] == 2
+    assert manifest1["cache_dir"] == CACHE_DIR_NAME
+    assert manifest1["cache"]["spotify:track:cache1"]["bitrate_kbps"] == 128
+    assert "Night Drive" in manifest1["playlists"]
+
+    # Upgrade to 320k replaces canonical .cache file and updates playlist link + root manifest
+    sync_local_playlist(
+        root, "Night Drive", [(tr, src_hi)], layout="playlist", playlist_slug="night_drive.csv"
+    )
+    assert cache_files[0].read_bytes() == b"high-320k-audio-bigger-payload"
+    assert pl_file.read_bytes() == b"high-320k-audio-bigger-payload"
+    manifest2 = json.loads((root / "melora.json").read_text(encoding="utf-8"))
+    assert manifest2["cache"]["spotify:track:cache1"]["bitrate_kbps"] == 320
+
+    # Lower-quality candidate afterwards must NOT downgrade the cached 320k copy
+    sync_local_playlist(
+        root, "Night Drive", [(tr, src_low)], layout="playlist", playlist_slug="night_drive.csv"
+    )
+    assert cache_files[0].read_bytes() == b"high-320k-audio-bigger-payload"
+
+
+def test_v231_config_defaults_and_semver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from melora_node import __version__, config as cfg_mod
+    from melora_node.updater import is_newer_version, parse_version
+
+    assert __version__ == "2.3.1"
+    assert parse_version("v2.3.1") == (2, 3, 1, "")
+    assert is_newer_version("2.3.1", "2.3.0") is True
+
+    cfg_dir = tmp_path / ".melora"
+    cfg_dir.mkdir(parents=True)
+    cfg_file = cfg_dir / "config.json"
+    cfg_file.write_text(
+        '{"worker_url":"https://worker.example","key_id":"ed25519_v231","hostname":"pc"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg_mod, "CONFIG_DIR", cfg_dir)
+    monkeypatch.setattr(cfg_mod, "CONFIG_FILE", cfg_file)
+
+    loaded = NodeConfig.load()
+    assert loaded.local_library_dir == str(cfg_dir / "cache")
+    assert loaded.local_library_layout == "playlist"
+    assert loaded.auto_upgrade_local_lossless is True
+
+    # Explicitly disabling local cache persists across reload
+    loaded.local_library_dir = None
+    loaded.save()
+    reloaded = NodeConfig.load()
+    assert reloaded.local_library_dir is None
+
+
 
 
 

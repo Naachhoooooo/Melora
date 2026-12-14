@@ -11,7 +11,6 @@ SRC = ROOT / "src"
 hiddenimports = (
     collect_submodules("melora_node")
     + collect_submodules("keyring.backends")
-    + collect_submodules("yt_dlp.extractor")
     + [
         "melora_node.updater",
         "melora_node.gui.app",
@@ -24,6 +23,12 @@ hiddenimports = (
         "melora_node.engine.topics",
         "melora_node.engine.providers",
         "melora_node.engine.providers.base",
+        "yt_dlp",
+        "yt_dlp.extractor",
+        "yt_dlp.extractor._extractors",
+        "yt_dlp.extractor.common",
+        "yt_dlp.extractor.youtube",
+        "yt_dlp.extractor.generic",
         "ytmusicapi",
         "mutagen.mp4",
         "mutagen.flac",

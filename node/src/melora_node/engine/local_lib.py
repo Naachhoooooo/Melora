@@ -48,6 +48,7 @@ MAX_SAFE_PATH_CHARS = 240
 
 MELORA_MANIFEST_FILE = "melora.json"
 LEGACY_PLAYLIST_MANIFEST_FILE = ".melora-manifest.json"
+CACHE_DIR_NAME = ".cache"
 HQ_LOSSY_KBPS = 240
 
 
@@ -102,9 +103,27 @@ def is_higher_quality_than_cached(
     if local_entry.quality_tier > cached_tier:
         return True
     if (
-        local_entry.quality_tier == 2
-        and cached_tier == 2
+        local_entry.quality_tier == cached_tier
+        and not local_entry.is_lossless
         and local_entry.bitrate_kbps >= cached_kbps + 48
+    ):
+        return True
+    return False
+
+
+def is_higher_quality_entry(
+    candidate: LocalTrackEntry | None,
+    existing: LocalTrackEntry | None,
+) -> bool:
+    """Return True strictly when `candidate` is higher audio quality than `existing` (never downgrades)."""
+    if candidate is None or existing is None:
+        return False
+    if candidate.quality_tier > existing.quality_tier:
+        return True
+    if (
+        candidate.quality_tier == existing.quality_tier
+        and not existing.is_lossless
+        and candidate.bitrate_kbps >= existing.bitrate_kbps + 48
     ):
         return True
     return False
@@ -326,6 +345,8 @@ class LocalLibraryIndex:
             with previous._lock:
                 prev_by_path = dict(previous._by_path)
 
+        cache_root = (base / CACHE_DIR_NAME).resolve()
+        vault_root = (base / "Vault").resolve()
         playlists_root = (base / "Playlists").resolve()
         discovered: list[tuple[int, Path, os.stat_result]] = []
         stack: list[Path] = [base]
@@ -353,14 +374,20 @@ class LocalLibraryIndex:
                         except OSError:
                             continue
                         try:
-                            in_playlists = p.resolve().is_relative_to(playlists_root)
+                            resolved_p = p.resolve()
+                            if resolved_p.is_relative_to(cache_root) or resolved_p.is_relative_to(vault_root):
+                                prio = 0
+                            elif resolved_p.is_relative_to(playlists_root):
+                                prio = 2
+                            else:
+                                prio = 1
                         except Exception:
-                            in_playlists = False
-                        discovered.append((1 if in_playlists else 0, p, st))
+                            prio = 1
+                        discovered.append((prio, p, st))
             except OSError:
                 continue
 
-        # Sort so Vault/root entries (priority 0) claim shared hardlink inodes before Playlists/ (priority 1)
+        # Sort so .cache/ & Vault/ canonical masters (priority 0) claim shared hardlink inodes first
         discovered.sort(key=lambda item: item[0])
         seen_inodes: set[tuple[int, int]] = set()
         entries: list[LocalTrackEntry] = []
@@ -571,10 +598,11 @@ class LocalLibraryIndex:
         src_path: Path | None = None,
         raw_bytes: bytes | None = None,
         overwrite: bool = False,
-        layout: str = "flat",
+        replace_if_higher_quality: bool = True,
+        layout: str = "playlist",
         playlist_name: str | None = None,
     ) -> Path | None:
-        """Persist a clean high-quality .m4a copy into root_dir atomically without clobbering lossless masters."""
+        """Persist a clean high-quality audio copy atomically, auto-replacing lower-quality files when better audio arrives."""
         if src_path is None and raw_bytes is None:
             return None
         base = Path(root_dir).expanduser()
@@ -582,12 +610,20 @@ class LocalLibraryIndex:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         existing = self.find(track, in_dir=target_dir if layout == "playlist" else None)
+        cand_entry = _inspect_audio_file(src_path) if src_path is not None and src_path.exists() else None
+        is_upgrade = bool(
+            replace_if_higher_quality
+            and existing is not None
+            and is_higher_quality_entry(cand_entry, existing)
+        )
 
         reserved_dest: Path | None = None
         try:
             with self._lock:
                 if existing is not None:
-                    if existing.is_lossless or not overwrite:
+                    if existing.is_lossless and not (cand_entry and cand_entry.is_lossless and overwrite):
+                        return existing.path
+                    if not overwrite and not is_upgrade:
                         return existing.path
                     dest = existing.path
                 else:
@@ -606,7 +642,11 @@ class LocalLibraryIndex:
                             )
                         )
                         if same_track:
-                            if (inspected and inspected.is_lossless) or not overwrite:
+                            same_upgrade = bool(
+                                replace_if_higher_quality
+                                and is_higher_quality_entry(cand_entry, inspected)
+                            )
+                            if (inspected and inspected.is_lossless) or (not overwrite and not same_upgrade):
                                 return dest
                         else:
                             suffix_tag = (
@@ -639,7 +679,8 @@ class LocalLibraryIndex:
                 title_folded=_fold_text(normalize_title(track.title)),
                 artists_folded=_fold_text(track.artists),
                 duration_sec=max(1, round(track.duration_ms / 1000)),
-                is_lossless=False,
+                is_lossless=bool(cand_entry and cand_entry.is_lossless),
+                bitrate_kbps=cand_entry.bitrate_kbps if cand_entry else 0,
             )
             with self._lock:
                 self._upsert_entry_unlocked(entry)
@@ -728,10 +769,12 @@ def _load_melora_manifest(manifest_path: Path) -> dict[str, Any]:
             if isinstance(raw, dict):
                 if not isinstance(raw.get("playlists"), dict):
                     raw["playlists"] = {}
+                if not isinstance(raw.get("cache"), dict):
+                    raw["cache"] = {}
                 return raw
         except Exception:
             pass
-    return {"schema_version": 1, "playlists": {}}
+    return {"schema_version": 2, "cache": {}, "playlists": {}}
 
 
 def _save_melora_manifest(manifest_path: Path, data: dict[str, Any]) -> None:
@@ -739,6 +782,97 @@ def _save_melora_manifest(manifest_path: Path, data: dict[str, Any]) -> None:
     tmp = manifest_path.parent / f".{manifest_path.name}.tmp"
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(manifest_path)
+
+
+def _persist_canonical_cache_file(
+    playlists_root: Path,
+    track: CsvTrack,
+    master_path: Path,
+    manifest_cache: dict[str, Any],
+    now_iso: str,
+) -> Path:
+    """Keep a durable, quality-upgrading canonical copy inside `<root>/.cache/` for cross-run reuse."""
+    cache_dir = playlists_root / CACHE_DIR_NAME
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ext = master_path.suffix.lower() or ".m4a"
+    max_stem = max(32, MAX_SAFE_PATH_CHARS - len(str(cache_dir)) - 12)
+    base_stem = Path(archive_filename(track, max_stem_len=max_stem)).stem
+    desired = cache_dir / f"{base_stem}{ext}"
+
+    prev_meta = manifest_cache.get(track.spotify_uri) if track.spotify_uri else None
+    existing_path: Path | None = None
+    if isinstance(prev_meta, dict) and isinstance(prev_meta.get("file"), str):
+        cand_prev = playlists_root / prev_meta["file"]
+        if cand_prev.is_file():
+            existing_path = cand_prev
+    if existing_path is None and desired.is_file():
+        existing_path = desired
+
+    incoming_entry = _inspect_audio_file(master_path)
+    chosen_path = desired
+
+    if existing_path is not None:
+        try:
+            same_file = os.path.samefile(existing_path, master_path)
+        except OSError:
+            same_file = False
+        if same_file:
+            chosen_path = existing_path
+        else:
+            existing_entry = _inspect_audio_file(existing_path)
+            if is_higher_quality_entry(incoming_entry, existing_entry):
+                tmp_dest = desired.with_name(f".{desired.name}.{os.getpid()}.tmp")
+                try:
+                    shutil.copy2(master_path, tmp_dest)
+                    _fsync_file(tmp_dest)
+                    tmp_dest.replace(desired)
+                except Exception:
+                    tmp_dest.unlink(missing_ok=True)
+                    raise
+                if existing_path != desired:
+                    existing_path.unlink(missing_ok=True)
+                chosen_path = desired
+            else:
+                chosen_path = existing_path
+    else:
+        if desired.exists():
+            tag = track.isrc or hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:8]
+            dis_stem = Path(archive_filename(track, disambiguate=tag, max_stem_len=max_stem)).stem
+            desired = cache_dir / f"{dis_stem}{ext}"
+        try:
+            os.link(master_path, desired)
+        except OSError:
+            tmp_dest = desired.with_name(f".{desired.name}.{os.getpid()}.tmp")
+            try:
+                shutil.copy2(master_path, tmp_dest)
+                _fsync_file(tmp_dest)
+                tmp_dest.replace(desired)
+            except Exception:
+                tmp_dest.unlink(missing_ok=True)
+                raise
+        chosen_path = desired
+
+    final_entry = _inspect_audio_file(chosen_path)
+    if track.spotify_uri:
+        try:
+            rel_cache = chosen_path.relative_to(playlists_root).as_posix()
+        except ValueError:
+            rel_cache = chosen_path.as_posix()
+        try:
+            sz = chosen_path.stat().st_size
+        except OSError:
+            sz = 0
+        manifest_cache[track.spotify_uri] = {
+            "file": rel_cache,
+            "title": track.title,
+            "artists": track.artists,
+            "quality_tier": final_entry.quality_tier if final_entry else 1,
+            "bitrate_kbps": final_entry.bitrate_kbps if final_entry else 0,
+            "is_lossless": bool(final_entry.is_lossless) if final_entry else False,
+            "size_bytes": sz,
+            "updated_at": now_iso,
+        }
+    return chosen_path
 
 
 def sync_local_playlist(
@@ -753,9 +887,10 @@ def sync_local_playlist(
     write_m3u8: bool = False,
 ) -> tuple[Path, Path | None]:
     """
-    Maintain single-folder `<root_dir>/<Playlist Name>/` (or `<root_dir>/Playlists/<Playlist Name>/`
-    for other layouts) using zero-duplicate hardlinks between shared tracks, plus one unified
-    manifest `<root_dir>/melora.json`. Never deletes manually dropped user files not tracked by Melora.
+    Maintain persistent cross-run `<root_dir>/.cache/` + ordered playlist folders
+    `<root_dir>/<Playlist Name>/` (or `<root_dir>/Playlists/<Playlist Name>/` for non-playlist layouts)
+    using zero-duplicate hardlinks, indexed by one unified root `<root_dir>/melora.json` manifest.
+    Never deletes manually dropped user files not tracked by Melora.
     """
     playlists_root = resolve_playlists_root(root_dir, layout)
     pl_dir = playlist_folder_path(root_dir, display_name, layout=layout)
@@ -767,6 +902,7 @@ def sync_local_playlist(
         remove_local_playlist(root_dir, previous_display_name, layout=layout)
 
     manifest = _load_melora_manifest(manifest_path)
+    manifest_cache = manifest.setdefault("cache", {})
     prev_entry = manifest["playlists"].get(display_name)
     prev_managed: set[str] = set()
     if isinstance(prev_entry, dict) and isinstance(prev_entry.get("files"), list):
@@ -790,6 +926,7 @@ def sync_local_playlist(
             pass
         legacy_path.unlink(missing_ok=True)
 
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     pad = 4 if len(ordered_tracks) >= 1000 else 3
     active_managed: set[str] = set()
     m3u_lines: list[str] = ["#EXTM3U", f"#PLAYLIST:{display_name}"]
@@ -797,7 +934,10 @@ def sync_local_playlist(
     for idx, (track, master_path) in enumerate(ordered_tracks, start=1):
         if not master_path.exists():
             continue
-        ext = master_path.suffix.lower() or ".m4a"
+        canonical_path = _persist_canonical_cache_file(
+            playlists_root, track, master_path, manifest_cache, now_iso
+        )
+        ext = canonical_path.suffix.lower() or ".m4a"
         max_stem = max(32, MAX_SAFE_PATH_CHARS - len(str(pl_dir)) - 16)
         clean_stem = Path(archive_filename(track, max_stem_len=max_stem)).stem
         link_name = f"{idx:0{pad}d} - {clean_stem}{ext}"
@@ -816,15 +956,15 @@ def sync_local_playlist(
             already_linked = False
             if dest.exists():
                 try:
-                    already_linked = os.path.samefile(dest, master_path)
+                    already_linked = os.path.samefile(dest, canonical_path)
                 except OSError:
                     already_linked = False
             if not already_linked:
                 dest.unlink(missing_ok=True)
                 try:
-                    os.link(master_path, dest)
+                    os.link(canonical_path, dest)
                 except OSError:
-                    shutil.copy2(master_path, dest)
+                    shutil.copy2(canonical_path, dest)
             final_path = dest
 
         if write_m3u8:
@@ -839,9 +979,9 @@ def sync_local_playlist(
     for stale_name in prev_managed - active_managed:
         (pl_dir / stale_name).unlink(missing_ok=True)
 
-    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    manifest["schema_version"] = 1
+    manifest["schema_version"] = 2
     manifest["layout"] = layout
+    manifest["cache_dir"] = CACHE_DIR_NAME
     manifest["updated_at"] = now_iso
     manifest["playlists"][display_name] = {
         "slug": (playlist_slug or "").lower() or None,

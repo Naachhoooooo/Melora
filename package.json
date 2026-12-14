@@ -1,6 +1,6 @@
 {
   "name": "melora-monorepo",
-  "version": "2.2.3",
+  "version": "2.3.1",
   "private": true,
   "scripts": {
     "postinstall": "npm --prefix worker install",
