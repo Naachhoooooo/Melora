@@ -1061,7 +1061,7 @@ class SyncPipelineMixin:
         if needs_rotation_now:
             self.snapshot.prefix_note = "Zero-Downtime Topic Rotation"
             self.push_snapshot()
-            header_html = format_playlist_header_html(
+            syncing_header_html = format_playlist_header_html(
                 slug=slug,
                 display_name=display_name,
                 track_count=len(resolved_targets),
@@ -1069,6 +1069,17 @@ class SyncPipelineMixin:
                 total_duration_ms=total_duration_ms,
                 total_size_bytes=total_size,
                 description=playlist_description,
+                syncing=True,
+            )
+            final_header_html = format_playlist_header_html(
+                slug=slug,
+                display_name=display_name,
+                track_count=len(resolved_targets),
+                lossless_count=lossless_count,
+                total_duration_ms=total_duration_ms,
+                total_size_bytes=total_size,
+                description=playlist_description,
+                syncing=False,
             )
             thread_id, all_rows = await execute_zero_downtime_rotation(
                 self.tg,
@@ -1077,7 +1088,8 @@ class SyncPipelineMixin:
                 display_name,
                 resolved_targets,
                 topic_icons=topic_icons,
-                header_html=header_html,
+                header_html=syncing_header_html,
+                final_header_html=final_header_html,
                 on_header_created=_on_header_created,
                 on_bundle_sent=_on_bundle,
                 on_before_delete_old=_commit_full_playlist,

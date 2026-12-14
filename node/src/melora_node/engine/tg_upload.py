@@ -379,6 +379,31 @@ class TelegramMediaClient:
         except Exception:
             return None
 
+    async def edit_header_card(
+        self,
+        frontend_chat_id: int,
+        message_id: int,
+        html_text: str,
+    ) -> None:
+        """Edit a pinned playlist header card in place, tolerating unchanged content."""
+        try:
+            await self._call(
+                "editMessageText",
+                json_body={
+                    "chat_id": frontend_chat_id,
+                    "message_id": message_id,
+                    "text": html_text,
+                    "parse_mode": "HTML",
+                    "link_preview_options": {"is_disabled": True},
+                },
+                limiter=self.frontend_limiter,
+                cost=1,
+            )
+        except Exception as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            return
+
     async def edit_frontend_audio(
         self,
         frontend_chat_id: int,

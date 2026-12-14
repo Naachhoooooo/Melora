@@ -220,29 +220,33 @@ async def execute_zero_downtime_rotation(
     *,
     topic_icons: dict[str, str] | None = None,
     header_html: str | None = None,
+    final_header_html: str | None = None,
     on_header_created: Callable[[int], None] | None = None,
     on_bundle_sent: Callable[[int, int, int], Awaitable[None]] | None = None,
     on_before_delete_old: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """
     Crash-Safe Zero-Downtime Topic Rotation:
-    1. Create `<Name> (Syncing)` topic (color-only, no UI emojis) so listeners keep the live playlist.
-    2. Optionally pin Message #1 playlist header card before audio bundles.
+    1. Create replacement topic directly with the final clean display_name and playlist mood color
+       (avoids Telegram iOS's stuck topic-title cache bug and permanent yellow icon lock).
+    2. Optionally pin Message #1 playlist header card (showing Status · Syncing...) before bundles.
     3. Publish all tracks in exact CSV order as clean 10-track bundles.
     4. Optionally persist new thread_id to D1 (`on_before_delete_old`) BEFORE deleting old topic so
        a commit failure never leaves D1 pointing at a deleted topic.
-    5. Delete old topic via deleteForumTopic (bypasses 48h message cutoff) and rename new topic cleanly.
+    5. Delete old topic via deleteForumTopic (bypasses 48h message cutoff) with zero rename service
+       messages, then finalize Message #1's pinned header card in place (`final_header_html`).
     """
-    temp_name = f"{display_name[:115]} (Syncing)" if old_thread_id else display_name
+    topic_name = display_name[:128]
     init_color, _ = resolve_playlist_topic_style(
-        display_name, topic_icons, syncing=bool(old_thread_id)
+        display_name, topic_icons, syncing=False
     )
     new_thread_id = await tg.create_forum_topic(
         frontend_chat_id,
-        temp_name,
+        topic_name,
         icon_color=init_color,
     )
 
+    header_msg_id: int | None = None
     try:
         if header_html:
             header_msg_id = await tg.send_and_pin_header(
@@ -261,7 +265,7 @@ async def execute_zero_downtime_rotation(
         if on_before_delete_old is not None:
             await on_before_delete_old(new_thread_id, rows)
     except Exception:
-        # Clean up orphaned (Syncing) topic if publishing or D1 commit fails partway through
+        # Clean up orphaned replacement topic if publishing or D1 commit fails partway through
         try:
             await tg.delete_forum_topic(frontend_chat_id, new_thread_id)
         except Exception:
@@ -273,8 +277,10 @@ async def execute_zero_downtime_rotation(
             await tg.delete_forum_topic(frontend_chat_id, old_thread_id)
         except Exception:
             pass
+
+    if header_msg_id is not None and final_header_html:
         try:
-            await tg.edit_forum_topic(frontend_chat_id, new_thread_id, display_name)
+            await tg.edit_header_card(frontend_chat_id, header_msg_id, final_header_html)
         except Exception:
             pass
 

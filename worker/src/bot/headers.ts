@@ -14,6 +14,7 @@ export interface PlaylistHeaderData {
   totalDurationMs: number;
   totalSizeBytes: number;
   lastSyncedAt: number | null;
+  syncing?: boolean;
 }
 
 export interface FrontendReportSection {
@@ -81,7 +82,9 @@ export function renderPlaylistHeaderHtml(data: PlaylistHeaderData): string {
     `<b>Total Size</b> · <code>${esc(formatBytes(data.totalSizeBytes))}</code>`,
     `<b>Average Size</b> · <code>${esc(formatAverageSize(data.totalSizeBytes, data.trackCount))}</code>`,
     `<b>Audio Quality</b> · <code>${esc(audioQuality)}</code>`,
-    `<b>Last Synced</b> · ${formatLiveRelativeTime(data.lastSyncedAt)}`
+    data.syncing
+      ? `<b>Status</b> · <code>Syncing...</code>`
+      : `<b>Last Synced</b> · ${formatLiveRelativeTime(data.lastSyncedAt)}`
   );
   return lines.join("\n");
 }

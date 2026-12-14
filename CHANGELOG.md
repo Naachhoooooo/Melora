@@ -4,6 +4,17 @@ All notable changes to Melora are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-14
+
+### Fixed
+- **Telegram iOS Stuck `(Syncing)` Topic Title & Yellow Icon Lock (`worker/src/workflows/soft_rebuild.ts`, `node/src/melora_node/engine/bundler.py`)**:
+  - Replacement topics during Cloud Soft Rebuild and Local Media Node Zero-Downtime Topic Rotation are now created directly with the playlist's final clean display name and mood color (Blue/Red/Purple) instead of `<Name> (Syncing)` in Yellow.
+  - Eliminated the post-cutover `editForumTopic` rename call, preventing Telegram iOS from caching stale `(Syncing)` titles indefinitely and eliminating noisy `"Melora changed the topic name..."` service messages.
+
+### Changed
+- **In-Header Syncing Status (`worker/src/bot/headers.ts`, `node/src/melora_node/engine/models.py`, `node/src/melora_node/engine/tg_upload.py`)**:
+  - Message #1's pinned playlist header card now displays `Status · Syncing...` while replacement bundles are publishing, then updates cleanly in place to `Last Synced · <tg-time>` once D1 commits and cutover completes.
+
 ## [2.2.0] - 2026-12-14
 
 ### Added

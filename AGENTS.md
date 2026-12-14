@@ -30,7 +30,7 @@ These rules govern all changes across the **Melora v2.2** split-plane repository
   - Downloads via `getFile` are capped at **20 MB** (enforce `<= 19 MB` guard on both `.zip` and `.csv` uploads, and `<= 20 MB` on Telegram audio overrides).
   - Audio uploads (`sendAudio`) are capped at **50 MB** (enforce `MAX_UPLOAD_BYTES = 48 MB` and `MAX_THUMB_BYTES = 195 KB`).
   - Per-group message rate limit is **20 msg/min** (enforce isolated dual sliding-window buckets: Frontend `20 / 64.0s` and Backend `19 / 60.5s`).
-  - Bot `deleteMessages` cannot delete messages **>= 48h old** (enforce `DELETE_WINDOW_SEC = 47 * 3600` buffer, use surgical `editMessageMedia` for <=10 in-place swaps, and fall back to Zero-Downtime Topic Rotation via `createForumTopic` -> pin header -> publish -> `deleteForumTopic` -> `editForumTopic`).
+  - Bot `deleteMessages` cannot delete messages **>= 48h old** (enforce `DELETE_WINDOW_SEC = 47 * 3600` buffer, use surgical `editMessageMedia` for <=10 in-place swaps, and fall back to Zero-Downtime Topic Rotation via `createForumTopic` with final name & mood color -> pin `Syncing...` header -> publish -> commit D1 -> `deleteForumTopic` old -> edit pinned header to `Last Synced`).
   - Inline keyboard `callback_data` must stay **<= 64 bytes** (store transient payloads in `ui_state` keyed by short random hex IDs).
   - HTML messages must stay **<= 4096 chars** (escape all dynamic text via `esc()` / `html.escape()`; split multi-section changelogs strictly on safe boundaries).
 

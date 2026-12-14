@@ -5,6 +5,8 @@ import { listZipCsvEntries, matchesWildcard, slugToDisplayName } from "../src/ut
 import { consumeUiState, getActiveIgnorePatterns, saveUiState, searchTracks } from "../src/db/queries";
 import { splitHtmlSafely } from "../src/api/node";
 import { menuHeader } from "../src/bot/ui";
+import { TOPIC_COLORS } from "../src/bot/topics";
+import { runSoftRebuildWorkflow } from "../src/workflows/soft_rebuild";
 
 function buildMinimalZip(entries: string[]): ArrayBuffer {
   const enc = new TextEncoder();
@@ -1650,6 +1652,112 @@ describe("Melora Worker Production Suite", () => {
     const ovPayload = JSON.parse(ovJob!.payload_json) as { override_file_id?: string; override_kind?: string };
     expect(ovPayload.override_kind).toBe("tg_file");
     expect(ovPayload.override_file_id).toBe("TG_AUDIO_HOTSWAP_1");
+  });
+
+  it("executes Cloud Soft Rebuild with final topic name, mood color, pinned Syncing header transition, and zero editForumTopic renames", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '12', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'liminal.csv', 'Liminal', 404, 'active', 2, 8000000)"
+      ),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:lim1', 'Dreamcatcher', 'Bahramji', 240000, 'BF_LIM1', 101, 4000000, 'isrc', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:lim2', 'Positive', 'Jamback', 210000, 'BF_LIM2', 102, 4000000, 'isrc', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('liminal.csv', 0, 'spotify:track:lim1', 501, 0, ?)"
+      ).bind(now - 200_000),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('liminal.csv', 1, 'spotify:track:lim2', 502, 0, ?)"
+      ).bind(now - 200_000),
+      env.DB.prepare(
+        "INSERT INTO jobs (id, type, status, payload_json, created_at, updated_at) VALUES (77, 'soft_rebuild', 'queued', '{}', ?, ?)"
+      ).bind(now, now),
+    ]);
+
+    const wfCalls: { url: string; body: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      wfCalls.push({ url, body });
+      if (url.endsWith("/createForumTopic")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_thread_id: 999, name: "Liminal" } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/sendMediaGroup")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: [{ message_id: 8001 }, { message_id: 8002 }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/sendMessage")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_id: 7777 } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const fakeStep = {
+      async do<T>(_name: string, a: unknown, b?: unknown): Promise<T> {
+        const fn = (typeof a === "function" ? a : b) as () => Promise<T>;
+        return fn();
+      },
+      async sleep(_name: string, _duration: string | number): Promise<void> {
+        return;
+      },
+    };
+
+    const res = await runSoftRebuildWorkflow(
+      env,
+      { jobId: 77, playlistSlug: "liminal.csv", displayName: "Liminal", ingestMsgId: null },
+      fakeStep
+    );
+    expect(res).toEqual({ status: "done", synced: 2, threadId: 999 });
+
+    const createCall = wfCalls.find((c) => c.url.endsWith("/createForumTopic"));
+    expect(createCall).toBeDefined();
+    const createPayload = JSON.parse(createCall!.body) as { name: string; icon_color: number };
+    expect(createPayload.name).toBe("Liminal");
+    expect(createPayload.name).not.toContain("(Syncing)");
+    expect(createPayload.icon_color).toBe(TOPIC_COLORS.BLUE);
+
+    const headerSend = wfCalls.find(
+      (c) => c.url.endsWith("/sendMessage") && c.body.includes('"message_thread_id":999')
+    );
+    expect(headerSend).toBeDefined();
+    expect(headerSend!.body).toContain("<b>Status</b> · <code>Syncing...</code>");
+    expect(headerSend!.body).not.toContain("Last Synced");
+
+    expect(
+      wfCalls.some(
+        (c) => c.url.endsWith("/deleteForumTopic") && c.body.includes('"message_thread_id":404')
+      )
+    ).toBe(true);
+    expect(wfCalls.some((c) => c.url.endsWith("/editForumTopic"))).toBe(false);
+
+    const headerFinalize = wfCalls.find(
+      (c) => c.url.endsWith("/editMessageText") && c.body.includes('"message_id":7777')
+    );
+    expect(headerFinalize).toBeDefined();
+    expect(headerFinalize!.body).toContain("<b>Last Synced</b> · <tg-time");
+    expect(headerFinalize!.body).not.toContain("Syncing...");
+
+    const plRow = await env.DB.prepare(
+      "SELECT frontend_thread_id, header_msg_id, status FROM playlists WHERE slug = 'liminal.csv'"
+    ).first<{ frontend_thread_id: number; header_msg_id: number; status: string }>();
+    expect(plRow).toEqual({ frontend_thread_id: 999, header_msg_id: 7777, status: "active" });
   });
 });
 

@@ -856,7 +856,7 @@ class JobHandlersMixin:
                             int(all_cached.get(t.spotify_uri, {}).get("duration_ms") or 0)
                             for t in targets
                         )
-                        hdr_html = format_playlist_header_html(
+                        syncing_hdr_html = format_playlist_header_html(
                             slug=target_slug,
                             display_name=disp,
                             track_count=len(targets),
@@ -864,6 +864,17 @@ class JobHandlersMixin:
                             total_duration_ms=total_dur_ms,
                             total_size_bytes=total_sz,
                             description=db_pl.get("description"),
+                            syncing=True,
+                        )
+                        final_hdr_html = format_playlist_header_html(
+                            slug=target_slug,
+                            display_name=disp,
+                            track_count=len(targets),
+                            lossless_count=0,
+                            total_duration_ms=total_dur_ms,
+                            total_size_bytes=total_sz,
+                            description=db_pl.get("description"),
+                            syncing=False,
                         )
                         await execute_zero_downtime_rotation(
                             self.tg,
@@ -872,7 +883,8 @@ class JobHandlersMixin:
                             disp,
                             targets,
                             topic_icons=topic_icons,
-                            header_html=hdr_html,
+                            header_html=syncing_hdr_html,
+                            final_header_html=final_hdr_html,
                             on_header_created=_capture_hdr,
                             on_before_delete_old=_commit_override_rotation,
                         )

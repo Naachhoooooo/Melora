@@ -1817,6 +1817,8 @@ def test_updater_semver_sha256_and_safe_archive_extraction(tmp_path: Path) -> No
     )
 
     assert parse_version("v2.2.0") == (2, 2, 0, "")
+    assert parse_version("v2.2.1") == (2, 2, 1, "")
+    assert is_newer_version("2.2.1", "2.2.0") is True
     assert is_newer_version("2.2.0", "2.1.0") is True
     assert is_newer_version("2.2.0", "2.2.0-rc.1") is True
     assert is_newer_version("2.2.0-rc.1", "2.2.0") is False
@@ -1985,6 +1987,109 @@ def test_media_cookie_validator_ssrf_guard_and_external_provider_loader(tmp_path
     assert up.frontend_limiter.window_seconds == 64.0
     assert up.backend_limiter.max_per_minute == 19
     assert up.backend_limiter.window_seconds == 60.5
+
+
+def test_zero_downtime_rotation_uses_final_name_color_and_syncing_header_transition() -> None:
+    from melora_node.engine.bundler import execute_zero_downtime_rotation
+    from melora_node.engine.models import format_playlist_header_html
+    from melora_node.engine.topics import TOPIC_COLOR_BLUE
+
+    created_topics: list[tuple[int, str, int | None]] = []
+    pinned_headers: list[tuple[int, int, str]] = []
+    edited_headers: list[tuple[int, int, str]] = []
+    deleted_topics: list[tuple[int, int]] = []
+    renamed_topics: list[tuple[int, int, str]] = []
+    committed: list[tuple[int, int]] = []
+
+    class FakeTg:
+        async def create_forum_topic(
+            self,
+            chat_id: int,
+            name: str,
+            *,
+            icon_color: int | None = None,
+            icon_custom_emoji_id: str | None = None,
+        ) -> int:
+            del icon_custom_emoji_id
+            created_topics.append((chat_id, name, icon_color))
+            return 999
+
+        async def send_and_pin_header(self, chat_id: int, thread_id: int, html_text: str) -> int:
+            pinned_headers.append((chat_id, thread_id, html_text))
+            return 7777
+
+        async def send_frontend_bundle(
+            self, chat_id: int, thread_id: int, file_ids: list[str]
+        ) -> list[int]:
+            del chat_id, thread_id
+            return [8000 + i for i in range(len(file_ids))]
+
+        async def delete_forum_topic(self, chat_id: int, thread_id: int) -> None:
+            deleted_topics.append((chat_id, thread_id))
+
+        async def edit_forum_topic(self, chat_id: int, thread_id: int, name: str) -> None:
+            renamed_topics.append((chat_id, thread_id, name))
+
+        async def edit_header_card(self, chat_id: int, message_id: int, html_text: str) -> None:
+            edited_headers.append((chat_id, message_id, html_text))
+
+    syncing_html = format_playlist_header_html(
+        slug="liminal.csv",
+        display_name="Liminal",
+        track_count=2,
+        lossless_count=0,
+        total_duration_ms=450_000,
+        total_size_bytes=8_000_000,
+        syncing=True,
+    )
+    final_html = format_playlist_header_html(
+        slug="liminal.csv",
+        display_name="Liminal",
+        track_count=2,
+        lossless_count=0,
+        total_duration_ms=450_000,
+        total_size_bytes=8_000_000,
+        syncing=False,
+    )
+    assert "<b>Status</b> · <code>Syncing...</code>" in syncing_html
+    assert "Last Synced" not in syncing_html
+    assert "<b>Last Synced</b> · <tg-time" in final_html
+    assert "Syncing..." not in final_html
+
+    targets = [
+        TargetTrackRef(position=0, spotify_uri="spotify:track:1", backend_file_id="BF1", file_size_bytes=4_000_000),
+        TargetTrackRef(position=1, spotify_uri="spotify:track:2", backend_file_id="BF2", file_size_bytes=4_000_000),
+    ]
+
+    async def _commit(tid: int, rows: list[dict[str, Any]]) -> None:
+        committed.append((tid, len(rows)))
+
+    new_tid, rows = asyncio.run(
+        execute_zero_downtime_rotation(
+            FakeTg(),  # type: ignore[arg-type]
+            -100111,
+            404,
+            "Liminal",
+            targets,
+            header_html=syncing_html,
+            final_header_html=final_html,
+            on_before_delete_old=_commit,
+        )
+    )
+
+    assert new_tid == 999
+    assert len(rows) == 2
+    assert created_topics == [(-100111, "Liminal", TOPIC_COLOR_BLUE)]
+    assert len(pinned_headers) == 1
+    assert "<b>Status</b> · <code>Syncing...</code>" in pinned_headers[0][2]
+    assert committed == [(999, 2)]
+    assert deleted_topics == [(-100111, 404)]
+    assert renamed_topics == []
+    assert len(edited_headers) == 1
+    assert edited_headers[0][0] == -100111
+    assert edited_headers[0][1] == 7777
+    assert "<b>Last Synced</b> · <tg-time" in edited_headers[0][2]
+
 
 
 

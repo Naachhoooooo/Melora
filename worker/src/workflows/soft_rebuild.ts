@@ -164,17 +164,15 @@ export async function runSoftRebuildWorkflow(
 
   const feChatId = manifest.frontendChatId;
 
-  // Step 2: Create temporary `<Name> (Syncing)` topic + anchor Message #1 pinned header card
+  // Step 2: Create replacement topic with final name & mood color + pin Message #1 header card (Syncing...)
   const topicSetup = await step.do(
     "create-syncing-topic",
     { retries: { limit: 3, delay: "5 seconds", backoff: "exponential" } },
     async () => {
       const bot = createBot(env);
-      const tempName = manifest.oldThreadId
-        ? `${manifest.displayName.slice(0, 115)} (Syncing)`
-        : manifest.displayName.slice(0, 128);
-      const style = resolvePlaylistTopicStyle(manifest.displayName, Boolean(manifest.oldThreadId));
-      const created = await bot.api.createForumTopic(feChatId, tempName, {
+      const topicName = manifest.displayName.slice(0, 128);
+      const style = resolvePlaylistTopicStyle(manifest.displayName, false);
+      const created = await bot.api.createForumTopic(feChatId, topicName, {
         icon_color: style.iconColor,
       });
       const totalBytes = manifest.tracks.reduce((sum, t) => sum + (t.file_size_bytes || 0), 0);
@@ -194,7 +192,8 @@ export async function runSoftRebuildWorkflow(
         losslessCount,
         totalDurationMs,
         totalSizeBytes: totalBytes,
-        lastSyncedAt: nowSec(),
+        lastSyncedAt: null,
+        syncing: true,
       });
       const headerMsgId = await createAndPinHeaderCard(
         bot,
@@ -413,8 +412,33 @@ export async function runSoftRebuildWorkflow(
       await bot.api.deleteForumTopic(feChatId, manifest.oldThreadId).catch((e: unknown) => {
         logWarn("cloud_soft_rebuild_delete_old_failed", { error: String(e).slice(0, 140) });
       });
+    }
+
+    if (headerMsgId) {
+      const totalDurationMs = manifest.tracks.reduce((sum, t) => sum + (t.duration_ms || 0), 0);
+      const losslessCount = manifest.tracks.filter(
+        (t) =>
+          t.match_source === "local" &&
+          t.duration_ms > 0 &&
+          (t.file_size_bytes * 8.0) / t.duration_ms >= 450.0
+      ).length;
+      const finalHeaderHtml = renderPlaylistHeaderHtml({
+        slug,
+        displayName: manifest.displayName,
+        description: manifest.description,
+        status: "active",
+        trackCount: publishedRows.length,
+        losslessCount,
+        totalDurationMs,
+        totalSizeBytes: totalBytes,
+        lastSyncedAt: now,
+        syncing: false,
+      });
       await bot.api
-        .editForumTopic(feChatId, newThreadId, { name: manifest.displayName.slice(0, 128) })
+        .editMessageText(feChatId, headerMsgId, finalHeaderHtml, {
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true },
+        })
         .catch(() => {});
     }
 

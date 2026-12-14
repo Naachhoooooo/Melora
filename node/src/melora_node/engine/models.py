@@ -99,6 +99,7 @@ def format_playlist_header_html(
     total_size_bytes: int,
     description: str | None = None,
     status: str = "active",
+    syncing: bool = False,
 ) -> str:
     """Format Swiss-minimal Frontend showcase pinned header card HTML anchored at Message #1."""
     del slug, status
@@ -142,7 +143,9 @@ def format_playlist_header_html(
             f"<b>Total Size</b> · <code>{html.escape(size_str)}</code>",
             f"<b>Average Size</b> · <code>{html.escape(avg_str)}</code>",
             f"<b>Audio Quality</b> · <code>{html.escape(quality)}</code>",
-            f'<b>Last Synced</b> · <tg-time unix="{now_ts}" format="r">just now</tg-time>',
+            "<b>Status</b> · <code>Syncing...</code>"
+            if syncing
+            else f'<b>Last Synced</b> · <tg-time unix="{now_ts}" format="r">just now</tg-time>',
         ]
     )
     return "\n".join(lines)
