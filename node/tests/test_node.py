@@ -1942,7 +1942,6 @@ def test_local_library_quality_upgrade_manifest_and_m3u8(tmp_path: Path) -> None
 def test_media_cookie_validator_ssrf_guard_and_external_provider_loader(tmp_path: Path) -> None:
     from melora_node.engine.media import _validate_public_http_url, validate_cookies_file
     from melora_node.engine.providers.base import load_external_providers
-    from melora_node.engine.tg_upload import TelegramUploader
 
     # Cookies validation
     missing_ok, _ = validate_cookies_file(tmp_path / "missing.txt")
@@ -1981,10 +1980,11 @@ def test_media_cookie_validator_ssrf_guard_and_external_provider_loader(tmp_path
     assert [p.name for p in loaded] == ["good"]
 
     # Frontend pacing 20/64.0s and Backend 19/60.5s
-    up = TelegramUploader("123:tok")
-    assert up._fe_limiter.max_calls == 20
-    assert up._fe_limiter.window_sec == 64.0
-    assert up._be_limiter.max_calls == 19
-    assert up._be_limiter.window_sec == 60.5
+    up = TelegramMediaClient(SessionVault("ses_rate", "jwt_rate", "123:tok", int(time.time()) + 3600))
+    assert up.frontend_limiter.max_per_minute == 20
+    assert up.frontend_limiter.window_seconds == 64.0
+    assert up.backend_limiter.max_per_minute == 19
+    assert up.backend_limiter.window_seconds == 60.5
+
 
 
