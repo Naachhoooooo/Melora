@@ -64,21 +64,21 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = "${{ github.event.inputs.tag_name || github.ref_name }}"
+          $tag = "${{ inputs.tag_name || github.ref_name }}"
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Compress-Archive -Path "node/dist/MeloraNode/*" -DestinationPath "release-assets/MeloraNode-${tag}-${{ matrix.target }}.zip"
 
       - name: Package macOS archive
         if: runner.os == 'macOS'
         run: |
-          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          TAG="${{ inputs.tag_name || github.ref_name }}"
           mkdir -p release-assets
           ditto -c -k --sequesterRsrc --keepParent "node/dist/MeloraNode.app" "release-assets/MeloraNode-${TAG}-${{ matrix.target }}.zip"
 
       - name: Package Linux archive
         if: runner.os == 'Linux'
         run: |
-          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          TAG="${{ inputs.tag_name || github.ref_name }}"
           mkdir -p release-assets
           tar -czf "release-assets/MeloraNode-${TAG}-${{ matrix.target }}.tar.gz" -C node/dist MeloraNode
 
@@ -91,7 +91,7 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == true)
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     permissions:
       contents: write
     steps:
@@ -109,7 +109,8 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
-          name: Melora ${{ github.event.inputs.tag_name || github.ref_name }}
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: Melora ${{ inputs.tag_name || github.ref_name }}
           generate_release_notes: true
           files: dist-artifacts/*

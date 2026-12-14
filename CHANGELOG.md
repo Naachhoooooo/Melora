@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Telegram iOS Stuck `(Syncing)` Topic Title & Yellow Icon Lock (`worker/src/workflows/soft_rebuild.ts`, `node/src/melora_node/engine/bundler.py`)**:
   - Replacement topics during Cloud Soft Rebuild and Local Media Node Zero-Downtime Topic Rotation are now created directly with the playlist's final clean display name and mood color (Blue/Red/Purple) instead of `<Name> (Syncing)` in Yellow.
   - Eliminated the post-cutover `editForumTopic` rename call, preventing Telegram iOS from caching stale `(Syncing)` titles indefinitely and eliminating noisy `"Melora changed the topic name..."` service messages.
+- **Skipped GitHub Release Job on Manual `workflow_dispatch` Runs (`.github/workflows/release.yml`)**:
+  - Switched the `publish` job condition from `github.event.inputs.publish_release == true` (string vs. boolean mismatch) to GitHub Actions' typed `inputs.publish_release` context, standardized `inputs.tag_name`, and pinned `target_commitish: ${{ github.sha }}` so manual release runs publish cleanly to the exact built commit.
 
 ### Changed
 - **In-Header Syncing Status (`worker/src/bot/headers.ts`, `node/src/melora_node/engine/models.py`, `node/src/melora_node/engine/tg_upload.py`)**:
