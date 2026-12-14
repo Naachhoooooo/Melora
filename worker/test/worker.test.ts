@@ -7,6 +7,7 @@ import { splitHtmlSafely } from "../src/api/node";
 import { menuHeader } from "../src/bot/ui";
 import { TOPIC_COLORS } from "../src/bot/topics";
 import { runSoftRebuildWorkflow } from "../src/workflows/soft_rebuild";
+import { ensureSchemaReady, resetSchemaGuardForTests } from "../src/db/schema_guard";
 
 function buildMinimalZip(entries: string[]): ArrayBuffer {
   const enc = new TextEncoder();
@@ -128,6 +129,7 @@ function mockTelegramFetch(zipBytes?: ArrayBuffer): { calls: { url: string; body
 
 describe("Melora Worker Production Suite", () => {
   beforeEach(async () => {
+    resetSchemaGuardForTests();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM playlist_tracks"),
       env.DB.prepare("DELETE FROM playlists"),
@@ -1951,5 +1953,85 @@ describe("Melora Worker Production Suite", () => {
     row = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 1").first<{ icon_custom_emoji_id: string | null }>();
     expect(row?.icon_custom_emoji_id).toBeNull();
   });
+
+  it("self-heals missing v2.2+ D1 columns, tables, and indexes on cold start, caches warm calls, and recovers from transient errors", async () => {
+    const tg = mockTelegramFetch();
+    const now = Math.floor(Date.now() / 1000);
+
+    // Simulate a remote D1 database deployed via GitHub auto-deploy before migrations 0008–0011 ran
+    await env.DB.batch([
+      env.DB.prepare("DROP INDEX IF EXISTS idx_pt_fe_msg"),
+      env.DB.prepare("DROP TABLE IF EXISTS track_reactions"),
+      env.DB.prepare("DROP TABLE IF EXISTS d1_usage_daily"),
+      env.DB.prepare("ALTER TABLE playlists DROP COLUMN icon_custom_emoji_id"),
+      env.DB.prepare("ALTER TABLE playlists DROP COLUMN description"),
+      env.DB.prepare("ALTER TABLE playlists DROP COLUMN header_msg_id"),
+    ]);
+
+    const beforeCols = new Set(
+      ((await env.DB.prepare("PRAGMA table_info(playlists)").all<{ name: string }>()).results ?? []).map(
+        (r) => r.name
+      )
+    );
+    expect(beforeCols.has("icon_custom_emoji_id")).toBe(false);
+    expect(beforeCols.has("description")).toBe(false);
+    expect(beforeCols.has("header_msg_id")).toBe(false);
+
+    // Cold-start authenticated webhook triggers self-healing transparently before running /status
+    resetSchemaGuardForTests();
+    const statusRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 401,
+        message: {
+          message_id: 6001,
+          date: now,
+          chat: { id: Number(env.OWNER_ID), type: "private" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "/status",
+          entities: [{ offset: 0, length: 7, type: "bot_command" }],
+        },
+      }),
+    });
+    expect(statusRes.status).toBe(200);
+    expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes("Melora Dashboard"))).toBe(true);
+
+    // Verify all guarded columns, tables, and indexes were restored
+    const afterCols = new Set(
+      ((await env.DB.prepare("PRAGMA table_info(playlists)").all<{ name: string }>()).results ?? []).map(
+        (r) => r.name
+      )
+    );
+    expect(afterCols.has("header_msg_id")).toBe(true);
+    expect(afterCols.has("description")).toBe(true);
+    expect(afterCols.has("icon_custom_emoji_id")).toBe(true);
+
+    const objects = (
+      await env.DB.prepare(
+        "SELECT type, name FROM sqlite_master WHERE name IN ('d1_usage_daily', 'track_reactions', 'idx_pt_fe_msg')"
+      ).all<{ type: string; name: string }>()
+    ).results;
+    expect(objects.map((o) => o.name).sort()).toEqual([
+      "d1_usage_daily",
+      "idx_pt_fe_msg",
+      "track_reactions",
+    ]);
+
+    // Warm isolate requests incur 0 D1 reads and 0 D1 writes
+    const batchSpy = vi.spyOn(env.DB, "batch");
+    await ensureSchemaReady(env.DB);
+    expect(batchSpy).not.toHaveBeenCalled();
+
+    // Transient D1 error resets cache so the subsequent call succeeds cleanly
+    resetSchemaGuardForTests();
+    batchSpy.mockRejectedValueOnce(new Error("transient D1 timeout"));
+    await expect(ensureSchemaReady(env.DB)).rejects.toThrow("transient D1 timeout");
+    await expect(ensureSchemaReady(env.DB)).resolves.toBeUndefined();
+  });
 });
+
 

@@ -1819,6 +1819,8 @@ def test_updater_semver_sha256_and_safe_archive_extraction(tmp_path: Path) -> No
     assert parse_version("v2.2.0") == (2, 2, 0, "")
     assert parse_version("v2.2.1") == (2, 2, 1, "")
     assert parse_version("v2.2.2") == (2, 2, 2, "")
+    assert parse_version("v2.2.3") == (2, 2, 3, "")
+    assert is_newer_version("2.2.3", "2.2.2") is True
     assert is_newer_version("2.2.2", "2.2.1") is True
     assert is_newer_version("2.2.1", "2.2.0") is True
     assert is_newer_version("2.2.0", "2.1.0") is True

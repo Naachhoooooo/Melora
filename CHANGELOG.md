@@ -4,6 +4,18 @@ All notable changes to Melora are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.3] - 2026-12-14
+
+### Added
+- **Automatic Worker D1 Schema Self-Healing (`worker/src/db/schema_guard.ts`, `worker/src/index.ts`, `worker/src/api/node.ts`, `worker/src/workflows/soft_rebuild.ts`)**:
+  - Added an isolate-cached, single-flight cold-start schema guard (`ensureSchemaReady`) that checks additive v2.2+ D1 columns (`playlists.header_msg_id`, `playlists.description`, `playlists.icon_custom_emoji_id`), tables (`d1_usage_daily`, `track_reactions`), and indexes (`idx_pt_fe_msg`) in a single read-only metadata batch.
+  - Automatically repairs any missing additive schema elements with idempotent `ALTER TABLE` (tolerating concurrent `duplicate column name` races) and `CREATE TABLE/INDEX IF NOT EXISTS` statements, logging a structured `schema_self_healed` event so GitHub-connected Cloudflare auto-deploys never crash with `no such column` or `no such table` errors.
+  - Incurs **0 D1 writes** on healthy databases and **0 D1 reads/writes** on warm isolate requests, clears cached state on transient D1 failures for clean retries, and keeps `/health` completely D1-free.
+
+### Changed
+- **Documentation & Release Defaults (`README.md`, `.github/workflows/release.yml`)**:
+  - Documented both Cloudflare Workers Builds' recommended `npm run deploy:migrate` deploy command and the new automatic cold-start self-healing safety net; updated default `workflow_dispatch` release tag to `v2.2.3`.
+
 ## [2.2.2] - 2026-12-14
 
 ### Added

@@ -4,6 +4,7 @@ import { Env } from "./types";
 import { timingSafeEqualStr } from "./auth/ed25519";
 import { cleanupExpiredState } from "./db/queries";
 import { isD1QuotaError, secondsUntilUtcMidnight } from "./db/quota";
+import { ensureSchemaReady } from "./db/schema_guard";
 import { logError, logInfo } from "./utils/log";
 import { createBot, registerBotMetadata } from "./bot/bot";
 import { nodeApi } from "./api/node";
@@ -71,6 +72,7 @@ app.post("/telegram/webhook", async (c) => {
   if (!authorized) {
     return c.json({ error: "Unauthorized" }, 401);
   }
+  await ensureSchemaReady(c.env.DB);
   const bot = createBot(c.env);
   const handler = webhookCallback(bot, "hono", {
     secretToken: c.env.TG_WEBHOOK_SECRET,
@@ -86,6 +88,7 @@ app.route("/api/node", nodeApi);
 export default {
   fetch: app.fetch,
   async scheduled(_controller, env, _ctx) {
+    await ensureSchemaReady(env.DB);
     const res = await cleanupExpiredState(env.DB);
     logInfo("cron_cleanup_complete", res);
   },

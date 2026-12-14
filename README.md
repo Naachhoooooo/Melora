@@ -4,7 +4,7 @@
 
 **Split-plane Spotify-to-Telegram music archiver and playlist synchronizer.**
 
-[![Version](https://img.shields.io/badge/version-v2.2.2-0F172A?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.2.3-0F172A?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-15803D?style=flat-square)](LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-Free%20Tier-F38020?style=flat-square&logo=cloudflare&logoColor=white)](worker/)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-1D4ED8?style=flat-square&logo=python&logoColor=white)](node/)
@@ -61,12 +61,12 @@ For deep design details, signing specs, and module diagrams, see **[ARCHITECTURE
 ```text
 melora/
 ├── worker/                         # Cloudflare Workers + D1 control plane
-│   ├── migrations/                 # D1 SQLite schema, FTS5, quota, headers, & reactions (0001–0010)
+│   ├── migrations/                 # D1 SQLite schema, FTS5, quota, headers, reactions, & custom icons (0001–0011)
 │   ├── src/
 │   │   ├── api/node.ts             # Signed /api/node/* endpoints
 │   │   ├── auth/ed25519.ts         # Ed25519 + nonce replay verification
 │   │   ├── bot/                    # grammY commands (/random, /find, /playlists, etc.), headers, topics, ingest
-│   │   ├── db/                     # Parameterized D1 queries & 3-tier Free Tier quota circuit breaker
+│   │   ├── db/                     # Parameterized D1 queries, cold-start schema self-healing, & quota circuit breaker
 │   │   ├── workflows/              # Serverless Cloud Soft Rebuild Workflow
 │   │   └── utils/zip.ts            # Zero-decompression ZIP central-directory parser
 │   ├── test/                       # Vitest + Miniflare integration suite
@@ -109,7 +109,7 @@ Click the button below to clone `worker/`, provision your D1 database, enter you
 2. In **Cloudflare Dashboard → Workers & Pages → Create → Import a repository**:
    - **Root directory**: `worker`
    - **Build command**: `npm ci`
-   - **Deploy command**: `npm run deploy:migrate` *(applies pending D1 migrations `0001`–`0010` idempotently, then deploys)*
+   - **Deploy command**: `npm run deploy:migrate` *(applies pending D1 migrations `0001`–`0011` idempotently before deploying; even if left on default `npx wrangler deploy`, the Worker automatically self-heals missing additive v2.2+ columns/tables on cold start)*
 3. Add the required secrets in **Worker Settings → Variables and Secrets** (never commit secrets to `wrangler.jsonc`):
 
 | Variable / Secret | Required | Description |
@@ -213,8 +213,8 @@ On startup (or whenever you click **Updates** or run `melora-node update`), Melo
 Push a SemVer git tag (or trigger **Actions → Release Melora Node Desktop → Run workflow** in GitHub):
 
 ```bash
-git tag v2.2.2
-git push origin v2.2.2
+git tag v2.2.3
+git push origin v2.2.3
 ```
 
 `.github/workflows/release.yml` automatically builds standalone PyInstaller bundles on Windows, macOS, and Linux, generates `SHA256SUMS.txt`, and attaches every archive to the GitHub Release.

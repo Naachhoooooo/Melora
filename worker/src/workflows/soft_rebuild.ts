@@ -7,6 +7,7 @@ import { InlineKeyboard } from "grammy";
 import type { Env } from "../types";
 import { getControlSettings, nowSec } from "../db/queries";
 import { extractD1Meta, recordD1Usage } from "../db/quota";
+import { ensureSchemaReady } from "../db/schema_guard";
 import { createBot } from "../bot/bot";
 import {
   createAndPinHeaderCard,
@@ -155,6 +156,7 @@ export async function runSoftRebuildWorkflow(
 
   // Step 1: Load authoritative playlist manifest + cached backend_file_ids from D1
   const manifest = await step.do("load-manifest", async () => {
+    await ensureSchemaReady(env.DB);
     const [{ groups, settings }, plRow, tracksRes, jobRow] = await Promise.all([
       getControlSettings(env.DB),
       env.DB.prepare(

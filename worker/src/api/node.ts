@@ -24,6 +24,7 @@ import {
   maybeSendQuotaAlert,
   recordD1Usage,
 } from "../db/quota";
+import { ensureSchemaReady } from "../db/schema_guard";
 import { logInfo, logWarn } from "../utils/log";
 import { createBot } from "../bot/bot";
 import {
@@ -87,6 +88,7 @@ async function requireActiveSession(
 > {
   const sigCheck = await verifySignedNodeRequest(env, req);
   if (!sigCheck.ok) return sigCheck;
+  await ensureSchemaReady(env.DB);
 
   const authHeader = req.headers.get("Authorization") ?? "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
@@ -112,6 +114,7 @@ async function requireActiveSession(
 nodeApi.post("/session/request", async (c) => {
   const sig = await verifySignedNodeRequest(c.env, c.req.raw);
   if (!sig.ok) return c.json({ error: sig.error }, sig.status as 401);
+  await ensureSchemaReady(c.env.DB);
 
   const body = parseJsonBody<{ hostname?: string; mode?: string }>(sig.data.bodyText, true);
   if (!body) return c.json({ error: "Invalid JSON body" }, 400);
@@ -214,6 +217,7 @@ nodeApi.post("/session/request", async (c) => {
 nodeApi.get("/session/poll", async (c) => {
   const sig = await verifySignedNodeRequest(c.env, c.req.raw);
   if (!sig.ok) return c.json({ error: sig.error }, sig.status as 401);
+  await ensureSchemaReady(c.env.DB);
 
   const sid = c.req.query("session_id") ?? "";
   if (!sid) return c.json({ error: "Missing session_id" }, 400);
