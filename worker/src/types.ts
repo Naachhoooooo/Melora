@@ -51,6 +51,7 @@ export interface PlaylistRow {
   description?: string | null;
   frontend_thread_id: number | null;
   header_msg_id?: number | null;
+  icon_custom_emoji_id?: string | null;
   status: "active" | "archived";
   last_csv_sha256: string | null;
   track_count: number;

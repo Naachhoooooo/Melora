@@ -27,6 +27,8 @@ export interface SoftRebuildParams {
 interface ManifestTrack {
   position: number;
   spotify_uri: string;
+  frontend_msg_id: number;
+  posted_at: number;
   backend_file_id: string;
   file_size_bytes: number;
   duration_ms: number;
@@ -49,12 +51,63 @@ interface WorkflowStepLike {
 
 const LEASE_REFRESH_SEC = 300;
 const BATCH_SIZE = 20; // Two 10-track sendMediaGroup bundles per 64s window
+const DELETE_WINDOW_SEC = 47 * 3600; // 1h safety buffer below Telegram's hard 48h bot delete cutoff
 
 function fmtElapsed(sec: number): string {
   const s = Math.max(1, Math.round(sec));
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return m > 0 ? `${m}m ${String(rem).padStart(2, "0")}s` : `${rem}s`;
+}
+
+async function deleteMessagesBatched(
+  bot: ReturnType<typeof createBot>,
+  chatId: number,
+  msgIds: number[]
+): Promise<{ ok: true } | { ok: false; cutoffHit: boolean }> {
+  const unique = [...new Set(msgIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  for (let i = 0; i < unique.length; i += 100) {
+    const chunk = unique.slice(i, i + 100);
+    try {
+      await bot.api.deleteMessages(chatId, chunk);
+    } catch (err: unknown) {
+      const low = String(err).toLowerCase();
+      if (low.includes("message to delete not found")) continue;
+      if (low.includes("can't be deleted") || low.includes("message_id_invalid")) {
+        return { ok: false, cutoffHit: true };
+      }
+      throw err;
+    }
+  }
+  return { ok: true };
+}
+
+async function createPlaylistTopic(
+  bot: ReturnType<typeof createBot>,
+  feChatId: number,
+  displayName: string,
+  iconCustomEmojiId: string | null
+): Promise<number> {
+  const topicName = displayName.slice(0, 128);
+  const style = resolvePlaylistTopicStyle(displayName, false);
+  const customId = iconCustomEmojiId?.trim() || null;
+  if (customId) {
+    try {
+      const created = await bot.api.createForumTopic(feChatId, topicName, {
+        icon_color: style.iconColor,
+        icon_custom_emoji_id: customId,
+      });
+      return created.message_thread_id;
+    } catch (err: unknown) {
+      logWarn("cloud_soft_rebuild_custom_icon_fallback", {
+        error: String(err).slice(0, 140),
+      });
+    }
+  }
+  const created = await bot.api.createForumTopic(feChatId, topicName, {
+    icon_color: style.iconColor,
+  });
+  return created.message_thread_id;
 }
 
 async function sendMediaBundle(
@@ -105,7 +158,7 @@ export async function runSoftRebuildWorkflow(
     const [{ groups, settings }, plRow, tracksRes, jobRow] = await Promise.all([
       getControlSettings(env.DB),
       env.DB.prepare(
-        "SELECT id, slug, display_name, description, frontend_thread_id, last_csv_sha256 FROM playlists WHERE slug = ?"
+        "SELECT id, slug, display_name, description, frontend_thread_id, header_msg_id, icon_custom_emoji_id, last_csv_sha256 FROM playlists WHERE slug = ?"
       )
         .bind(slug)
         .first<{
@@ -114,10 +167,12 @@ export async function runSoftRebuildWorkflow(
           display_name: string;
           description: string | null;
           frontend_thread_id: number | null;
+          header_msg_id: number | null;
+          icon_custom_emoji_id: string | null;
           last_csv_sha256: string | null;
         }>(),
       env.DB.prepare(
-        `SELECT pt.position, pt.spotify_uri, t.backend_file_id, t.file_size_bytes, t.duration_ms, t.match_source
+        `SELECT pt.position, pt.spotify_uri, pt.frontend_msg_id, pt.posted_at, t.backend_file_id, t.file_size_bytes, t.duration_ms, t.match_source
          FROM playlist_tracks pt
          JOIN tracks t ON t.spotify_uri = pt.spotify_uri
          WHERE pt.playlist_slug = ?
@@ -142,6 +197,8 @@ export async function runSoftRebuildWorkflow(
       topicOpsLogs: groups.topicOpsLogs,
       changelogOutput: settings.changelogOutput,
       oldThreadId: plRow?.frontend_thread_id ?? null,
+      oldHeaderMsgId: plRow?.header_msg_id ?? null,
+      iconCustomEmojiId: plRow?.icon_custom_emoji_id ?? null,
       displayName: plRow?.display_name ?? params.displayName,
       description: plRow?.description ?? null,
       csvSha256: plRow?.last_csv_sha256 ?? null,
@@ -164,17 +221,13 @@ export async function runSoftRebuildWorkflow(
 
   const feChatId = manifest.frontendChatId;
 
-  // Step 2: Create replacement topic with final name & mood color + pin Message #1 header card (Syncing...)
+  // Step 2: Respect Telegram's 47h delete window — rebuild in place when eligible, otherwise rotate
+  // into a fresh topic with final displayName, mood color, and preserved icon_custom_emoji_id.
   const topicSetup = await step.do(
     "create-syncing-topic",
     { retries: { limit: 3, delay: "5 seconds", backoff: "exponential" } },
     async () => {
       const bot = createBot(env);
-      const topicName = manifest.displayName.slice(0, 128);
-      const style = resolvePlaylistTopicStyle(manifest.displayName, false);
-      const created = await bot.api.createForumTopic(feChatId, topicName, {
-        icon_color: style.iconColor,
-      });
       const totalBytes = manifest.tracks.reduce((sum, t) => sum + (t.file_size_bytes || 0), 0);
       const totalDurationMs = manifest.tracks.reduce((sum, t) => sum + (t.duration_ms || 0), 0);
       const losslessCount = manifest.tracks.filter(
@@ -183,7 +236,7 @@ export async function runSoftRebuildWorkflow(
           t.duration_ms > 0 &&
           (t.file_size_bytes * 8.0) / t.duration_ms >= 450.0
       ).length;
-      const headerHtml = renderPlaylistHeaderHtml({
+      const syncingHeaderHtml = renderPlaylistHeaderHtml({
         slug,
         displayName: manifest.displayName,
         description: manifest.description,
@@ -195,17 +248,66 @@ export async function runSoftRebuildWorkflow(
         lastSyncedAt: null,
         syncing: true,
       });
-      const headerMsgId = await createAndPinHeaderCard(
+
+      const now = nowSec();
+      const existingMsgIds = manifest.tracks
+        .map((t) => t.frontend_msg_id)
+        .filter((id) => Number.isSafeInteger(id) && id > 0);
+      const allWithinDeleteWindow =
+        manifest.oldThreadId !== null &&
+        existingMsgIds.length > 0 &&
+        manifest.tracks.every((t) => t.posted_at > 0 && now - t.posted_at < DELETE_WINDOW_SEC);
+
+      if (allWithinDeleteWindow && manifest.oldThreadId !== null) {
+        const delRes = await deleteMessagesBatched(bot, feChatId, existingMsgIds);
+        if (delRes.ok) {
+          let headerMsgId = manifest.oldHeaderMsgId;
+          if (headerMsgId) {
+            try {
+              await bot.api.editMessageText(feChatId, headerMsgId, syncingHeaderHtml, {
+                parse_mode: "HTML",
+                link_preview_options: { is_disabled: true },
+              });
+            } catch (err: unknown) {
+              const low = String(err).toLowerCase();
+              if (low.includes("message to edit not found") || low.includes("message_id_invalid")) {
+                headerMsgId = await createAndPinHeaderCard(
+                  bot,
+                  feChatId,
+                  manifest.oldThreadId,
+                  syncingHeaderHtml
+                );
+              }
+            }
+          } else {
+            headerMsgId = await createAndPinHeaderCard(
+              bot,
+              feChatId,
+              manifest.oldThreadId,
+              syncingHeaderHtml
+            );
+          }
+          return { threadId: manifest.oldThreadId, headerMsgId, inPlace: true };
+        }
+        logWarn("cloud_soft_rebuild_inplace_cutoff_fallback", {
+          jobId: params.jobId,
+          slug,
+        });
+      }
+
+      const newTid = await createPlaylistTopic(
         bot,
         feChatId,
-        created.message_thread_id,
-        headerHtml
+        manifest.displayName,
+        manifest.iconCustomEmojiId
       );
-      return { threadId: created.message_thread_id, headerMsgId };
+      const headerMsgId = await createAndPinHeaderCard(bot, feChatId, newTid, syncingHeaderHtml);
+      return { threadId: newTid, headerMsgId, inPlace: false };
     }
   );
   const newThreadId = topicSetup.threadId;
   const headerMsgId = topicSetup.headerMsgId;
+  const inPlace = topicSetup.inPlace;
 
   // Step 3: Publish in 20-track bursts (two 10-track sendMediaGroup calls) with durable 64s sleeps
   const publishedRows: PublishedTrackRow[] = [];
@@ -268,7 +370,7 @@ export async function runSoftRebuildWorkflow(
             const cardHtml = [
               `<b>Cloud Soft Rebuild · Job #${params.jobId}</b>`,
               `<b>Playlist</b> · <code>${esc(manifest.displayName)}</code>`,
-              `<b>Stage</b> · <code>Publishing 10-track bundles (Cloud)</code>`,
+              `<b>Stage</b> · <code>${inPlace ? "In-Place Rebuild (keeping topic & icon)" : "Topic Rotation (10-track bundles)"}</code>`,
               `<code>${renderProgressBar(doneCount, totalTracks)}</code> · <code>${doneCount} / ${totalTracks}</code>`,
               `<b>ETA</b> · <code>${esc(etaLabel)}</code>`,
             ].join("\n");
@@ -292,7 +394,9 @@ export async function runSoftRebuildWorkflow(
       if (batchResult.aborted) {
         await step.do("cleanup-aborted", async () => {
           const bot = createBot(env);
-          await bot.api.deleteForumTopic(feChatId, newThreadId).catch(() => {});
+          if (!inPlace) {
+            await bot.api.deleteForumTopic(feChatId, newThreadId).catch(() => {});
+          }
           await env.DB.prepare(
             "UPDATE jobs SET status = 'aborted', lease_expires = NULL, updated_at = ? WHERE id = ?"
           )
@@ -303,7 +407,9 @@ export async function runSoftRebuildWorkflow(
             manifest.backendChatId,
             manifest.ingestMsgId
           );
-          const abortHtml = `<b>Cloud Soft Rebuild Aborted · Job #${params.jobId}</b>\n<i>Temporary syncing topic cleaned up.</i>`;
+          const abortHtml = inPlace
+            ? `<b>Cloud Soft Rebuild Aborted · Job #${params.jobId}</b>\n<i>Existing topic kept intact; run Soft Rebuild again to finish republishing.</i>`
+            : `<b>Cloud Soft Rebuild Aborted · Job #${params.jobId}</b>\n<i>Temporary replacement topic cleaned up.</i>`;
           await Promise.all(
             targets.map((t) =>
               bot.api
@@ -312,7 +418,7 @@ export async function runSoftRebuildWorkflow(
             )
           );
         });
-        return { status: "aborted", synced: publishedRows.length, threadId: null };
+        return { status: "aborted", synced: publishedRows.length, threadId: inPlace ? newThreadId : null };
       }
 
       publishedRows.push(...batchResult.rows);
@@ -324,7 +430,9 @@ export async function runSoftRebuildWorkflow(
   } catch (err) {
     await step.do("cleanup-failed", async () => {
       const bot = createBot(env);
-      await bot.api.deleteForumTopic(feChatId, newThreadId).catch(() => {});
+      if (!inPlace) {
+        await bot.api.deleteForumTopic(feChatId, newThreadId).catch(() => {});
+      }
       await env.DB.prepare(
         "UPDATE jobs SET status = 'failed', lease_expires = NULL, updated_at = ? WHERE id = ?"
       )
@@ -408,7 +516,7 @@ export async function runSoftRebuildWorkflow(
     );
 
     const bot = createBot(env);
-    if (manifest.oldThreadId) {
+    if (!inPlace && manifest.oldThreadId && manifest.oldThreadId !== newThreadId) {
       await bot.api.deleteForumTopic(feChatId, manifest.oldThreadId).catch((e: unknown) => {
         logWarn("cloud_soft_rebuild_delete_old_failed", { error: String(e).slice(0, 140) });
       });
@@ -448,9 +556,10 @@ export async function runSoftRebuildWorkflow(
       manifest.backendChatId,
       manifest.ingestMsgId
     );
+    const modeNote = inPlace ? "In-place · topic & icon preserved" : "Topic rotated · zero re-downloads";
     const completeCard = [
       `<b>Cloud Soft Rebuild Complete · Job #${params.jobId}</b>`,
-      `<code>${esc(elapsed)}</code> · <code>${publishedRows.length}</code> tracks · <i>Zero re-downloads</i>`,
+      `<code>${esc(elapsed)}</code> · <code>${publishedRows.length}</code> tracks · <i>${modeNote}</i>`,
     ].join("\n");
     await Promise.all(
       targets.map((t) =>
@@ -465,7 +574,7 @@ export async function runSoftRebuildWorkflow(
         `<b>Melora › Ops Log · Job #${params.jobId}</b>`,
         `<code>● Complete · Cloud Soft Rebuild · ${esc(elapsed)}</code>`,
         "",
-        `<b>${esc(manifest.displayName)}</b> · <code>${publishedRows.length} tracks</code> <i>(rebuilt in exact CSV order)</i>`,
+        `<b>${esc(manifest.displayName)}</b> · <code>${publishedRows.length} tracks</code> <i>(${inPlace ? "rebuilt in place" : "topic rotated in exact CSV order"})</i>`,
       ].join("\n");
       if (manifest.backendChatId && manifest.topicOpsLogs) {
         await bot.api
@@ -482,6 +591,7 @@ export async function runSoftRebuildWorkflow(
       slug,
       tracks: publishedRows.length,
       newThreadId,
+      inPlace,
     });
   });
 

@@ -131,6 +131,18 @@ export async function getPlaylistBySlug(db: D1Database, slug: string): Promise<P
     .first<PlaylistRow>();
 }
 
+export async function setPlaylistTopicIconByThreadId(
+  db: D1Database,
+  threadId: number,
+  iconCustomEmojiId: string | null
+): Promise<boolean> {
+  const res = await db
+    .prepare("UPDATE playlists SET icon_custom_emoji_id = ? WHERE frontend_thread_id = ?")
+    .bind(iconCustomEmojiId && iconCustomEmojiId.trim() ? iconCustomEmojiId.trim() : null, threadId)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
 export async function getLibraryTotals(db: D1Database): Promise<{
   playlistCount: number;
   activeTopicCount: number;

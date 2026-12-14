@@ -1654,14 +1654,14 @@ describe("Melora Worker Production Suite", () => {
     expect(ovPayload.override_file_id).toBe("TG_AUDIO_HOTSWAP_1");
   });
 
-  it("executes Cloud Soft Rebuild with final topic name, mood color, pinned Syncing header transition, and zero editForumTopic renames", async () => {
+  it("executes Cloud Soft Rebuild with final topic name, mood color, saved custom icon, pinned Syncing header transition, and zero editForumTopic renames", async () => {
     const now = Math.floor(Date.now() / 1000);
     await env.DB.batch([
       env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
       env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
       env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '12', ?)").bind(now),
       env.DB.prepare(
-        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'liminal.csv', 'Liminal', 404, 'active', 2, 8000000)"
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, icon_custom_emoji_id, status, track_count, total_size_bytes) VALUES (1, 'liminal.csv', 'Liminal', 404, '5309832892262654231', 'active', 2, 8000000)"
       ),
       env.DB.prepare(
         "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:lim1', 'Dreamcatcher', 'Bahramji', 240000, 'BF_LIM1', 101, 4000000, 'isrc', ?)"
@@ -1728,10 +1728,15 @@ describe("Melora Worker Production Suite", () => {
 
     const createCall = wfCalls.find((c) => c.url.endsWith("/createForumTopic"));
     expect(createCall).toBeDefined();
-    const createPayload = JSON.parse(createCall!.body) as { name: string; icon_color: number };
+    const createPayload = JSON.parse(createCall!.body) as {
+      name: string;
+      icon_color: number;
+      icon_custom_emoji_id?: string;
+    };
     expect(createPayload.name).toBe("Liminal");
     expect(createPayload.name).not.toContain("(Syncing)");
     expect(createPayload.icon_color).toBe(TOPIC_COLORS.BLUE);
+    expect(createPayload.icon_custom_emoji_id).toBe("5309832892262654231");
 
     const headerSend = wfCalls.find(
       (c) => c.url.endsWith("/sendMessage") && c.body.includes('"message_thread_id":999')
@@ -1758,6 +1763,193 @@ describe("Melora Worker Production Suite", () => {
       "SELECT frontend_thread_id, header_msg_id, status FROM playlists WHERE slug = 'liminal.csv'"
     ).first<{ frontend_thread_id: number; header_msg_id: number; status: string }>();
     expect(plRow).toEqual({ frontend_thread_id: 999, header_msg_id: 7777, status: "active" });
+  });
+
+  it("rebuilds playlists under 47h old in place inside the same topic without rotating", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '12', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, header_msg_id, status, track_count, total_size_bytes) VALUES (2, 'undertow.csv', 'Undertow', 303, 606, 'active', 2, 8000000)"
+      ),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:u1', 'Track 1', 'Artist 1', 200000, 'BF_U1', 201, 4000000, 'isrc', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:u2', 'Track 2', 'Artist 2', 200000, 'BF_U2', 202, 4000000, 'isrc', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('undertow.csv', 0, 'spotify:track:u1', 501, 0, ?)"
+      ).bind(now - 3600),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('undertow.csv', 1, 'spotify:track:u2', 502, 0, ?)"
+      ).bind(now - 3600),
+      env.DB.prepare(
+        "INSERT INTO jobs (id, type, status, payload_json, created_at, updated_at) VALUES (78, 'soft_rebuild', 'queued', '{}', ?, ?)"
+      ).bind(now, now),
+    ]);
+
+    const wfCalls: { url: string; body: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      wfCalls.push({ url, body });
+      if (url.endsWith("/sendMediaGroup")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: [{ message_id: 9001 }, { message_id: 9002 }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const fakeStep = {
+      async do<T>(_name: string, a: unknown, b?: unknown): Promise<T> {
+        const fn = (typeof a === "function" ? a : b) as () => Promise<T>;
+        return fn();
+      },
+      async sleep(_name: string, _duration: string | number): Promise<void> {
+        return;
+      },
+    };
+
+    const res = await runSoftRebuildWorkflow(
+      env,
+      { jobId: 78, playlistSlug: "undertow.csv", displayName: "Undertow", ingestMsgId: null },
+      fakeStep
+    );
+    expect(res).toEqual({ status: "done", synced: 2, threadId: 303 });
+    expect(wfCalls.some((c) => c.url.endsWith("/createForumTopic"))).toBe(false);
+    expect(wfCalls.some((c) => c.url.endsWith("/deleteForumTopic"))).toBe(false);
+    const delCall = wfCalls.find((c) => c.url.endsWith("/deleteMessages"));
+    expect(delCall).toBeDefined();
+    expect(JSON.parse(delCall!.body).message_ids).toEqual([501, 502]);
+    const headerEdits = wfCalls.filter(
+      (c) => c.url.endsWith("/editMessageText") && c.body.includes('"message_id":606')
+    );
+    expect(headerEdits.length).toBe(2);
+    expect(headerEdits[0]!.body).toContain("<b>Status</b> · <code>Syncing...</code>");
+    expect(headerEdits[1]!.body).toContain("<b>Last Synced</b> · <tg-time");
+  });
+
+  it("auto-captures forum_topic_edited custom icons and supports Set Icon / Clear Icon in /playlists", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'undertow.csv', 'Undertow', 303, 'active', 5, 1000000)"
+      ),
+    ]);
+
+    const calls: { url: string; body: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      calls.push({ url, body });
+      if (url.endsWith("/getForumTopicIconStickers")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [{ file_id: "s1", file_unique_id: "u1", type: "custom_emoji", width: 512, height: 512, is_animated: false, is_video: false, emoji: "👀", custom_emoji_id: "5311111" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 7001 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // 1. Auto-capture from forum_topic_edited in Frontend supergroup
+    const editRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 301,
+        message: {
+          message_id: 4001,
+          message_thread_id: 303,
+          date: now,
+          chat: { id: -100111, type: "supergroup", title: "FE" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          forum_topic_edited: { icon_custom_emoji_id: "5309999" },
+        },
+      }),
+    });
+    expect(editRes.status).toBe(200);
+    let row = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 1").first<{ icon_custom_emoji_id: string | null }>();
+    expect(row?.icon_custom_emoji_id).toBe("5309999");
+
+    // 2. Open Set Icon prompt via pl:ico:1:1 and send 👀
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 302,
+        callback_query: {
+          id: "cb_ico",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 5001, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:ico:1:1",
+        },
+      }),
+    });
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 303,
+        message: {
+          message_id: 5002,
+          date: now,
+          chat: { id: Number(env.OWNER_ID), type: "private" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "👀",
+        },
+      }),
+    });
+    row = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 1").first<{ icon_custom_emoji_id: string | null }>();
+    expect(row?.icon_custom_emoji_id).toBe("5311111");
+    expect(
+      calls.some(
+        (c) => c.url.endsWith("/editForumTopic") && c.body.includes('"icon_custom_emoji_id":"5311111"')
+      )
+    ).toBe(true);
+
+    // 3. Clear Icon via pl:icoc:1:1
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 304,
+        callback_query: {
+          id: "cb_icoc",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 5003, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:icoc:1:1",
+        },
+      }),
+    });
+    row = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 1").first<{ icon_custom_emoji_id: string | null }>();
+    expect(row?.icon_custom_emoji_id).toBeNull();
   });
 });
 

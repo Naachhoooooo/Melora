@@ -378,6 +378,7 @@ class JobHandlersMixin:
                 topic_icons=topic_icons,
                 previous_display_name=previous_display_name,
                 playlist_description=db_pl.get("description") if db_pl else None,
+                playlist_icon_custom_emoji_id=db_pl.get("icon_custom_emoji_id") if db_pl else None,
             )
             if sec:
                 sections.append(sec)
@@ -452,6 +453,7 @@ class JobHandlersMixin:
             replace_backend=all_cached if hard else None,
             topic_icons=topic_icons,
             playlist_description=db_pl.get("description"),
+            playlist_icon_custom_emoji_id=db_pl.get("icon_custom_emoji_id"),
         )
 
     @staticmethod
@@ -883,6 +885,7 @@ class JobHandlersMixin:
                             disp,
                             targets,
                             topic_icons=topic_icons,
+                            icon_custom_emoji_id=db_pl.get("icon_custom_emoji_id"),
                             header_html=syncing_hdr_html,
                             final_header_html=final_hdr_html,
                             on_header_created=_capture_hdr,

@@ -219,6 +219,7 @@ async def execute_zero_downtime_rotation(
     targets: list[TargetTrackRef],
     *,
     topic_icons: dict[str, str] | None = None,
+    icon_custom_emoji_id: str | None = None,
     header_html: str | None = None,
     final_header_html: str | None = None,
     on_header_created: Callable[[int], None] | None = None,
@@ -227,8 +228,9 @@ async def execute_zero_downtime_rotation(
 ) -> tuple[int, list[dict[str, Any]]]:
     """
     Crash-Safe Zero-Downtime Topic Rotation:
-    1. Create replacement topic directly with the final clean display_name and playlist mood color
-       (avoids Telegram iOS's stuck topic-title cache bug and permanent yellow icon lock).
+    1. Create replacement topic directly with the final clean display_name, playlist mood color,
+       and optional user-saved `icon_custom_emoji_id` (avoids Telegram iOS's stuck topic-title
+       cache bug and permanent yellow icon lock).
     2. Optionally pin Message #1 playlist header card (showing Status · Syncing...) before bundles.
     3. Publish all tracks in exact CSV order as clean 10-track bundles.
     4. Optionally persist new thread_id to D1 (`on_before_delete_old`) BEFORE deleting old topic so
@@ -244,6 +246,7 @@ async def execute_zero_downtime_rotation(
         frontend_chat_id,
         topic_name,
         icon_color=init_color,
+        icon_custom_emoji_id=(icon_custom_emoji_id or "").strip() or None,
     )
 
     header_msg_id: int | None = None

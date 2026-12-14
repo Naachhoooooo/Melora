@@ -4,6 +4,21 @@ All notable changes to Melora are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.2] - 2026-12-14
+
+### Added
+- **Smart 48-Hour Deletion Gate for Cloud Soft Rebuild (`worker/src/workflows/soft_rebuild.ts`, `worker/src/bot/commands/playlists.ts`)**:
+  - Cloud Soft Rebuild now checks existing `playlist_tracks.posted_at` against Telegram's 47-hour safe deletion window. Playlists whose messages are all under 47 hours old rebuild **in place** inside the same topic via `deleteMessages` + fresh 10-track bundles—preserving the topic, custom icon, pinned header, and topic deep link (with automatic fallback to topic rotation if Telegram rejects any deletion).
+  - The `/playlists → Soft Rebuild` confirmation screen previews whether the run will execute `In-Place (<47h)` or `Topic Rotation (48h+ gate)`.
+- **Persistent Custom Topic Icons via Auto-Capture & `Set Icon` (`worker/migrations/0011_topic_custom_icons.sql`, `worker/src/bot/bot.ts`, `worker/src/bot/commands/playlists.ts`, `node/src/melora_node/engine/`)**:
+  - Added `playlists.icon_custom_emoji_id` D1 column (migration `0011`) to remember user-chosen Telegram topic icons across 48h+ topic rotations on both Cloud Soft Rebuild and Local Media Node.
+  - Added a `message:forum_topic_edited` listener in the Frontend supergroup to automatically capture custom topic icon changes made directly in Telegram.
+  - Added a **Set Icon** / **Clear Icon** button inside `/playlists → <Playlist>` supporting both Telegram Premium `custom_emoji` entities and standard emojis resolved via `getForumTopicIconStickers()`, immediately applying and persisting the icon.
+
+### Changed
+- **GitHub Release Naming (`.github/workflows/release.yml`)**:
+  - Updated automated GitHub Release titles to `Melora Node <tag>` (e.g., `Melora Node v2.2.2`).
+
 ## [2.2.1] - 2026-12-14
 
 ### Fixed

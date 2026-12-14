@@ -1818,6 +1818,8 @@ def test_updater_semver_sha256_and_safe_archive_extraction(tmp_path: Path) -> No
 
     assert parse_version("v2.2.0") == (2, 2, 0, "")
     assert parse_version("v2.2.1") == (2, 2, 1, "")
+    assert parse_version("v2.2.2") == (2, 2, 2, "")
+    assert is_newer_version("2.2.2", "2.2.1") is True
     assert is_newer_version("2.2.1", "2.2.0") is True
     assert is_newer_version("2.2.0", "2.1.0") is True
     assert is_newer_version("2.2.0", "2.2.0-rc.1") is True
@@ -1994,7 +1996,7 @@ def test_zero_downtime_rotation_uses_final_name_color_and_syncing_header_transit
     from melora_node.engine.models import format_playlist_header_html
     from melora_node.engine.topics import TOPIC_COLOR_BLUE
 
-    created_topics: list[tuple[int, str, int | None]] = []
+    created_topics: list[tuple[int, str, int | None, str | None]] = []
     pinned_headers: list[tuple[int, int, str]] = []
     edited_headers: list[tuple[int, int, str]] = []
     deleted_topics: list[tuple[int, int]] = []
@@ -2010,8 +2012,7 @@ def test_zero_downtime_rotation_uses_final_name_color_and_syncing_header_transit
             icon_color: int | None = None,
             icon_custom_emoji_id: str | None = None,
         ) -> int:
-            del icon_custom_emoji_id
-            created_topics.append((chat_id, name, icon_color))
+            created_topics.append((chat_id, name, icon_color, icon_custom_emoji_id))
             return 999
 
         async def send_and_pin_header(self, chat_id: int, thread_id: int, html_text: str) -> int:
@@ -2071,6 +2072,7 @@ def test_zero_downtime_rotation_uses_final_name_color_and_syncing_header_transit
             404,
             "Liminal",
             targets,
+            icon_custom_emoji_id="5309832892262654231",
             header_html=syncing_html,
             final_header_html=final_html,
             on_before_delete_old=_commit,
@@ -2079,7 +2081,7 @@ def test_zero_downtime_rotation_uses_final_name_color_and_syncing_header_transit
 
     assert new_tid == 999
     assert len(rows) == 2
-    assert created_topics == [(-100111, "Liminal", TOPIC_COLOR_BLUE)]
+    assert created_topics == [(-100111, "Liminal", TOPIC_COLOR_BLUE, "5309832892262654231")]
     assert len(pinned_headers) == 1
     assert "<b>Status</b> · <code>Syncing...</code>" in pinned_headers[0][2]
     assert committed == [(999, 2)]

@@ -4,7 +4,7 @@
 
 **Split-plane Spotify-to-Telegram music archiver and playlist synchronizer.**
 
-[![Version](https://img.shields.io/badge/version-v2.2.1-0F172A?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.2.2-0F172A?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-15803D?style=flat-square)](LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-Free%20Tier-F38020?style=flat-square&logo=cloudflare&logoColor=white)](worker/)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-1D4ED8?style=flat-square&logo=python&logoColor=white)](node/)
@@ -213,8 +213,8 @@ On startup (or whenever you click **Updates** or run `melora-node update`), Melo
 Push a SemVer git tag (or trigger **Actions → Release Melora Node Desktop → Run workflow** in GitHub):
 
 ```bash
-git tag v2.2.1
-git push origin v2.2.1
+git tag v2.2.2
+git push origin v2.2.2
 ```
 
 `.github/workflows/release.yml` automatically builds standalone PyInstaller bundles on Windows, macOS, and Linux, generates `SHA256SUMS.txt`, and attaches every archive to the GitHub Release.

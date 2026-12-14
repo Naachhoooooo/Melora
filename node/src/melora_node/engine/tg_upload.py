@@ -457,10 +457,21 @@ class TelegramMediaClient:
         icon_color: int | None = None,
         icon_custom_emoji_id: str | None = None,
     ) -> int:
-        del icon_custom_emoji_id  # Emoji-free UI policy: color-only forum topics
         body: dict[str, Any] = {"chat_id": chat_id, "name": name[:128]}
         if icon_color is not None:
             body["icon_color"] = icon_color
+        custom_id = (icon_custom_emoji_id or "").strip() or None
+        if custom_id:
+            try:
+                res = await self._call(
+                    "createForumTopic",
+                    json_body={**body, "icon_custom_emoji_id": custom_id},
+                    limiter=self.frontend_limiter,
+                    cost=1,
+                )
+                return int(res["message_thread_id"])
+            except RuntimeError:
+                pass
         res = await self._call(
             "createForumTopic",
             json_body=body,

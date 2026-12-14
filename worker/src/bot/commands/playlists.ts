@@ -1,4 +1,5 @@
 import { Bot, Context, InlineKeyboard } from "grammy";
+import type { MessageEntity } from "grammy/types";
 import { Env } from "../../types";
 import { randomHex } from "../../auth/ed25519";
 import {
@@ -105,13 +106,14 @@ export async function renderPlaylistDetail(
       : "0 MB";
 
   const descText = (p.description ?? "").trim();
+  const iconLabel = p.icon_custom_emoji_id ? "Custom saved" : "Auto color";
   const html = [
     ...menuHeader(
       ["Melora Playlists", p.display_name],
       `<code>${esc(p.slug)}</code> · <i>${p.status === "archived" ? "Archived" : "Active"}</i>`
     ),
     `<b>Description</b> · ${descText ? `<i>${esc(descText)}</i>` : "<code>None</code>"}`,
-    `<b>Frontend Topic</b> · <code>${p.frontend_thread_id ? `#${p.frontend_thread_id}` : "Unbound"}</code>`,
+    `<b>Frontend Topic</b> · <code>${p.frontend_thread_id ? `#${p.frontend_thread_id}` : "Unbound"}</code> · <b>Icon</b> · <code>${iconLabel}</code>`,
     `<b>Tracks</b> · <code>${p.track_count} synced · ${dlCount} dead-letter</code>`,
     `<b>Total Size</b> · <code>${formatBytes(p.total_size_bytes)}</code> · <b>Avg</b> · <code>${avgMb}</code>`,
     `<b>Last Synced</b> · ${formatLiveRelativeTime(p.last_synced_at)}`,
@@ -121,16 +123,18 @@ export async function renderPlaylistDetail(
     .text("Rename", `pl:ren:${p.id}:${returnPage}`)
     .text("Edit Description", `pl:desc:${p.id}:${returnPage}`)
     .row()
+    .text("Set Icon", `pl:ico:${p.id}:${returnPage}`)
+    .text(p.header_msg_id ? "Refresh Header" : "Pin Header", `pl:hdr:${p.id}:${returnPage}`)
+    .row()
     .text(
       p.status === "archived" ? "Reopen Topic" : "Archive Topic",
       `pl:arc:${p.id}:${returnPage}`
     )
-    .text(p.header_msg_id ? "Refresh Header" : "Pin Header", `pl:hdr:${p.id}:${returnPage}`)
+    .text("Detach", `pl:det:${p.id}:${returnPage}`)
     .row()
     .text("Soft Rebuild", `pl:sr:${p.id}:${returnPage}`)
     .text("Hard Rebuild", `pl:hr:${p.id}:${returnPage}`)
     .row()
-    .text("Detach", `pl:det:${p.id}:${returnPage}`)
     .text("Back", `pl:p:${returnPage}`);
 
   await renderOrEdit(ctx, html, kb);
@@ -196,13 +200,31 @@ export async function handlePlaylistsCallback(
   if (action === "sr" || action === "hr") {
     const isHard = action === "hr";
     await ackSilent(ctx);
+    let modeLine = "";
+    if (!isHard) {
+      const ageRow = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt, MIN(posted_at) AS oldest FROM playlist_tracks WHERE playlist_slug = ?"
+      )
+        .bind(p.slug)
+        .first<{ cnt: number; oldest: number | null }>();
+      const now = nowSec();
+      const canInPlace =
+        Boolean(p.frontend_thread_id) &&
+        (ageRow?.cnt ?? 0) > 0 &&
+        ageRow?.oldest != null &&
+        now - ageRow.oldest < 47 * 3600;
+      modeLine = canInPlace
+        ? `<b>Mode</b> · <code>In-Place (&lt;47h · keeps same topic &amp; icon)</code>`
+        : `<b>Mode</b> · <code>Topic Rotation (48h+ gate · ${p.icon_custom_emoji_id ? "preserves saved icon" : "auto color"})</code>`;
+    }
     const html = [
       ...menuHeader(
         ["Melora Playlists", p.display_name, isHard ? "Hard Rebuild" : "Soft Rebuild"],
         isHard
           ? "<i>Invalidates cached Backend tracks for this playlist, re-downloads fresh M4A + artwork on your local node, and rotates the Frontend topic into clean 10-track bundles.</i>"
-          : "<i>Rotates the Frontend topic directly in the cloud (Cloudflare Workflows) in exact CSV order using cached Backend file_ids. No laptop needed.</i>"
+          : "<i>Republishes this playlist directly in the cloud (Cloudflare Workflows) in exact CSV order using cached Backend file_ids. No laptop needed.</i>"
       ),
+      ...(modeLine ? [modeLine] : []),
       `<b>Scope</b> · <code>${p.track_count} tracks · ~${Math.max(1, Math.ceil(p.track_count / 20))} min</code>`,
     ].join("\n");
     const kb = new InlineKeyboard()
@@ -385,6 +407,51 @@ export async function handlePlaylistsCallback(
     return;
   }
 
+  if (action === "ico") {
+    await saveUiState(
+      env.DB,
+      `prompt_${env.OWNER_ID}`,
+      "prompt",
+      {
+        kind: "set_topic_icon",
+        playlistId: p.id,
+        returnPage,
+        chatId: ctx.chat?.id,
+        msgId: ctx.callbackQuery?.message?.message_id,
+      } satisfies PromptState,
+      600
+    );
+    await ackSilent(ctx);
+    const html = menuHeader(
+      ["Melora Playlists", p.display_name, "Topic Icon"],
+      "<i>Send a standard Telegram topic emoji or a Premium custom emoji to save for this topic and preserve across 48h+ rotations. Editing the topic icon directly in the Frontend group is also auto-captured.</i>",
+      false
+    ).join("\n");
+    const kb = new InlineKeyboard();
+    if (p.icon_custom_emoji_id) {
+      kb.text("Clear Icon", `pl:icoc:${p.id}:${returnPage}`).row();
+    }
+    kb.text("Cancel", `pl:v:${p.id}:${returnPage}`);
+    await renderOrEdit(ctx, html, kb);
+    return;
+  }
+
+  if (action === "icoc") {
+    await deleteUiState(env.DB, `prompt_${env.OWNER_ID}`);
+    await env.DB.prepare("UPDATE playlists SET icon_custom_emoji_id = NULL WHERE id = ?")
+      .bind(p.id)
+      .run();
+    const cfg = await getGroupConfig(env.DB);
+    if (cfg.frontendChatId && p.frontend_thread_id) {
+      await bot.api
+        .editForumTopic(cfg.frontendChatId, p.frontend_thread_id, { icon_custom_emoji_id: "" })
+        .catch(() => {});
+    }
+    await ackToast(ctx, "Topic icon reset to auto color");
+    await renderPlaylistDetail(ctx, env, p.id, returnPage);
+    return;
+  }
+
   if (action === "hdr") {
     const headerId = await upsertPlaylistHeaderCard(bot, env, p.slug, {
       allowCreateOnExisting: true,
@@ -508,5 +575,89 @@ export async function consumeEditDescriptionPrompt(
     await upsertPlaylistHeaderCard(bot, env, p.slug).catch(() => {});
   }
   await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
+  await renderPlaylistDetail(ctx, env, p.id, returnPage);
+}
+
+function normalizeEmojiKey(raw: string): string {
+  return raw.trim().replace(/\uFE0F/g, "");
+}
+
+export async function consumeSetTopicIconPrompt(
+  ctx: Context,
+  bot: Bot,
+  env: Env,
+  playlistId: number,
+  returnPage: number,
+  rawText: string,
+  entities: MessageEntity[] | undefined,
+  prompt?: PromptState
+): Promise<void> {
+  const p = await getPlaylistById(env.DB, playlistId);
+  if (!p) {
+    await deleteUiState(env.DB, `prompt_${env.OWNER_ID}`);
+    await ctx.reply("<i>Playlist not found.</i>", { parse_mode: "HTML" });
+    return;
+  }
+
+  // 1. Prefer Telegram Premium custom_emoji entity directly when present
+  let resolvedId: string | null = null;
+  if (entities && entities.length > 0) {
+    const customEntity = entities.find(
+      (e): e is MessageEntity.CustomEmojiMessageEntity =>
+        e.type === "custom_emoji" && typeof e.custom_emoji_id === "string" && e.custom_emoji_id.length > 0
+    );
+    if (customEntity) {
+      resolvedId = customEntity.custom_emoji_id;
+    }
+  }
+
+  // 2. Otherwise match standard emoji against Telegram's official getForumTopicIconStickers()
+  if (!resolvedId) {
+    const token = normalizeEmojiKey(rawText.trim().split(/\s+/)[0] ?? "");
+    if (token) {
+      try {
+        const stickers = await bot.api.getForumTopicIconStickers();
+        const match = stickers.find(
+          (s) =>
+            typeof s.custom_emoji_id === "string" &&
+            s.custom_emoji_id.length > 0 &&
+            typeof s.emoji === "string" &&
+            normalizeEmojiKey(s.emoji) === token
+        );
+        if (match?.custom_emoji_id) {
+          resolvedId = match.custom_emoji_id;
+        }
+      } catch {
+        resolvedId = null;
+      }
+    }
+  }
+
+  if (!resolvedId) {
+    await ctx.reply(
+      "<i>That emoji isn't in Telegram's official forum topic icon list. Send another standard or Premium emoji, edit the topic icon directly in the Frontend group (auto-captured), or send</i> <code>/cancel</code>.",
+      { parse_mode: "HTML" }
+    );
+    return;
+  }
+
+  await deleteUiState(env.DB, `prompt_${env.OWNER_ID}`);
+  if (prompt?.chatId && prompt?.msgId) {
+    await bot.api.editMessageReplyMarkup(prompt.chatId, prompt.msgId).catch(() => {});
+  }
+
+  await env.DB.prepare("UPDATE playlists SET icon_custom_emoji_id = ? WHERE id = ?")
+    .bind(resolvedId, p.id)
+    .run();
+
+  const cfg = await getGroupConfig(env.DB);
+  if (cfg.frontendChatId && p.frontend_thread_id) {
+    await bot.api
+      .editForumTopic(cfg.frontendChatId, p.frontend_thread_id, {
+        icon_custom_emoji_id: resolvedId,
+      })
+      .catch(() => {});
+  }
+
   await renderPlaylistDetail(ctx, env, p.id, returnPage);
 }

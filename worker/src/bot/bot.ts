@@ -1,8 +1,13 @@
 import { Bot } from "grammy";
 import type { BotFullInfo } from "grammy/types";
 import { Env } from "../types";
-import { consumeUiState, getGroupConfig, getUiState } from "../db/queries";
-import { logError } from "../utils/log";
+import {
+  consumeUiState,
+  getGroupConfig,
+  getUiState,
+  setPlaylistTopicIconByThreadId,
+} from "../db/queries";
+import { logError, logInfo } from "../utils/log";
 import { ackSilent } from "./ui";
 import {
   handleConfigCallback,
@@ -18,6 +23,7 @@ import {
 import {
   consumeEditDescriptionPrompt,
   consumeRenamePlaylistPrompt,
+  consumeSetTopicIconPrompt,
   handlePlaylistsCallback,
   renderPlaylistsMenu,
 } from "./commands/playlists";
@@ -42,7 +48,7 @@ import {
 } from "./ingest";
 
 export interface PromptState {
-  kind: "add_filter" | "rename_playlist" | "edit_description" | "add_pubkey";
+  kind: "add_filter" | "rename_playlist" | "edit_description" | "set_topic_icon" | "add_pubkey";
   playlistId?: number;
   returnPage?: number;
   chatId?: number;
@@ -161,6 +167,21 @@ export function createBot(env: Env): Bot {
     await startRandomCommand(ctx, bot, env, ctx.match ?? "");
   });
 
+  // Auto-capture custom Telegram topic icons whenever the owner edits a Frontend playlist topic
+  bot.on("message:forum_topic_edited", async (ctx) => {
+    const edited = ctx.message.forum_topic_edited;
+    const threadId = ctx.message.message_thread_id;
+    if (!threadId || ctx.chat.type === "private") return;
+    if (typeof edited.icon_custom_emoji_id !== "string") return;
+    const cfg = await getGroupConfig(env.DB);
+    if (cfg.frontendChatId === null || ctx.chat.id !== cfg.frontendChatId) return;
+    const nextIcon = edited.icon_custom_emoji_id.trim() || null;
+    const updated = await setPlaylistTopicIconByThreadId(env.DB, threadId, nextIcon);
+    if (updated) {
+      logInfo("topic_icon_captured", { threadId, customIcon: Boolean(nextIcon) });
+    }
+  });
+
   // Audio reply in #backend for track replacement
   bot.on("message:audio", async (ctx) => {
     await handleBackendFileReply(ctx, bot, env);
@@ -204,6 +225,17 @@ export function createBot(env: Env): Bot {
         prompt.playlistId,
         prompt.returnPage ?? 1,
         ctx.message.text,
+        prompt
+      );
+    } else if (prompt.kind === "set_topic_icon" && prompt.playlistId) {
+      await consumeSetTopicIconPrompt(
+        ctx,
+        bot,
+        env,
+        prompt.playlistId,
+        prompt.returnPage ?? 1,
+        ctx.message.text,
+        ctx.message.entities,
         prompt
       );
     } else if (prompt.kind === "add_pubkey") {

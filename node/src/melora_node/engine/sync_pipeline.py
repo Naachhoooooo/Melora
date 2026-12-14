@@ -59,6 +59,7 @@ class SyncPipelineMixin:
         topic_icons: dict[str, str] | None = None,
         previous_display_name: str | None = None,
         playlist_description: str | None = None,
+        playlist_icon_custom_emoji_id: str | None = None,
     ) -> str:
         loop = asyncio.get_running_loop()
         resolved_targets: list[TargetTrackRef] = []
@@ -1088,6 +1089,7 @@ class SyncPipelineMixin:
                 display_name,
                 resolved_targets,
                 topic_icons=topic_icons,
+                icon_custom_emoji_id=playlist_icon_custom_emoji_id,
                 header_html=syncing_header_html,
                 final_header_html=final_header_html,
                 on_header_created=_on_header_created,
