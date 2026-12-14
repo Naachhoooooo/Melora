@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from ..api_client import WorkerClient
+from ..api_client import D1QuotaExceededError, WorkerClient
 from ..auth import SessionVault
 from .job_handlers import JobHandlersMixin
 from .local_lib import LocalLibraryIndex
@@ -33,6 +33,7 @@ from .models import (
     format_backend_caption,
 )
 from .parser import CsvTrack
+from .providers import AudioProvider, load_external_providers
 from .sync_pipeline import SyncPipelineMixin
 from .tg_upload import TelegramMediaClient
 
@@ -53,7 +54,7 @@ __all__ = [
 
 
 class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
-    """Coordinates Worker job leasing, heartbeats, remote control commands, and clean shutdown."""
+    """Coordinates Worker job leasing, adaptive heartbeats, quota back-off, remote commands, and clean shutdown."""
 
     def __init__(
         self,
@@ -70,6 +71,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         self.matcher = TrackMatcher(
             enable_musicbrainz=getattr(worker.cfg, "enable_musicbrainz_enrichment", False)
         )
+        self.external_providers: list[AudioProvider] = load_external_providers(worker.cfg)
         self.local_index = LocalLibraryIndex([])
         self.executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="melora-media")
         self.snapshot = LiveSnapshot(watch_mode=watch_mode)
@@ -79,6 +81,8 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         self._abort_job = False
         self._last_hb_ts = time.monotonic()
         self._last_hb_progress: dict[str, Any] | None = None
+        self._rich_metadata: bool = True
+        self._frontend_report_sections: list[dict[str, Any]] = []
 
     def emit(self, kind: str, msg: str) -> None:
         if self._on_event:
@@ -134,6 +138,8 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         track: CsvTrack,
         yt_url: str,
         transfer_cb: Any,
+        *,
+        rich_metadata: bool = False,
     ) -> PreparedMedia:
         return download_and_prepare(
             job_id,
@@ -142,6 +148,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
             transfer_cb,
             cookies_browser=self.worker.cfg.cookies_browser,
             cookies_file=self.worker.cfg.cookies_file,
+            rich_metadata=rich_metadata,
         )
 
     def _prepare_local_media(
@@ -152,6 +159,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         transfer_cb: Any,
         *,
         is_lossless: bool,
+        rich_metadata: bool = False,
     ) -> PreparedMedia:
         return prepare_local_media(
             job_id,
@@ -159,10 +167,13 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
             source_path,
             transfer_cb,
             is_lossless=is_lossless,
+            rich_metadata=rich_metadata,
         )
 
     def toggle_pause(self) -> None:
         self.snapshot.paused = not self.snapshot.paused
+        if not self.snapshot.paused:
+            self.snapshot.pause_reason = ""
         self.emit("INFO", "Queue paused" if self.snapshot.paused else "Queue resumed")
         self.push_snapshot()
 
@@ -223,6 +234,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                         "removed": self.snapshot.removed,
                         "failed": self.snapshot.failed,
                         "paused": self.snapshot.paused,
+                        "pause_reason": self.snapshot.pause_reason,
                     }
                     if candidate != self._last_hb_progress:
                         progress = candidate
@@ -234,9 +246,11 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                 self._last_hb_ts = time.monotonic()
                 if cmd == "PAUSE":
                     self.snapshot.paused = True
+                    self.snapshot.pause_reason = "Remote /server Pause"
                     self.emit("INFO", "Remote PAUSE received from /server")
                 elif cmd == "RESUME":
                     self.snapshot.paused = False
+                    self.snapshot.pause_reason = ""
                     self.emit("INFO", "Remote RESUME received from /server")
                 elif cmd == "ABORT_JOB":
                     self._abort_job = True
@@ -244,10 +258,21 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                 elif cmd == "SHUTDOWN":
                     self.emit("WARN", "Remote SHUTDOWN received from /server")
                     self.request_shutdown()
+            except D1QuotaExceededError as exc:
+                self.emit("WARN", f"Heartbeat paused by D1 quota guard: {exc}")
+                self.push_snapshot()
+                await self._sleep_interruptible(min(300.0, max(60.0, float(exc.resets_in_sec))))
+                continue
             except Exception as exc:
                 self.emit("WARN", f"Heartbeat warning: {exc}")
             self.push_snapshot()
-            await self._sleep_interruptible(10.0 if self.snapshot.job_id is not None else 25.0)
+            base_interval = float(getattr(self.worker, "recommended_heartbeat_sec", 20.0))
+            sleep_sec = (
+                max(10.0, min(60.0, base_interval))
+                if self.snapshot.job_id is not None
+                else max(25.0, min(60.0, base_interval))
+            )
+            await self._sleep_interruptible(sleep_sec)
 
     async def _await_confirmation(
         self,
@@ -290,6 +315,9 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
             "INFO",
             f"Connected · Frontend={self.snapshot.frontend_title} · Backend={self.snapshot.backend_title}",
         )
+        if self.external_providers:
+            names = ", ".join(getattr(p, "name", "plugin") for p in self.external_providers)
+            self.emit("INFO", f"Loaded external provider plugins: {names}")
         self.push_snapshot()
 
         hb_task = asyncio.create_task(self._heartbeat_loop())
@@ -299,7 +327,38 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                     await self._sleep_interruptible(2.0)
                     continue
 
-                lease = await self.worker.lease_job()
+                try:
+                    lease = await self.worker.lease_job()
+                except D1QuotaExceededError as exc:
+                    wait_s = min(300.0, max(60.0, float(exc.resets_in_sec)))
+                    self.snapshot.job_id = None
+                    self.snapshot.stage = "Paused · D1 Daily Quota"
+                    self.emit("WARN", f"{exc} — retrying in {int(wait_s)}s")
+                    self.push_snapshot()
+                    await self._sleep_interruptible(wait_s)
+                    continue
+
+                if lease.get("quota_paused"):
+                    resets = int(lease.get("resets_in_sec") or 300)
+                    wait_s = min(300.0, max(60.0, float(resets)))
+                    self.snapshot.job_id = None
+                    self.snapshot.stage = "Paused · D1 Daily Quota"
+                    self.emit(
+                        "WARN",
+                        f"D1 free-tier quota guard active (resets in ~{max(1, resets // 60)}m). Waiting {int(wait_s)}s.",
+                    )
+                    self.push_snapshot()
+                    await self._sleep_interruptible(wait_s)
+                    continue
+
+                if lease.get("cloud_busy"):
+                    cloud_id = lease.get("active_cloud_job_id")
+                    self.snapshot.job_id = None
+                    self.snapshot.stage = f"Waiting · Cloud Soft Rebuild #{cloud_id or ''}".strip()
+                    self.push_snapshot()
+                    await self._sleep_interruptible(12.0)
+                    continue
+
                 job = lease.get("job")
                 if not job:
                     if not self.snapshot.watch_mode:
@@ -325,6 +384,8 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         started = time.monotonic()
 
         self._last_hb_progress = None
+        self._frontend_report_sections = []
+        self._rich_metadata = bool(boot.get("settings", {}).get("richMetadata", True))
         self.snapshot.job_id = job_id
         self.snapshot.job_type = job_type
         self.snapshot.cached = 0
@@ -333,6 +394,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         self.snapshot.failed = 0
         self.snapshot.done = 0
         self.snapshot.total = 0
+        self.snapshot.pause_reason = ""
         self.emit("INFO", f"Leased Job #{job_id} ({job_type})")
         self.push_snapshot()
 
@@ -380,11 +442,14 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         removed = self.snapshot.removed
         failed = self.snapshot.failed
         self.snapshot.job_id = None
+        self.snapshot.pause_reason = ""
         self._last_hb_progress = None
 
         elapsed = _fmt_elapsed(time.monotonic() - started)
+        status_label = "Complete" if status == "done" else status.title()
         header = [
-            f"<b>Sync {'Complete' if status == 'done' else status.title()} · Job #{job_id} · {elapsed}</b>",
+            f"<b>Melora › Ops Log · Job #{job_id}</b>",
+            f"<code>{status_label} · {elapsed}</code>",
             f"<code>{cached}</code> cached · <code>{uploaded}</code> uploaded · <code>{removed}</code> removed · <code>{failed}</code> failed",
         ]
         if changelog_sections:
@@ -396,21 +461,23 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                 f"<i>{unchanged_count} playlist{'s' if unchanged_count != 1 else ''} unchanged.</i>"
             )
 
-        await self.worker.complete_job(
-            {
-                "job_id": job_id,
-                "status": status,
-                "elapsed_label": elapsed,
-                "summary": {
-                    "cached": cached,
-                    "uploaded": uploaded,
-                    "removed": removed,
-                    "failed": failed,
-                },
-                "changelog_html": "\n".join(header),
-                "dead_letter_resolved_id": resolved_dl_id,
-            }
-        )
+        complete_payload: dict[str, Any] = {
+            "job_id": job_id,
+            "status": status,
+            "elapsed_label": elapsed,
+            "summary": {
+                "cached": cached,
+                "uploaded": uploaded,
+                "removed": removed,
+                "failed": failed,
+            },
+            "changelog_html": "\n".join(header),
+            "dead_letter_resolved_id": resolved_dl_id,
+        }
+        if self._frontend_report_sections:
+            complete_payload["frontend_report"] = self._frontend_report_sections
+
+        await self.worker.complete_job(complete_payload)
         summary_line = (
             f"Job #{job_id:<3} {job_type:<12} "
             f"{cached} cached · {uploaded} uploaded · "

@@ -19,8 +19,7 @@ CONFIDENCE_THRESHOLD = 78.0
 EARLY_STOP_SONG_SCORE = 92.0
 
 _FROM_MOVIE_RE = re.compile(
-    r"""(?:[\(\[]\s*from\s+["“”']?([^)\]"“”']+)["“”']?\s*[\)\]]|\s+-\s*from\s+["“”']?([^"
-“”']+)["“”']?\s*$)""",
+    r"""(?:[\(\[]\s*from\s+["“”']?([^)\]"“”']+)["“”']?\s*[\)\]]|\s+-\s*from\s+["“”']?([^"“”']+)["“”']?\s*$)""",
     re.IGNORECASE,
 )
 
@@ -38,8 +37,19 @@ _NOISE_PATTERNS = [
         r")\s*[\)\]]",
         re.IGNORECASE,
     ),
-    re.compile(r"\s*-\s*(?:20\d\d|19\d\d)\s*remaster(?:ed)?(?:\s+version)?", re.IGNORECASE),
-    re.compile(r"\s*[\(\[]\s*(?:20\d\d|19\d\d)?\s*remaster(?:ed)?(?:\s+version)?\s*[\)\]]", re.IGNORECASE),
+    re.compile(
+        r"\s*-\s*(?:(?:20\d\d|19\d\d)\s+)?remaster(?:ed)?(?:\s+(?:20\d\d|19\d\d))?(?:\s+version)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\s*[\(\[]\s*(?:(?:20\d\d|19\d\d)\s+)?remaster(?:ed)?(?:\s+(?:20\d\d|19\d\d))?(?:\s+version)?\s*[\)\]]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\s*-\s*(?:super\s+)?(?:deluxe|expanded|complete|special|anniversary)(?:\s+edition)?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\s*-\s*bonus\s+track", re.IGNORECASE),
     re.compile(r"\s*-\s*version,?\s*\d+", re.IGNORECASE),
     re.compile(r"\s*[\(\[]\s*version,?\s*\d+\s*[\)\]]", re.IGNORECASE),
     re.compile(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^)\]]+[\)\]]", re.IGNORECASE),
@@ -68,7 +78,8 @@ _HARD_REJECT_RE = re.compile(
     r"bass\s+boost(?:ed)?|earrape|perfectly\s+clean|minus\s+one|"
     r"reaction|tutorial|choreograph(?:y)?|dance\s+practice|parody|"
     r"teaser|trailer|promo|glimpse|making|dialogue|jukebox|audio\s+jukebox|"
-    r"dj\s+set|continuous\s+mix|full\s+album|lullaby\s+version|8-bit|music\s+box"
+    r"dj\s+set|continuous\s+mix|full\s+album|lullaby\s+version|8-bit|music\s+box|"
+    r"chopped(?:\s+and\s+screwed)?|screwed|mash-?up"
     r")\b",
     re.IGNORECASE,
 )
@@ -86,7 +97,8 @@ _ALT_VERSION_RE = re.compile(
     r"live|acoustic|unplugged|stripped|instrumental|remix|bootleg|rework|vip|"
     r"lofi|lo-fi|extended\s+mix|club\s+mix|radio\s+edit|radio\s+version|dub\s+mix|"
     r"medley|reprise|acapella|a\s+cappella|demo|clean|clean\s+version|censored|edited|"
-    r"symphonic|orchestral|bgm"
+    r"symphonic|orchestral|bgm|"
+    r"(?:piano|guitar|violin|cello|harp|sax(?:ophone)?|flute)\s+version"
     r")\b",
     re.IGNORECASE,
 )
@@ -96,6 +108,10 @@ _DASH_SUFFIX_RE = re.compile(r"\s+[-–—]\s+(.+)$")
 _DOTTED_INITIALS_RE = re.compile(r"(?<!\w)(?:[a-zA-Z]\.\s*){2,}(?!\w)")
 _SPAM_RE = re.compile(r"(https?://|#[a-z0-9_]+|\bno\s+views\b)", re.IGNORECASE)
 _ARTIST_SPLIT_RE = re.compile(r"[,;]")
+_COLLAB_SPLIT_RE = re.compile(
+    r"\s*(?:,|;|\s+&\s+|\s+×\s+|\s+x\s+|\s+(?:feat\.?|ft\.?|featuring|with)\s+)\s*",
+    re.IGNORECASE,
+)
 _COMBINE_WS_RE = re.compile(r"\s+")
 _LEADING_THE_RE = re.compile(r"^the\s+")
 
@@ -113,7 +129,7 @@ class MatchResult:
 @dataclass(frozen=True)
 class _TrackContext:
     track: CsvTrack
-    target_sec: int
+    target_sec: int | None
     clean_title: str
     sp_title: str
     sp_raw_title: str
@@ -210,9 +226,12 @@ def _build_track_context(track: CsvTrack) -> _TrackContext:
     explicit_flag = track.explicit
     if explicit_flag is None and re.search(r"[\(\[]\s*explicit\s*[\)\]]", track.title, re.IGNORECASE):
         explicit_flag = True
+    target_sec = (
+        round(track.duration_ms / 1000) if track.duration_ms and track.duration_ms > 0 else None
+    )
     return _TrackContext(
         track=track,
-        target_sec=max(1, round(track.duration_ms / 1000)),
+        target_sec=target_sec,
         clean_title=clean_title,
         sp_title=_fold_text(clean_title),
         sp_raw_title=_fold_text(track.title),
@@ -394,14 +413,33 @@ def _score_candidate(
     dur = _parse_duration_sec(item)
     if dur is None:
         return -1.0, 0.0, 0.0, None
-    max_delta = _duration_tolerance(ctx.target_sec, is_isrc=False)
-    delta = abs(dur - ctx.target_sec)
-    if delta > max_delta:
-        return -1.0, 0.0, 0.0, dur
+    if ctx.target_sec is not None:
+        max_delta = _duration_tolerance(ctx.target_sec, is_isrc=False)
+        delta = abs(dur - ctx.target_sec)
+        if delta > max_delta:
+            return -1.0, 0.0, 0.0, dur
+    else:
+        # Exportify row missing duration_ms: reject teasers (<30s) & full albums (>20m)
+        if dur < 30 or dur > 1200:
+            return -1.0, 0.0, 0.0, dur
+        max_delta = 0
+        delta = 0
 
     ca_title_raw = _fold_text(cand_title)
     ca_title_norm = _fold_text(normalize_title(cand_title))
-    ca_artist_folded_list = [_fold_text(a) for a in cand_artist_raw_list if _fold_text(a)]
+    # Expand explicit collab strings ("Drake & 21 Savage") while keeping the full unsplit artist name too
+    ca_artist_folded_list: list[str] = []
+    seen_ca: set[str] = set()
+    for raw_a in cand_artist_raw_list:
+        full_folded = _fold_text(raw_a)
+        if full_folded and full_folded not in seen_ca:
+            seen_ca.add(full_folded)
+            ca_artist_folded_list.append(full_folded)
+        for part in _COLLAB_SPLIT_RE.split(raw_a):
+            pf = _fold_text(part)
+            if pf and pf not in seen_ca:
+                seen_ca.add(pf)
+                ca_artist_folded_list.append(pf)
     ca_artists = _fold_text(cand_artists)
     ca_all_credits = f"{ca_artists} {ca_title_raw}".strip()
 
@@ -425,7 +463,7 @@ def _score_candidate(
     is_short_title = len(ctx.sp_title) <= 5 or (
         len(ctx.sp_title.split()) == 1 and len(ctx.sp_title) <= 4
     )
-    min_title_sim = 86.0 if is_short_title else 68.0
+    min_title_sim = 86.0 if is_short_title else (85.0 if ctx.target_sec is None else 68.0)
     if title_sim < min_title_sim:
         return -1.0, title_sim, 0.0, dur
 
@@ -487,7 +525,11 @@ def _score_candidate(
     else:
         effective_artist_sim = 0.70 * primary_sim + 0.30 * coverage
 
-    dur_score = max(0.0, 100.0 - (delta / max(1, max_delta)) * 90.0)
+    if ctx.target_sec is None and effective_artist_sim < 80.0:
+        return -1.0, title_sim, effective_artist_sim, dur
+    dur_score = (
+        75.0 if ctx.target_sec is None else max(0.0, 100.0 - (delta / max(1, max_delta)) * 90.0)
+    )
     song_bonus = 8.0 if is_song else 0.0
     album_bonus = 4.0 if album_or_movie_confirmed else 0.0
     channel_bonus = (
@@ -569,7 +611,7 @@ class MusicBrainzEnricher:
         self._last_req = 0.0
         self._http = httpx.Client(
             timeout=httpx.Timeout(8.0, connect=5.0),
-            headers={"User-Agent": "MeloraNode/2.0 (https://github.com/melora-project)"},
+            headers={"User-Agent": "MeloraNode/2.2 (https://github.com/melora-project)"},
         )
 
     def close(self) -> None:
@@ -639,7 +681,9 @@ class TrackMatcher:
 
     def match(self, track: CsvTrack) -> tuple[MatchResult | None, str]:
         ctx = _build_track_context(track)
-        isrc_max_delta = _duration_tolerance(ctx.target_sec, is_isrc=True)
+        isrc_max_delta = (
+            _duration_tolerance(ctx.target_sec, is_isrc=True) if ctx.target_sec is not None else None
+        )
 
         # Tier 1: Exact quoted-ISRC lookup (songs only, strictly verified against title/artists/duration)
         if track.isrc:
@@ -651,10 +695,15 @@ class TrackMatcher:
                 if not vid:
                     continue
                 score, title_sim, artist_sim, dur = _score_candidate(ctx, item, is_song=True)
+                dur_ok = (
+                    True
+                    if (ctx.target_sec is None or isrc_max_delta is None)
+                    else (dur is not None and abs(dur - ctx.target_sec) <= isrc_max_delta)
+                )
                 if (
                     score >= 0
                     and dur is not None
-                    and abs(dur - ctx.target_sec) <= isrc_max_delta
+                    and dur_ok
                     and title_sim >= 75.0
                     and artist_sim >= 62.0
                 ):

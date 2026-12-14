@@ -3,9 +3,11 @@ import { webhookCallback } from "grammy";
 import { Env } from "./types";
 import { timingSafeEqualStr } from "./auth/ed25519";
 import { cleanupExpiredState } from "./db/queries";
+import { isD1QuotaError, secondsUntilUtcMidnight } from "./db/quota";
 import { logError, logInfo } from "./utils/log";
 import { createBot, registerBotMetadata } from "./bot/bot";
 import { nodeApi } from "./api/node";
+export { SoftRebuildWorkflow } from "./workflows/soft_rebuild";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -20,6 +22,23 @@ app.use("*", async (c, next) => {
 });
 
 app.onError((err, c) => {
+  if (isD1QuotaError(err)) {
+    const resetsInSec = secondsUntilUtcMidnight();
+    logError("d1_free_tier_quota_exceeded", err, {
+      method: c.req.method,
+      path: new URL(c.req.url).pathname,
+      resetsInSec,
+    });
+    c.header("Retry-After", String(resetsInSec));
+    return c.json(
+      {
+        error: "D1 free-tier daily quota exceeded — resets at 00:00 UTC",
+        quota_exceeded: true,
+        resets_in_sec: resetsInSec,
+      },
+      503
+    );
+  }
   logError("unhandled_http_error", err, {
     method: c.req.method,
     path: new URL(c.req.url).pathname,
@@ -55,6 +74,8 @@ app.post("/telegram/webhook", async (c) => {
   const bot = createBot(c.env);
   const handler = webhookCallback(bot, "hono", {
     secretToken: c.env.TG_WEBHOOK_SECRET,
+    timeoutMilliseconds: 25_000,
+    onTimeout: "return",
   });
   return handler(c);
 });

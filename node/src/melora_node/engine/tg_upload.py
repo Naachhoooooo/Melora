@@ -1,4 +1,4 @@
-"""Async Telegram Bot API client (RAM-only token) with dual 20 msg/min group token buckets."""
+"""Async Telegram Bot API client (RAM-only token) with dual group sliding-window rate limiters."""
 
 from __future__ import annotations
 
@@ -22,14 +22,15 @@ MAX_GETFILE_BYTES = 20 * 1024 * 1024
 class GroupRateLimiter:
     """Sliding-window rate limiter strictly respecting Telegram's 20 msg/min per-group cap."""
 
-    def __init__(self, max_per_minute: int = 19) -> None:
+    def __init__(self, max_per_minute: int = 19, window_seconds: float = 60.5) -> None:
         self.max_per_minute = max_per_minute
+        self.window_seconds = window_seconds
         self._timestamps: deque[float] = deque()
         self._lock = asyncio.Lock()
 
     def current_rpm(self) -> int:
         now = time.monotonic()
-        while self._timestamps and now - self._timestamps[0] >= 60.0:
+        while self._timestamps and now - self._timestamps[0] >= self.window_seconds:
             self._timestamps.popleft()
         return len(self._timestamps)
 
@@ -38,14 +39,15 @@ class GroupRateLimiter:
         while True:
             async with self._lock:
                 now = time.monotonic()
-                while self._timestamps and now - self._timestamps[0] >= 60.0:
+                while self._timestamps and now - self._timestamps[0] >= self.window_seconds:
                     self._timestamps.popleft()
                 if len(self._timestamps) + cost <= self.max_per_minute:
                     for _ in range(cost):
                         self._timestamps.append(now)
                     return
-                oldest = self._timestamps[0]
-                wait_for = max(0.25, 60.5 - (now - oldest))
+                needed = len(self._timestamps) + cost - self.max_per_minute
+                target_ts = self._timestamps[min(needed - 1, len(self._timestamps) - 1)]
+                wait_for = max(0.25, (self.window_seconds + 0.25) - (now - target_ts))
             await asyncio.sleep(wait_for)
 
 
@@ -121,8 +123,10 @@ class _ProgressFileReader(io.RawIOBase):
 class TelegramMediaClient:
     def __init__(self, vault: SessionVault) -> None:
         self.vault = vault
-        self.frontend_limiter = GroupRateLimiter(max_per_minute=19)
-        self.backend_limiter = GroupRateLimiter(max_per_minute=19)
+        # Frontend uses 20 slots over a 64s window so two 10-track sendMediaGroup bundles fit
+        # back-to-back (~18.75 tracks/min sustained) while the 4s pad absorbs Telegram clock skew.
+        self.frontend_limiter = GroupRateLimiter(max_per_minute=20, window_seconds=64.0)
+        self.backend_limiter = GroupRateLimiter(max_per_minute=19, window_seconds=60.5)
         # Keep Telegram Bot API uploads on HTTP/1.1 so multi-MB M4A multipart streams
         # avoid pure-Python h2 64 KB window ACK throttling.
         self._http = httpx.AsyncClient(
@@ -201,8 +205,12 @@ class TelegramMediaClient:
             desc = str(payload.get("description", "Unknown Telegram API error"))
             if code == 429:
                 retry_after = int(payload.get("parameters", {}).get("retry_after", 10))
-                await asyncio.sleep(retry_after + 1)
-                continue
+                if attempt < 4:
+                    await asyncio.sleep(retry_after + 1)
+                    continue
+                raise RuntimeError(
+                    f"Telegram API {method} rate-limited (429): retry_after={retry_after}s"
+                )
             if code >= 500 and attempt < 4:
                 await asyncio.sleep(min(16, 2**attempt))
                 continue
@@ -334,6 +342,66 @@ class TelegramMediaClient:
         )
         return [int(m["message_id"]) for m in msgs]
 
+    async def send_and_pin_header(
+        self,
+        frontend_chat_id: int,
+        frontend_thread_id: int,
+        html_text: str,
+    ) -> int | None:
+        """Send and silently pin a Swiss-minimal playlist header card at Message #1 of a fresh topic."""
+        try:
+            msg = await self._call(
+                "sendMessage",
+                json_body={
+                    "chat_id": frontend_chat_id,
+                    "message_thread_id": frontend_thread_id,
+                    "text": html_text,
+                    "parse_mode": "HTML",
+                    "disable_notification": True,
+                    "link_preview_options": {"is_disabled": True},
+                },
+                limiter=self.frontend_limiter,
+                cost=1,
+            )
+            msg_id = int(msg["message_id"])
+            try:
+                await self._call(
+                    "pinChatMessage",
+                    json_body={
+                        "chat_id": frontend_chat_id,
+                        "message_id": msg_id,
+                        "disable_notification": True,
+                    },
+                )
+            except Exception:
+                pass
+            return msg_id
+        except Exception:
+            return None
+
+    async def edit_frontend_audio(
+        self,
+        frontend_chat_id: int,
+        message_id: int,
+        file_id: str,
+    ) -> None:
+        """Swap an existing Frontend audio message in place via editMessageMedia (no 48h window limit)."""
+        try:
+            await self._call(
+                "editMessageMedia",
+                json_body={
+                    "chat_id": frontend_chat_id,
+                    "message_id": message_id,
+                    "media": {"type": "audio", "media": file_id, "caption": ""},
+                },
+                limiter=self.frontend_limiter,
+                cost=1,
+            )
+        except RuntimeError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            raise
+
     async def delete_messages_batched(
         self, chat_id: int, message_ids: list[int], *, ignore_errors: bool = False
     ) -> None:
@@ -356,25 +424,42 @@ class TelegramMediaClient:
                     continue
                 raise
 
-    async def create_forum_topic(self, chat_id: int, name: str) -> int:
+    async def create_forum_topic(
+        self,
+        chat_id: int,
+        name: str,
+        *,
+        icon_color: int | None = None,
+        icon_custom_emoji_id: str | None = None,
+    ) -> int:
+        del icon_custom_emoji_id  # Emoji-free UI policy: color-only forum topics
+        body: dict[str, Any] = {"chat_id": chat_id, "name": name[:128]}
+        if icon_color is not None:
+            body["icon_color"] = icon_color
         res = await self._call(
             "createForumTopic",
-            json_body={"chat_id": chat_id, "name": name[:128]},
+            json_body=body,
             limiter=self.frontend_limiter,
             cost=1,
         )
         return int(res["message_thread_id"])
 
-    async def edit_forum_topic(self, chat_id: int, thread_id: int, name: str) -> None:
+    async def edit_forum_topic(
+        self,
+        chat_id: int,
+        thread_id: int,
+        name: str,
+        *,
+        icon_custom_emoji_id: str | None = None,
+    ) -> None:
+        del icon_custom_emoji_id  # Emoji-free UI policy: color-only forum topics
+        body: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_thread_id": thread_id,
+            "name": name[:128],
+        }
         try:
-            await self._call(
-                "editForumTopic",
-                json_body={
-                    "chat_id": chat_id,
-                    "message_thread_id": thread_id,
-                    "name": name[:128],
-                },
-            )
+            await self._call("editForumTopic", json_body=body)
         except RuntimeError as exc:
             if "TOPIC_NOT_MODIFIED" in str(exc):
                 return

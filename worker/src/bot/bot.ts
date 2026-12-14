@@ -1,7 +1,7 @@
 import { Bot } from "grammy";
 import type { BotFullInfo } from "grammy/types";
 import { Env } from "../types";
-import { consumeUiState, getUiState } from "../db/queries";
+import { consumeUiState, getGroupConfig, getUiState } from "../db/queries";
 import { logError } from "../utils/log";
 import { ackSilent } from "./ui";
 import {
@@ -16,6 +16,7 @@ import {
   renderFiltersMenu,
 } from "./commands/filters";
 import {
+  consumeEditDescriptionPrompt,
   consumeRenamePlaylistPrompt,
   handlePlaylistsCallback,
   renderPlaylistsMenu,
@@ -28,6 +29,12 @@ import {
 import { handleStatusCallback, renderStatusMenu } from "./commands/status";
 import { handleFindCallback, startFindCommand } from "./commands/find";
 import {
+  handleRandomCallback,
+  handleTrackReactionUpdate,
+  startRandomCommand,
+} from "./commands/random";
+import {
+  handleBackendFileReply,
   handleDeadLetterReply,
   handleDocumentUpload,
   handleJobAndConfirmCallback,
@@ -35,7 +42,7 @@ import {
 } from "./ingest";
 
 export interface PromptState {
-  kind: "add_filter" | "rename_playlist" | "add_pubkey";
+  kind: "add_filter" | "rename_playlist" | "edit_description" | "add_pubkey";
   playlistId?: number;
   returnPage?: number;
   chatId?: number;
@@ -53,6 +60,37 @@ export function createBot(env: Env): Bot {
 
   const bot = new Bot(env.BOT_TOKEN, botInfo ? { botInfo } : undefined);
   const ownerId = Number(env.OWNER_ID);
+
+  // Keep Frontend showcase spotless: silently remove own pin bubbles + member join/leave service messages
+  bot.use(async (ctx, next) => {
+    const msg = ctx.message;
+    if (msg && ctx.chat && ctx.chat.type !== "private") {
+      const isOwnPin = Boolean(msg.pinned_message && ctx.from?.id === ctx.me.id);
+      const isMemberService = Boolean(
+        (msg.new_chat_members && msg.new_chat_members.length > 0) || msg.left_chat_member
+      );
+      if (isOwnPin || isMemberService) {
+        const cfg = await getGroupConfig(env.DB);
+        if (cfg.frontendChatId !== null && ctx.chat.id === cfg.frontendChatId) {
+          await ctx.deleteMessage().catch(() => {});
+          return;
+        }
+      }
+    }
+    await next();
+  });
+
+  // Record native Telegram reactions on Frontend/Backend tracks from both owner and Frontend guests (0 writes on non-tracks)
+  bot.use(async (ctx, next) => {
+    if (ctx.update.message_reaction) {
+      await handleTrackReactionUpdate(ctx, env);
+      return;
+    }
+    if (ctx.update.message_reaction_count) {
+      return;
+    }
+    await next();
+  });
 
   // Strict owner-only gate across all updates
   bot.use(async (ctx, next) => {
@@ -119,12 +157,22 @@ export function createBot(env: Env): Bot {
     await startFindCommand(ctx, bot, env, ctx.match ?? "");
   });
 
-  // Document intake & auto-relocation to #ingest
+  bot.command("random", async (ctx) => {
+    await startRandomCommand(ctx, bot, env, ctx.match ?? "");
+  });
+
+  // Audio reply in #backend for track replacement
+  bot.on("message:audio", async (ctx) => {
+    await handleBackendFileReply(ctx, bot, env);
+  });
+
+  // Document intake & auto-relocation to #ingest (or #backend file reply replacement)
   bot.on("message:document", async (ctx) => {
+    if (await handleBackendFileReply(ctx, bot, env)) return;
     await handleDocumentUpload(ctx, bot, env);
   });
 
-  // Text prompts (DM) & #dead-letter URL replies
+  // Text prompts (DM) & #dead-letter / #backend URL replies
   bot.on("message:text", async (ctx) => {
     if (ctx.message.text.startsWith("/")) return;
 
@@ -140,6 +188,16 @@ export function createBot(env: Env): Bot {
       await consumeAddFilterPrompt(ctx, bot, env, ctx.message.text, prompt);
     } else if (prompt.kind === "rename_playlist" && prompt.playlistId) {
       await consumeRenamePlaylistPrompt(
+        ctx,
+        bot,
+        env,
+        prompt.playlistId,
+        prompt.returnPage ?? 1,
+        ctx.message.text,
+        prompt
+      );
+    } else if (prompt.kind === "edit_description" && prompt.playlistId) {
+      await consumeEditDescriptionPrompt(
         ctx,
         bot,
         env,
@@ -176,6 +234,7 @@ export function createBot(env: Env): Bot {
     if (ns === "srv") return handleServerCallback(ctx, env, parts);
     if (ns === "st") return handleStatusCallback(ctx, env);
     if (ns === "fn") return handleFindCallback(ctx, env, parts);
+    if (ns === "rnd") return handleRandomCallback(ctx, env, parts);
     if (ns === "pk") return handlePickerCallback(ctx, env, parts);
     if (ns === "job" || ns === "cfm" || ns === "dl") {
       return handleJobAndConfirmCallback(ctx, bot, env, parts);
@@ -196,16 +255,23 @@ export async function registerBotMetadata(env: Env, webhookUrl: string): Promise
   await bot.api.setWebhook(webhookUrl, {
     secret_token: env.TG_WEBHOOK_SECRET,
     drop_pending_updates: false,
+    allowed_updates: [
+      "message",
+      "callback_query",
+      "message_reaction",
+      "message_reaction_count",
+    ],
   });
   await bot.api.setMyCommands(
     [
       { command: "config", description: "Link and verify Frontend & Backend groups" },
-      { command: "settings", description: "Sync policies, safety fuse, and guards" },
+      { command: "settings", description: "Sync policies, safety fuse, and metadata" },
       { command: "filters", description: "Manage Exportify ignore filters" },
-      { command: "playlists", description: "Manage topics, sizes, and rebuilds" },
+      { command: "playlists", description: "Manage topics, headers, and rebuilds" },
       { command: "server", description: "Local node controls and public keys" },
-      { command: "status", description: "System and library overview" },
+      { command: "status", description: "System, library, and D1 quota overview" },
       { command: "find", description: "Search indexed Backend tracks" },
+      { command: "random", description: "Pull a reaction-weighted track" },
     ],
     { scope: { type: "all_private_chats" } }
   );

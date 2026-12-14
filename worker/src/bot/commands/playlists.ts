@@ -1,15 +1,23 @@
 import { Bot, Context, InlineKeyboard } from "grammy";
 import { Env } from "../../types";
+import { randomHex } from "../../auth/ed25519";
 import {
   createJob,
   deleteUiState,
   getGroupConfig,
   getPlaylistById,
   listPlaylists,
+  nowSec,
   parsePositiveInt,
   saveUiState,
 } from "../../db/queries";
+import { formatResetCountdown, getQuotaStatus } from "../../db/quota";
 import type { PromptState } from "../bot";
+import {
+  formatLiveRelativeTime,
+  upsertFrontendLobbyCard,
+  upsertPlaylistHeaderCard,
+} from "../headers";
 import {
   ackAlert,
   ackSilent,
@@ -17,8 +25,6 @@ import {
   appendPaginationRow,
   esc,
   formatBytes,
-  formatTimestamp,
-  resolveTzOffsetMinutes,
   menuHeader,
   renderOrEdit,
   truncateLabel,
@@ -98,24 +104,28 @@ export async function renderPlaylistDetail(
       ? `${(p.total_size_bytes / p.track_count / (1024 * 1024)).toFixed(1)} MB`
       : "0 MB";
 
+  const descText = (p.description ?? "").trim();
   const html = [
     ...menuHeader(
       ["Melora Playlists", p.display_name],
       `<code>${esc(p.slug)}</code> · <i>${p.status === "archived" ? "Archived" : "Active"}</i>`
     ),
+    `<b>Description</b> · ${descText ? `<i>${esc(descText)}</i>` : "<code>None</code>"}`,
     `<b>Frontend Topic</b> · <code>${p.frontend_thread_id ? `#${p.frontend_thread_id}` : "Unbound"}</code>`,
     `<b>Tracks</b> · <code>${p.track_count} synced · ${dlCount} dead-letter</code>`,
-    `<b>Total Size</b> · <code>${formatBytes(p.total_size_bytes)}</code>`,
-    `<b>Average Size</b> · <code>${avgMb}</code>`,
-    `<b>Last Synced</b> · <code>${formatTimestamp(p.last_synced_at, resolveTzOffsetMinutes(env.TZ_OFFSET_MINUTES))}</code>`,
+    `<b>Total Size</b> · <code>${formatBytes(p.total_size_bytes)}</code> · <b>Avg</b> · <code>${avgMb}</code>`,
+    `<b>Last Synced</b> · ${formatLiveRelativeTime(p.last_synced_at)}`,
   ].join("\n");
 
   const kb = new InlineKeyboard()
     .text("Rename", `pl:ren:${p.id}:${returnPage}`)
+    .text("Edit Description", `pl:desc:${p.id}:${returnPage}`)
+    .row()
     .text(
       p.status === "archived" ? "Reopen Topic" : "Archive Topic",
       `pl:arc:${p.id}:${returnPage}`
     )
+    .text(p.header_msg_id ? "Refresh Header" : "Pin Header", `pl:hdr:${p.id}:${returnPage}`)
     .row()
     .text("Soft Rebuild", `pl:sr:${p.id}:${returnPage}`)
     .text("Hard Rebuild", `pl:hr:${p.id}:${returnPage}`)
@@ -191,13 +201,13 @@ export async function handlePlaylistsCallback(
         ["Melora Playlists", p.display_name, isHard ? "Hard Rebuild" : "Soft Rebuild"],
         isHard
           ? "<i>Invalidates cached Backend tracks for this playlist, re-downloads fresh M4A + artwork on your local node, and rotates the Frontend topic into clean 10-track bundles.</i>"
-          : "<i>Rotates the Frontend topic and rebuilds all tracks in exact CSV order as clean 10-track bundles using cached Backend file_ids. Zero re-downloads.</i>"
+          : "<i>Rotates the Frontend topic directly in the cloud (Cloudflare Workflows) in exact CSV order using cached Backend file_ids. No laptop needed.</i>"
       ),
       `<b>Scope</b> · <code>${p.track_count} tracks · ~${Math.max(1, Math.ceil(p.track_count / 20))} min</code>`,
     ].join("\n");
     const kb = new InlineKeyboard()
       .text(
-        isHard ? "Queue Hard Rebuild" : "Queue Soft Rebuild",
+        isHard ? "Queue Hard Rebuild" : "Start Cloud Soft Rebuild",
         `pl:${action}c:${p.id}:${returnPage}`
       )
       .row()
@@ -220,17 +230,47 @@ export async function handlePlaylistsCallback(
       .bind(p.slug)
       .first<{ id: number }>();
     if (existingJob) {
-      await ackToast(ctx, `Rebuild #${existingJob.id} already queued`);
+      await ackToast(ctx, `Rebuild #${existingJob.id} already active`);
       await renderPlaylistDetail(ctx, env, p.id, returnPage);
       return;
     }
 
+    const canRunCloud = jobType === "soft_rebuild" && Boolean(env.SOFT_REBUILD_WORKFLOW);
+    if (canRunCloud) {
+      const quota = await getQuotaStatus(env.DB);
+      if (quota.level === "red") {
+        await ackAlert(
+          ctx,
+          `D1 Free-Tier quota is >=90%. Cloud Soft Rebuild paused until 00:00 UTC (${formatResetCountdown(quota.resetsInSec)}).`
+        );
+        return;
+      }
+      // Enforce dual-plane Frontend lock: prevent simultaneous Cloud Workflow + local node publishing
+      const activeJob = await env.DB.prepare(
+        "SELECT id FROM jobs WHERE status IN ('leased','running','paused') AND (lease_expires IS NULL OR lease_expires > ?) LIMIT 1"
+      )
+        .bind(nowSec())
+        .first<{ id: number }>();
+      if (activeJob) {
+        await ackAlert(
+          ctx,
+          `Job #${activeJob.id} is currently active. Wait for it to finish before starting a Cloud Soft Rebuild.`
+        );
+        return;
+      }
+    }
+
     let ingestMsgId: number | null = null;
     if (cfg.topicIngest) {
-      const card = [
-        `<b>${action === "hrc" ? "Hard Rebuild" : "Soft Rebuild"} Queued · ${esc(p.display_name)}</b>`,
-        `<code>${p.track_count} tracks</code> · <i>Waiting for local media node.</i>`,
-      ].join("\n");
+      const card = canRunCloud
+        ? [
+            `<b>Cloud Soft Rebuild Starting · ${esc(p.display_name)}</b>`,
+            `<code>${p.track_count} tracks</code> · <i>Running on Cloudflare Workflows (no laptop needed).</i>`,
+          ].join("\n")
+        : [
+            `<b>${action === "hrc" ? "Hard Rebuild" : "Soft Rebuild"} Queued · ${esc(p.display_name)}</b>`,
+            `<code>${p.track_count} tracks</code> · <i>Waiting for local media node.</i>`,
+          ].join("\n");
       const sent = await bot.api
         .sendMessage(cfg.backendChatId, card, {
           message_thread_id: cfg.topicIngest,
@@ -240,27 +280,119 @@ export async function handlePlaylistsCallback(
       ingestMsgId = sent?.message_id ?? null;
     }
 
+    const payload: Record<string, unknown> = {
+      playlist_id: p.id,
+      playlist_slug: p.slug,
+      display_name: p.display_name,
+      executor: canRunCloud ? "worker" : "node",
+    };
+
     const jobId = await createJob(
       env.DB,
       jobType,
-      "queued",
-      {
-        playlist_id: p.id,
-        playlist_slug: p.slug,
-        display_name: p.display_name,
-      },
+      canRunCloud ? "running" : "queued",
+      payload,
       null,
       ingestMsgId
     );
+
+    let cloudStarted = false;
+    if (canRunCloud && env.SOFT_REBUILD_WORKFLOW) {
+      try {
+        await env.DB.prepare("UPDATE jobs SET lease_expires = ? WHERE id = ?")
+          .bind(nowSec() + 300, jobId)
+          .run();
+        await env.SOFT_REBUILD_WORKFLOW.create({
+          id: `soft-${jobId}-${randomHex(4)}`,
+          params: {
+            jobId,
+            playlistSlug: p.slug,
+            displayName: p.display_name,
+            ingestMsgId,
+          },
+        });
+        cloudStarted = true;
+      } catch {
+        // Fallback cleanly to local node queue if Workflows runtime is unavailable locally
+        payload.executor = "node";
+        await env.DB.prepare(
+          "UPDATE jobs SET status = 'queued', lease_expires = NULL, payload_json = ? WHERE id = ?"
+        )
+          .bind(JSON.stringify(payload), jobId)
+          .run();
+      }
+    }
+
     if (ingestMsgId) {
       await bot.api
         .editMessageReplyMarkup(cfg.backendChatId, ingestMsgId, {
-          reply_markup: new InlineKeyboard().text("Cancel Job", `job:cx:${jobId}`),
+          reply_markup: new InlineKeyboard().text(
+            cloudStarted ? "Abort Run" : "Cancel Job",
+            cloudStarted ? `job:abort:${jobId}` : `job:cx:${jobId}`
+          ),
         })
-        .catch(() => { });
+        .catch(() => {});
     }
 
-    await ackToast(ctx, `${action === "hrc" ? "Hard" : "Soft"} rebuild #${jobId} queued`);
+    await ackToast(
+      ctx,
+      cloudStarted
+        ? `Cloud soft rebuild #${jobId} started`
+        : `${action === "hrc" ? "Hard" : "Soft"} rebuild #${jobId} queued`
+    );
+    await renderPlaylistDetail(ctx, env, p.id, returnPage);
+    return;
+  }
+
+  if (action === "desc") {
+    await saveUiState(
+      env.DB,
+      `prompt_${env.OWNER_ID}`,
+      "prompt",
+      {
+        kind: "edit_description",
+        playlistId: p.id,
+        returnPage,
+        chatId: ctx.chat?.id,
+        msgId: ctx.callbackQuery?.message?.message_id,
+      } satisfies PromptState,
+      600
+    );
+    await ackSilent(ctx);
+    const html = menuHeader(
+      ["Melora Playlists", p.display_name, "Description"],
+      "<i>Send the short subtitle for this playlist's pinned Frontend card (up to 180 chars), or tap Clear to leave it empty.</i>",
+      false
+    ).join("\n");
+    const kb = new InlineKeyboard();
+    if ((p.description ?? "").trim()) {
+      kb.text("Clear Description", `pl:descc:${p.id}:${returnPage}`).row();
+    }
+    kb.text("Cancel", `pl:v:${p.id}:${returnPage}`);
+    await renderOrEdit(ctx, html, kb);
+    return;
+  }
+
+  if (action === "descc") {
+    await deleteUiState(env.DB, `prompt_${env.OWNER_ID}`);
+    await env.DB.prepare("UPDATE playlists SET description = NULL WHERE id = ?").bind(p.id).run();
+    if (p.header_msg_id) {
+      await upsertPlaylistHeaderCard(bot, env, p.slug).catch(() => {});
+    }
+    await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
+    await ackToast(ctx, "Description cleared");
+    await renderPlaylistDetail(ctx, env, p.id, returnPage);
+    return;
+  }
+
+  if (action === "hdr") {
+    const headerId = await upsertPlaylistHeaderCard(bot, env, p.slug, {
+      allowCreateOnExisting: true,
+    });
+    await ackToast(
+      ctx,
+      headerId ? "Pinned header updated" : "Could not update header (check Pin Messages right)"
+    );
     await renderPlaylistDetail(ctx, env, p.id, returnPage);
     return;
   }
@@ -270,14 +402,18 @@ export async function handlePlaylistsCallback(
     const nextStatus = p.status === "archived" ? "active" : "archived";
     if (cfg.frontendChatId && p.frontend_thread_id) {
       if (nextStatus === "archived") {
-        await bot.api.closeForumTopic(cfg.frontendChatId, p.frontend_thread_id).catch(() => { });
+        await bot.api.closeForumTopic(cfg.frontendChatId, p.frontend_thread_id).catch(() => {});
       } else {
-        await bot.api.reopenForumTopic(cfg.frontendChatId, p.frontend_thread_id).catch(() => { });
+        await bot.api.reopenForumTopic(cfg.frontendChatId, p.frontend_thread_id).catch(() => {});
       }
     }
     await env.DB.prepare("UPDATE playlists SET status = ? WHERE id = ?")
       .bind(nextStatus, p.id)
       .run();
+    if (p.header_msg_id) {
+      await upsertPlaylistHeaderCard(bot, env, p.slug).catch(() => {});
+    }
+    await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
     await ackToast(ctx, nextStatus === "archived" ? "Topic archived" : "Topic reopened");
     await renderPlaylistDetail(ctx, env, p.id, returnPage);
     return;
@@ -305,6 +441,7 @@ export async function handlePlaylistsCallback(
         "UPDATE dead_letter SET status = 'ignored' WHERE playlist_slug = ? AND status = 'open'"
       ).bind(p.slug),
     ]);
+    await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
     await ackToast(ctx, "Playlist detached");
     await renderPlaylistsMenu(ctx, env, returnPage);
   }
@@ -321,7 +458,7 @@ export async function consumeRenamePlaylistPrompt(
 ): Promise<void> {
   await deleteUiState(env.DB, `prompt_${env.OWNER_ID}`);
   if (prompt?.chatId && prompt?.msgId) {
-    await bot.api.editMessageReplyMarkup(prompt.chatId, prompt.msgId).catch(() => { });
+    await bot.api.editMessageReplyMarkup(prompt.chatId, prompt.msgId).catch(() => {});
   }
   const name = rawName.trim().slice(0, 128);
   const p = await getPlaylistById(env.DB, playlistId);
@@ -333,10 +470,43 @@ export async function consumeRenamePlaylistPrompt(
   if (cfg.frontendChatId && p.frontend_thread_id) {
     await bot.api
       .editForumTopic(cfg.frontendChatId, p.frontend_thread_id, { name })
-      .catch(() => { });
+      .catch(() => {});
   }
   await env.DB.prepare("UPDATE playlists SET display_name = ? WHERE id = ?")
     .bind(name, p.id)
     .run();
+  if (p.header_msg_id) {
+    await upsertPlaylistHeaderCard(bot, env, p.slug).catch(() => {});
+  }
+  await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
+  await renderPlaylistDetail(ctx, env, p.id, returnPage);
+}
+
+export async function consumeEditDescriptionPrompt(
+  ctx: Context,
+  bot: Bot,
+  env: Env,
+  playlistId: number,
+  returnPage: number,
+  rawDesc: string,
+  prompt?: PromptState
+): Promise<void> {
+  await deleteUiState(env.DB, `prompt_${env.OWNER_ID}`);
+  if (prompt?.chatId && prompt?.msgId) {
+    await bot.api.editMessageReplyMarkup(prompt.chatId, prompt.msgId).catch(() => {});
+  }
+  const p = await getPlaylistById(env.DB, playlistId);
+  if (!p) {
+    await ctx.reply("<i>Description update cancelled.</i>", { parse_mode: "HTML" });
+    return;
+  }
+  const desc = rawDesc.trim().replace(/[\r\n]+/g, " ").slice(0, 180);
+  await env.DB.prepare("UPDATE playlists SET description = ? WHERE id = ?")
+    .bind(desc || null, p.id)
+    .run();
+  if (p.header_msg_id) {
+    await upsertPlaylistHeaderCard(bot, env, p.slug).catch(() => {});
+  }
+  await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
   await renderPlaylistDetail(ctx, env, p.id, returnPage);
 }

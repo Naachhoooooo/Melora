@@ -1,4 +1,4 @@
-"""Modal dialogs for pairing setup, node configuration, and public key export."""
+"""Modal dialogs for pairing setup, node configuration, public key export, and release updates."""
 
 from __future__ import annotations
 
@@ -15,9 +15,11 @@ from ..config import (
     MIN_PREFETCH_DEPTH,
     VALID_LIBRARY_LAYOUTS,
     NodeConfig,
+    _normalize_github_repo,
     _validate_worker_url,
 )
-from ..engine.media import detect_js_runtimes
+from ..engine.media import detect_js_runtimes, validate_cookies_file
+from ..updater import ApplyResult, UpdateInfo, is_frozen_binary
 from .bridge import NodeController
 from .theme import COLORS
 
@@ -128,7 +130,7 @@ class SetupDialog(tk.Toplevel):
         ).grid(row=0, column=0, columnspan=2, sticky="w")
         ttk.Label(
             reg_card,
-            text="In Telegram DM, open /server → Manage Public Keys → Register Public Key, then paste:",
+            text="In Telegram DM, open /server -> Manage Public Keys -> Register Public Key, then paste:",
             style="SurfaceMuted.TLabel",
             wraplength=500,
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 8))
@@ -252,8 +254,13 @@ class SettingsDialog(tk.Toplevel):
         self.var_lib_dir = tk.StringVar(value=cfg.local_library_dir or "")
         self.var_mirror = tk.BooleanVar(value=cfg.mirror_local_library)
         self.var_layout = tk.StringVar(value=cfg.local_library_layout)
+        self.var_auto_upgrade = tk.BooleanVar(value=cfg.auto_upgrade_local_lossless)
+        self.var_sync_pl = tk.BooleanVar(value=cfg.sync_local_playlists)
+        self.var_m3u8 = tk.BooleanVar(value=cfg.write_m3u8)
         self.var_mb = tk.BooleanVar(value=cfg.enable_musicbrainz_enrichment)
         self.var_prefetch = tk.IntVar(value=cfg.prefetch_depth)
+        self.var_github_repo = tk.StringVar(value=cfg.github_repo)
+        self.var_auto_update = tk.BooleanVar(value=cfg.auto_check_updates)
 
         outer = ttk.Frame(self, style="App.TFrame", padding=18)
         outer.pack(fill="both", expand=True)
@@ -370,12 +377,37 @@ class SettingsDialog(tk.Toplevel):
             style="Surface.TCheckbutton",
         ).pack(side="left")
 
-        # Row 7: Prefetch Depth
-        ttk.Label(card, text="Lookahead Prefetch", style="FieldKey.TLabel").grid(
+        # Row 7: Local Library Sync & Auto-Upgrade options
+        ttk.Label(card, text="Library Sync", style="FieldKey.TLabel").grid(
             row=7, column=0, sticky="w", pady=4, padx=(0, 12)
         )
+        lib_opts = ttk.Frame(card, style="Surface.TFrame")
+        lib_opts.grid(row=7, column=1, sticky="w", pady=4)
+        ttk.Checkbutton(
+            lib_opts,
+            text="Auto-upgrade from lossless/HQ local files",
+            variable=self.var_auto_upgrade,
+            style="Surface.TCheckbutton",
+        ).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(
+            lib_opts,
+            text="Sync folders",
+            variable=self.var_sync_pl,
+            style="Surface.TCheckbutton",
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            lib_opts,
+            text=".m3u8",
+            variable=self.var_m3u8,
+            style="Surface.TCheckbutton",
+        ).pack(side="left")
+
+        # Row 8: Prefetch Depth
+        ttk.Label(card, text="Lookahead Prefetch", style="FieldKey.TLabel").grid(
+            row=8, column=0, sticky="w", pady=4, padx=(0, 12)
+        )
         pf_row = ttk.Frame(card, style="Surface.TFrame")
-        pf_row.grid(row=7, column=1, sticky="w", pady=4)
+        pf_row.grid(row=8, column=1, sticky="w", pady=4)
         ttk.Spinbox(
             pf_row,
             from_=MIN_PREFETCH_DEPTH,
@@ -385,28 +417,45 @@ class SettingsDialog(tk.Toplevel):
         ).pack(side="left", padx=(0, 10))
         ttk.Label(
             pf_row,
-            text="Concurrent tracks prepared ahead (1–4, default 2)",
+            text="Concurrent tracks prepared ahead (1-4, default 2)",
             style="SurfaceMuted.TLabel",
         ).pack(side="left")
 
-        # Row 8: MusicBrainz
+        # Row 9: MusicBrainz
         ttk.Label(card, text="Metadata Enrichment", style="FieldKey.TLabel").grid(
-            row=8, column=0, sticky="w", pady=4, padx=(0, 12)
+            row=9, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         ttk.Checkbutton(
             card,
             text="Enable Tier 2.5 MusicBrainz ISRC alias fallback",
             variable=self.var_mb,
             style="Surface.TCheckbutton",
-        ).grid(row=8, column=1, sticky="w", pady=4)
+        ).grid(row=9, column=1, sticky="w", pady=4)
 
-        # Row 9: Diagnostics
+        # Row 10: GitHub Auto-Updater Repository
+        ttk.Label(card, text="Updates Repo", style="FieldKey.TLabel").grid(
+            row=10, column=0, sticky="w", pady=4, padx=(0, 12)
+        )
+        upd_row = ttk.Frame(card, style="Surface.TFrame")
+        upd_row.grid(row=10, column=1, sticky="ew", pady=4)
+        upd_row.columnconfigure(0, weight=1)
+        ttk.Entry(upd_row, textvariable=self.var_github_repo).grid(
+            row=0, column=0, sticky="ew", padx=(0, 10)
+        )
+        ttk.Checkbutton(
+            upd_row,
+            text="Check on startup",
+            variable=self.var_auto_update,
+            style="Surface.TCheckbutton",
+        ).grid(row=0, column=1)
+
+        # Row 11: Diagnostics
         runtimes = ", ".join(detect_js_runtimes().keys()) or "none (install deno or node)"
         ttk.Label(card, text="JS Runtime", style="FieldKey.TLabel").grid(
-            row=9, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
+            row=11, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
         )
         ttk.Label(card, text=runtimes, style="MonoVal.TLabel").grid(
-            row=9, column=1, sticky="w", pady=(8, 2)
+            row=11, column=1, sticky="w", pady=(8, 2)
         )
 
         actions = ttk.Frame(outer, style="App.TFrame")
@@ -418,7 +467,7 @@ class SettingsDialog(tk.Toplevel):
             actions, text="Cancel", style="Secondary.TButton", command=self.destroy
         ).pack(side="right")
 
-        _center_dialog(self, parent, 620, 465)
+        _center_dialog(self, parent, 660, 560)
 
     def _test_url(self) -> None:
         self.btn_test.configure(state="disabled")
@@ -445,6 +494,9 @@ class SettingsDialog(tk.Toplevel):
         if picked:
             self.var_cookies_file.set(picked)
             self.var_cookies_browser.set("None")
+            ok, msg = validate_cookies_file(picked)
+            self.var_health.set(f"Cookies: {msg}")
+            self.lbl_health.configure(foreground=COLORS["ok"] if ok else COLORS["warn"])
 
     def _browse_library(self) -> None:
         picked = filedialog.askdirectory(
@@ -481,6 +533,18 @@ class SettingsDialog(tk.Toplevel):
         lib_dir_raw = self.var_lib_dir.get().strip()
         lib_dir = str(Path(lib_dir_raw).expanduser()) if lib_dir_raw else None
 
+        raw_repo = self.var_github_repo.get().strip()
+        github_repo = ""
+        if raw_repo:
+            github_repo = _normalize_github_repo(raw_repo)
+            if not github_repo:
+                messagebox.showerror(
+                    "Invalid GitHub Repository",
+                    "Enter a valid GitHub repository in 'owner/repo' format (or leave blank).",
+                    parent=self,
+                )
+                return
+
         try:
             depth = int(self.var_prefetch.get())
         except (ValueError, tk.TclError):
@@ -497,6 +561,11 @@ class SettingsDialog(tk.Toplevel):
             local_library_layout=self.var_layout.get().strip().lower(),
             enable_musicbrainz_enrichment=bool(self.var_mb.get()),
             prefetch_depth=depth,
+            auto_upgrade_local_lossless=bool(self.var_auto_upgrade.get()),
+            sync_local_playlists=bool(self.var_sync_pl.get()),
+            write_m3u8=bool(self.var_m3u8.get()),
+            github_repo=github_repo,
+            auto_check_updates=bool(self.var_auto_update.get()),
         )
         updated.save()
         self._on_saved(updated)
@@ -527,7 +596,7 @@ class PublicKeyDialog(tk.Toplevel):
         ttk.Label(
             outer,
             text=(
-                "Open Telegram DM → /server → Manage Public Keys → Register Public Key, "
+                "Open Telegram DM -> /server -> Manage Public Keys -> Register Public Key, "
                 "and paste the line below:"
             ),
             style="Muted.TLabel",
@@ -565,3 +634,182 @@ class PublicKeyDialog(tk.Toplevel):
         self.clipboard_append(self._reg_str)
         self.btn_copy.configure(text="Copied")
         self.after(1500, lambda: self.winfo_exists() and self.btn_copy.configure(text="Copy"))
+
+
+class UpdateDialog(tk.Toplevel):
+    """Prompt before downloading, verifying SHA-256, and installing a newer GitHub Release."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        info: UpdateInfo,
+        controller: NodeController,
+        fonts: dict[str, tuple],
+        *,
+        on_relaunch: Callable[[], None],
+    ) -> None:
+        super().__init__(parent)
+        self.title(f"Update Available · v{info.latest_version}")
+        self.configure(background=COLORS["bg"])
+        self.transient(parent)
+        self.grab_set()
+        self.resizable(False, False)
+
+        self._info = info
+        self._controller = controller
+        self._on_relaunch = on_relaunch
+        self._installing = False
+
+        outer = ttk.Frame(self, style="App.TFrame", padding=18)
+        outer.pack(fill="both", expand=True)
+
+        ttk.Label(
+            outer,
+            text=f"Melora Node v{info.latest_version} Available",
+            font=fonts["heading"],
+            background=COLORS["bg"],
+            foreground=COLORS["ink"],
+        ).pack(anchor="w")
+
+        asset_desc = (
+            f"{info.asset_name} ({info.asset_size / (1024 * 1024):.1f} MB)"
+            if info.asset_name and info.asset_size > 0
+            else (info.asset_name or "Source release only")
+        )
+        ttk.Label(
+            outer,
+            text=f"Current: v{info.current_version}  ·  Latest: v{info.latest_version}  ·  Asset: {asset_desc}",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(3, 10))
+
+        notes_card = ttk.Frame(outer, style="Card.TFrame", padding=10)
+        notes_card.pack(fill="both", expand=True)
+        notes_card.columnconfigure(0, weight=1)
+        notes_card.rowconfigure(0, weight=1)
+
+        notes_text = tk.Text(
+            notes_card,
+            height=9,
+            wrap="word",
+            font=fonts["mono"],
+            background=COLORS["surface"],
+            foreground=COLORS["ink"],
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        notes_text.insert(
+            "1.0",
+            info.release_notes or f"Release {info.tag_name} published at {info.html_url}",
+        )
+        notes_text.configure(state="disabled")
+        notes_text.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(notes_card, orient="vertical", command=notes_text.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        notes_text.configure(yscrollcommand=scroll.set)
+
+        self.var_status = tk.StringVar(
+            value=(
+                "Downloads are strictly verified against SHA256SUMS.txt before installation."
+                if is_frozen_binary()
+                else "Running from Python source install. Run `git pull && pip install -e ./node` to upgrade."
+            )
+        )
+        self.lbl_status = ttk.Label(
+            outer,
+            textvariable=self.var_status,
+            style="Muted.TLabel",
+            wraplength=540,
+        )
+        self.lbl_status.pack(anchor="w", pady=(10, 4))
+
+        self.pb = ttk.Progressbar(
+            outer,
+            orient="horizontal",
+            mode="determinate",
+            maximum=100,
+            style="Melora.Horizontal.TProgressbar",
+        )
+        self.pb.pack(fill="x", pady=(0, 12))
+
+        actions = ttk.Frame(outer, style="App.TFrame")
+        actions.pack(fill="x")
+
+        if is_frozen_binary() and info.asset_url and info.checksums_url:
+            self.btn_install = ttk.Button(
+                actions,
+                text=f"Install v{info.latest_version}",
+                style="Primary.TButton",
+                command=self._start_install,
+            )
+            self.btn_install.pack(side="left")
+        else:
+            self.btn_install = ttk.Button(
+                actions,
+                text="Copy Release URL",
+                style="Primary.TButton",
+                command=self._copy_url,
+            )
+            self.btn_install.pack(side="left")
+
+        self.btn_later = ttk.Button(
+            actions,
+            text="Later",
+            style="Secondary.TButton",
+            command=self.destroy,
+        )
+        self.btn_later.pack(side="right")
+
+        _center_dialog(self, parent, 590, 390)
+
+    def _copy_url(self) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(self._info.html_url)
+        self.btn_install.configure(text="URL Copied")
+        self.after(
+            1500,
+            lambda: self.winfo_exists() and self.btn_install.configure(text="Copy Release URL"),
+        )
+
+    def _start_install(self) -> None:
+        if self._installing:
+            return
+        self._installing = True
+        self.btn_install.configure(state="disabled", text="Installing...")
+        self.btn_later.configure(state="disabled")
+        self.var_status.set("Downloading verified release archive...")
+
+        def _on_prog(done: int, total: int) -> None:
+            def _apply() -> None:
+                if not self.winfo_exists():
+                    return
+                if total > 0:
+                    pct = min(100.0, (done / total) * 100.0)
+                    self.pb["value"] = pct
+                    self.var_status.set(
+                        f"Downloading {done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({pct:.0f}%)..."
+                    )
+
+            self.after(0, _apply)
+
+        def _on_done(result: ApplyResult | None, err: str | None) -> None:
+            def _apply() -> None:
+                if not self.winfo_exists():
+                    return
+                self._installing = False
+                if err or result is None:
+                    self.btn_install.configure(state="normal", text=f"Retry v{self._info.latest_version}")
+                    self.btn_later.configure(state="normal")
+                    self.var_status.set(f"Update failed: {err or 'Unknown error'}")
+                    self.lbl_status.configure(foreground=COLORS["error"])
+                    return
+                self.pb["value"] = 100.0
+                self.var_status.set(result.message)
+                self.lbl_status.configure(foreground=COLORS["ok"])
+                if result.relaunch_scheduled:
+                    self.after(800, self._on_relaunch)
+                else:
+                    self.btn_later.configure(state="normal", text="Close")
+
+            self.after(0, _apply)
+
+        self._controller.install_update_async(self._info, _on_prog, _on_done)

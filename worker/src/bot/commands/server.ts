@@ -65,9 +65,12 @@ export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
 
   if ((online || awaitingHb) && active) {
     const modeLabel = active.mode === "watch" ? "Watch Mode" : "Drain Mode";
-    const stateLabel = online
-      ? `● Connected (${modeLabel})`
-      : `◐ Approved · Awaiting Heartbeat (${modeLabel})`;
+    const stateLabel =
+      active.pending_cmd === "SHUTDOWN"
+        ? `◐ Disconnecting (${modeLabel})`
+        : online
+          ? `● Connected (${modeLabel})`
+          : `◐ Approved · Awaiting Heartbeat (${modeLabel})`;
     lines.push(...menuHeader(["Melora Server"]));
     lines.push(`<b>State</b> · <code>${stateLabel}</code>`);
     lines.push(`<b>Host</b> · <code>${esc(active.hostname)} · ${esc(active.ip_address)}</code>`);
@@ -75,8 +78,9 @@ export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
       `<b>Session</b> · <code>Expires in ${formatRemaining(active.expires_at)} · Heartbeat ${formatRelativeAge(active.last_heartbeat)}</code>`
     );
     if (runningJob) {
+      const isCloud = runningJob.payload_json.includes('"executor":"worker"');
       lines.push(
-        `<b>Active Job</b> · <code>Job #${runningJob.id} (${runningJob.type}${runningJob.status === "paused" ? " · paused" : ""})</code>`
+        `<b>Active Job</b> · <code>Job #${runningJob.id} (${runningJob.type}${isCloud ? " · cloud" : ""}${runningJob.status === "paused" ? " · paused" : ""})</code>`
       );
     } else {
       lines.push("<b>Active Job</b> · <code>Idle</code>");
@@ -102,7 +106,7 @@ export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
     lines.push(
       ...menuHeader(
         ["Melora Server"],
-        "<i>Open</i> <code>Melora Node</code> <i>on your machine to connect.</i>"
+        "<i>Run</i> <code>melora-node</code> <i>on your machine to connect.</i>"
       )
     );
     lines.push("<b>State</b> · <code>○ Offline</code>");
@@ -139,7 +143,7 @@ async function renderKeysMenu(ctx: Context, env: Env, page = 1): Promise<void> {
 
   if (slice.length === 0) {
     lines.push(
-      "<i>No keys registered. Run</i> <code>melora-node init</code> <i>or use Setup in the desktop app.</i>"
+      "<i>No keys registered. Run</i> <code>melora-node init</code> <i>to generate one.</i>"
     );
   } else {
     const now = nowSec();
@@ -182,7 +186,9 @@ export async function handleServerCallback(
     await setSetting(env.DB, "queue_paused", next ? "1" : "0");
     const active = await getActiveNodeSession(env.DB);
     if (active) {
-      await env.DB.prepare("UPDATE node_sessions SET pending_cmd = ? WHERE session_id = ?")
+      await env.DB.prepare(
+        "UPDATE node_sessions SET pending_cmd = ? WHERE session_id = ? AND (pending_cmd IS NULL OR pending_cmd NOT IN ('ABORT_JOB','SHUTDOWN'))"
+      )
         .bind(next ? "PAUSE" : "RESUME", active.session_id)
         .run();
     }
@@ -223,7 +229,6 @@ export async function handleServerCallback(
       return;
     }
     const now = nowSec();
-    // Deliver SHUTDOWN on the next heartbeat and clamp session expiry to 60s
     await env.DB.prepare(
       "UPDATE node_sessions SET pending_cmd = 'SHUTDOWN', expires_at = MIN(expires_at, ?) WHERE session_id = ? AND status = 'approved'"
     )
@@ -299,7 +304,7 @@ export async function handleServerCallback(
     const html = [
       ...menuHeader(
         ["Melora Server", "Register Key"],
-        "<i>Paste the line copied from</i> <code>Melora Node</code> <i>(or</i> <code>/cancel</code><i>):</i>",
+        "<i>Paste the line printed by</i> <code>melora-node init</code> <i>(or</i> <code>/cancel</code><i>):</i>",
         false
       ),
       "<code>key_id base64_32byte_pubkey [label]</code>",
@@ -362,7 +367,13 @@ export async function handleServerCallback(
       "UPDATE node_sessions SET status = ? WHERE session_id = ? AND status = 'pending' RETURNING key_id, hostname, ip_address, mode, expires_at"
     )
       .bind(newStatus, sid)
-      .first<{ key_id: string; hostname: string; ip_address: string; mode: string; expires_at: number }>();
+      .first<{
+        key_id: string;
+        hostname: string;
+        ip_address: string;
+        mode: string;
+        expires_at: number;
+      }>();
 
     if (!row) {
       await ackToast(ctx, "Request already resolved");

@@ -25,10 +25,14 @@ All code under `node/` runs on the operator's local machine (Python 3.12+) under
   - Prefer zero-transcode native M4A (`bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio`) with Deno-first / Node.js fallback `js_runtimes`.
   - Resolve actual downloaded file path reliably (checking `requested_downloads` filepath fallback before `prepare_filename`), enforce `MAX_UPLOAD_BYTES = 48 MB`, scale cover art to `320x320` JPEG `<= 195 KB`, and embed MP4 atoms + cover via `mutagen`.
 - **Telegram Uploads (`engine/tg_upload.py`)**:
-  - Keep dual `GroupRateLimiter(max_per_minute=19)` buckets strictly isolated between Frontend and Backend.
+  - Keep dual sliding-window `GroupRateLimiter` buckets strictly isolated between Frontend (`20 / 64.0s`) and Backend (`19 / 60.5s`).
   - On `multipart/form-data` retries (`sendAudio` on 429/5xx), **always rewind or reopen** `audio` and `thumbnail` file streams (`seek(0)`) before each attempt so retries never upload 0-byte files.
   - Keep Frontend bundles strictly `<= 10` items via `sendMediaGroup` (or `sendAudio` for tail of 1) with empty `caption: ""` so Telegram renders clean album-grouped playlists.
-- **Prefix-Match & Topic Rotation (`engine/bundler.py`, `engine/runner.py`)**:
+- **Prefix-Match, Surgical Edits & Topic Rotation (`engine/bundler.py`, `engine/runner.py`)**:
   - Keep unchanged 10-track prefix bundles intact; align rewrites to `(first_diff // 10) * 10`.
-  - Any deletion touching a message `>= 47h` old (`DELETE_WINDOW_SEC = 47 * 3600`) must use Zero-Downtime Topic Rotation (`<Name> (Syncing)` -> publish -> `deleteForumTopic` -> rename).
-  - Honor all D1 `/settings` policies (`removalPolicy`, `massRemovalFuse`, `changelogOutput`, `renameCheck`, `reorderGuard`) consistently across sync, rebuild, and override flows.
+  - When playlist length is unchanged and `<= 10` positions differ, use surgical `editMessageMedia` + `/api/node/playlist/patch-tracks` (bypasses Telegram's 48h delete cutoff).
+  - Any deletion touching a message `>= 47h` old (`DELETE_WINDOW_SEC = 47 * 3600`) must use Zero-Downtime Topic Rotation (`<Name> (Syncing)` -> pin header -> publish -> `deleteForumTopic` -> rename).
+  - Honor all D1 `/settings` policies (`removalPolicy`, `massRemovalFuse`, `changelogOutput`, `renameCheck`, `reorderGuard`, `richMetadata`) consistently across sync, rebuild, and override flows.
+- **Auto-Updater & Direct URL Safety (`updater.py`, `engine/media.py`)**:
+  - Never download or extract release archives without HTTPS GitHub host validation, exact `SHA256SUMS.txt` digest verification (`hmac.compare_digest`), and zip-slip / tar path-traversal confinement.
+  - Validate every direct audio override URL against private/loopback/link-local/reserved IP ranges before fetching and after redirects.

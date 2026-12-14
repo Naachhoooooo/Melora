@@ -74,6 +74,7 @@ async function main() {
       { command: "server", description: "Local node controls and public keys" },
       { command: "status", description: "System and library overview" },
       { command: "find", description: "Search indexed Backend tracks" },
+      { command: "random", description: "Pull a reaction-weighted track" },
     ],
     scope: { type: "all_private_chats" },
   });
@@ -107,7 +108,7 @@ async function main() {
       const updates = await tgCall("getUpdates", {
         offset,
         timeout: 25,
-        allowed_updates: ["message", "callback_query"],
+        allowed_updates: ["message", "callback_query", "message_reaction", "message_reaction_count"],
       });
       for (const upd of updates) {
         const res = await fetch(`${WORKER_URL}/telegram/webhook`, {

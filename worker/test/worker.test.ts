@@ -136,8 +136,10 @@ describe("Melora Worker Production Suite", () => {
       env.DB.prepare("DELETE FROM node_keys"),
       env.DB.prepare("DELETE FROM auth_nonces"),
       env.DB.prepare("DELETE FROM ui_state"),
+      env.DB.prepare("DELETE FROM d1_usage_daily"),
+      env.DB.prepare("DELETE FROM track_reactions"),
       env.DB.prepare(
-        "DELETE FROM settings WHERE key IN ('frontend_chat_id','frontend_title','backend_chat_id','backend_title','topic_backend','topic_ingest','topic_ops_logs','topic_dead_letter')"
+        "DELETE FROM settings WHERE key IN ('frontend_chat_id','frontend_title','backend_chat_id','backend_title','topic_backend','topic_ingest','topic_ops_logs','topic_dead_letter','frontend_lobby_msg_id')"
       ),
     ]);
   });
@@ -642,7 +644,7 @@ describe("Melora Worker Production Suite", () => {
     expect(tg.calls.some((c) => c.url.endsWith("/deleteMessage"))).toBe(true);
     expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes(env.OWNER_ID))).toBe(true);
 
-    // 2. Soft rebuild double-tap must create only 1 job
+    // 2. Rebuild double-tap must create only 1 queued job
     for (const updId of [21, 22]) {
       await exports.default.fetch("https://example.com/telegram/webhook", {
         method: "POST",
@@ -656,7 +658,7 @@ describe("Melora Worker Production Suite", () => {
             id: `cb_${updId}`,
             from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
             chat_instance: "inst",
-            data: "pl:src:1:1",
+            data: "pl:hrc:1:1",
             message: {
               message_id: 600,
               date: now,
@@ -715,7 +717,12 @@ describe("Melora Worker Production Suite", () => {
       body: "{}",
     });
     expect(hbRes.status).toBe(200);
-    expect(await hbRes.json()).toEqual({ ok: true, command: "SHUTDOWN" });
+    expect(await hbRes.json()).toMatchObject({
+      ok: true,
+      command: "SHUTDOWN",
+      quota_level: "green",
+      heartbeat_interval_sec: 20,
+    });
 
     // 4. srv:rk shows confirmation without revoking; srv:rkc performs revocation
     await exports.default.fetch("https://example.com/telegram/webhook", {
@@ -945,10 +952,9 @@ describe("Melora Worker Production Suite", () => {
     expect(ingestDocCalls[0]!.body).toContain('"disable_notification":true');
     expect(dmSendCalls.length).toBe(1);
     expect(dmSendCalls[0]!.body).toContain("<b>Melora Archive</b>");
-    expect(dmSendCalls[0]!.body).toContain("<b>File Name:</b> <code>Spotify_Playlists(1).zip</code>");
-    expect(dmSendCalls[0]!.body).toContain("<b>No of Playlists:</b> <code>3</code>");
-    expect(dmSendCalls[0]!.body).toContain("<b>Pre Excluded:</b> <code>1</code>");
-    expect(dmSendCalls[0]!.body).toContain("<b>Currently Excluded:</b> <code>1</code>");
+    expect(dmSendCalls[0]!.body).toContain("<b>File</b> · <code>Spotify_Playlists(1).zip</code>");
+    expect(dmSendCalls[0]!.body).toContain("<code>3 total · 1 hidden · 2 selected</code>");
+    expect(dmSendCalls[0]!.body).toContain("[x] Alpha Frequency");
     expect(dmSendCalls[0]!.body).not.toContain("Moved to #ingest");
 
     // 2. Upload in Frontend -> moves doc to #ingest, puts picker in #ingest, and notifies DM with File Name & File Size
@@ -983,8 +989,8 @@ describe("Melora Worker Production Suite", () => {
     );
     expect(feDmCalls.length).toBe(1);
     expect(feDmCalls[0]!.body).toContain("<b>Melora Archive › Moved to #ingest</b>");
-    expect(feDmCalls[0]!.body).toContain("<b>File Name:</b> <code>Spotify_Playlists(1).zip</code>");
-    expect(feDmCalls[0]!.body).toContain("<b>File Size:</b> <code>2.34 MB</code>");
+    expect(feDmCalls[0]!.body).toContain("<b>File</b> · <code>Spotify_Playlists(1).zip</code>");
+    expect(feDmCalls[0]!.body).toContain("<b>Size</b> · <code>2.34 MB</code>");
     expect(ingestCalls.length).toBe(1);
     expect(ingestCalls[0]!.body).toContain("<b>Melora Archive</b>");
   });
@@ -1169,7 +1175,7 @@ describe("Melora Worker Production Suite", () => {
       body: compBody,
     });
     expect(compRes.status).toBe(200);
-    const compEdits = tg.calls.filter((c) => c.url.endsWith("/editMessageText") && c.body.includes("Sync Complete"));
+    const compEdits = tg.calls.filter((c) => c.url.endsWith("/editMessageText") && c.body.includes("Complete"));
     expect(compEdits.length).toBe(2);
   });
 
@@ -1399,4 +1405,251 @@ describe("Melora Worker Production Suite", () => {
     expect(dlRow?.dl_msg_id).not.toBeNull();
     expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes("Orphan Song") && c.body.includes(`"message_thread_id":446`))).toBe(true);
   });
+
+  it("enforces 3-tier D1 quota circuit breaker and pauses /api/node/lease at red tier", async () => {
+    mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    const todayUtc = new Date().toISOString().slice(0, 10);
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'qnode', ?)").bind(keyId, pubB64, now),
+      env.DB.prepare("INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_q', ?, 'qnode', '1.2.3.4', 'drain', 'approved', ?, ?)").bind(keyId, now + 3600, now),
+      env.DB.prepare("INSERT INTO jobs (type, status, payload_json, created_at, updated_at) VALUES ('sync_csv', 'queued', '{}', ?, ?)").bind(now, now),
+      env.DB.prepare("INSERT INTO d1_usage_daily (date_utc, rows_read, rows_written, db_size_bytes, updated_at) VALUES (?, 1000, 95000, 100000, ?)").bind(todayUtc, now),
+    ]);
+
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_q");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_q", { headers: pollH })
+    ).json()) as { session_jwt: string };
+
+    const leaseH = await signHeaders(keyId, privateKey, "POST", "/api/node/lease", "{}");
+    const leaseRes = await exports.default.fetch("https://example.com/api/node/lease", {
+      method: "POST",
+      headers: { ...leaseH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(leaseRes.status).toBe(200);
+    const leaseData = (await leaseRes.json()) as { job: unknown; quota_paused?: boolean; resets_in_sec?: number };
+    expect(leaseData.job).toBeNull();
+    expect(leaseData.quota_paused).toBe(true);
+    expect(typeof leaseData.resets_in_sec).toBe("number");
+
+    const hbH = await signHeaders(keyId, privateKey, "POST", "/api/node/heartbeat", "{}");
+    const hbRes = await exports.default.fetch("https://example.com/api/node/heartbeat", {
+      method: "POST",
+      headers: { ...hbH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(hbRes.status).toBe(200);
+    expect(await hbRes.json()).toMatchObject({
+      ok: true,
+      quota_level: "red",
+      heartbeat_interval_sec: 30,
+    });
+  });
+
+  it("supports surgical playlist patch-tracks, track-refs lookup, touch-refs, and /api/node/alert", async () => {
+    const tg = mockTelegramFetch();
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '77', ?)").bind(now),
+      env.DB.prepare("INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'surg', ?)").bind(keyId, pubB64, now),
+      env.DB.prepare("INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_s', ?, 'surg', '1.2.3.4', 'drain', 'approved', ?, ?)").bind(keyId, now + 3600, now),
+      env.DB.prepare("INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'mix.csv', 'Mix', 88, 'active', 2, 2000)"),
+      env.DB.prepare("INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:s0', 'Zero', 'A', 180000, 'BF0', 10, 1000, 'fuzzy', ?)").bind(now),
+      env.DB.prepare("INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:s1', 'One', 'B', 180000, 'BF1', 11, 1000, 'fuzzy', ?)").bind(now),
+      env.DB.prepare("INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('mix.csv', 0, 'spotify:track:s0', 900, 0, ?)").bind(now - 5000),
+      env.DB.prepare("INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('mix.csv', 1, 'spotify:track:s1', 901, 0, ?)").bind(now - 5000),
+    ]);
+
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_s");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_s", { headers: pollH })
+    ).json()) as { session_jwt: string };
+
+    // 1. POST /state/track-refs returns exact playlist slot reference
+    const refsBody = JSON.stringify({ uris: ["spotify:track:s1"] });
+    const refsH = await signHeaders(keyId, privateKey, "POST", "/api/node/state/track-refs", refsBody);
+    const refsRes = await exports.default.fetch("https://example.com/api/node/state/track-refs", {
+      method: "POST",
+      headers: { ...refsH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: refsBody,
+    });
+    expect(refsRes.status).toBe(200);
+    const refsData = (await refsRes.json()) as { refs: { playlist_slug: string; frontend_msg_id: number }[] };
+    expect(refsData.refs).toHaveLength(1);
+    expect(refsData.refs[0]!.frontend_msg_id).toBe(901);
+
+    // 2. /playlist/patch-tracks updates slot 1 in-place
+    const patchBody = JSON.stringify({
+      slug: "mix.csv",
+      display_name: "Mix",
+      csv_sha256: "sha_patched",
+      total_size_bytes: 2200,
+      patches: [{ position: 1, spotify_uri: "spotify:track:s0", posted_at: now }],
+    });
+    const patchH = await signHeaders(keyId, privateKey, "POST", "/api/node/playlist/patch-tracks", patchBody);
+    const patchRes = await exports.default.fetch("https://example.com/api/node/playlist/patch-tracks", {
+      method: "POST",
+      headers: { ...patchH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: patchBody,
+    });
+    expect(patchRes.status).toBe(200);
+    const patchedRow = await env.DB.prepare("SELECT spotify_uri FROM playlist_tracks WHERE playlist_slug = 'mix.csv' AND position = 1").first<{ spotify_uri: string }>();
+    expect(patchedRow?.spotify_uri).toBe("spotify:track:s0");
+
+    // 3. /playlist/touch-refs bumps posted_at
+    const touchBody = JSON.stringify({
+      updates: [{ playlist_slug: "mix.csv", position: 0, posted_at: now + 100 }],
+    });
+    const touchH = await signHeaders(keyId, privateKey, "POST", "/api/node/playlist/touch-refs", touchBody);
+    const touchRes = await exports.default.fetch("https://example.com/api/node/playlist/touch-refs", {
+      method: "POST",
+      headers: { ...touchH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: touchBody,
+    });
+    expect(touchRes.status).toBe(200);
+
+    // 4. /alert sends actionable bot_check alert with Resume Job button to #ops-logs
+    const alertBody = JSON.stringify({
+      kind: "bot_check",
+      title: "YouTube Bot Check",
+      detail: "Sign in to confirm you are not a bot",
+      job_id: 42,
+    });
+    const alertH = await signHeaders(keyId, privateKey, "POST", "/api/node/alert", alertBody);
+    const alertRes = await exports.default.fetch("https://example.com/api/node/alert", {
+      method: "POST",
+      headers: { ...alertH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: alertBody,
+    });
+    expect(alertRes.status).toBe(200);
+    expect(tg.calls.some((c) => c.url.endsWith("/sendMessage") && c.body.includes("YouTube Bot Check") && c.body.includes("job:resume:42"))).toBe(true);
+  });
+
+  it("tracks native message_reaction scores, serves /random, and guards direct override URLs and Telegram files", async () => {
+    const tg = mockTelegramFetch();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'vibe.csv', 'Vibe', 55, 'active', 1, 1000)"),
+      env.DB.prepare("INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:fav1', 'Midnight City', 'M83', 243000, 'BF_FAV1', 333, 4000000, 'isrc', ?)").bind(now),
+      env.DB.prepare("INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('vibe.csv', 0, 'spotify:track:fav1', 905, 0, ?)").bind(now),
+      env.DB.prepare("INSERT INTO dead_letter (id, playlist_slug, spotify_uri, title, artists, isrc, duration_ms, reason, dl_msg_id, status, created_at) VALUES (88, 'vibe.csv', 'spotify:track:dl88', 'Rare Cut', 'Artist Z', NULL, 200000, 'no match', 780, 'open', ?)").bind(now),
+    ]);
+
+    // 1. Native Telegram message_reaction updates track_reactions score (+3 for fire)
+    const rxRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 201,
+        message_reaction: {
+          chat: { id: -100111, type: "supergroup", title: "FE" },
+          message_id: 905,
+          user: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          date: now,
+          old_reaction: [],
+          new_reaction: [{ type: "emoji", emoji: "🔥" }],
+        },
+      }),
+    });
+    expect(rxRes.status).toBe(200);
+    const rxRow = await env.DB.prepare("SELECT emoji, is_owner FROM track_reactions WHERE spotify_uri = 'spotify:track:fav1'").first<{ emoji: string; is_owner: number }>();
+    expect(rxRow).toEqual({ emoji: "🔥", is_owner: 1 });
+
+    // 2. /random top sends reaction-weighted track audio cleanly
+    const rndRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 202,
+        message: {
+          message_id: 906,
+          date: now,
+          chat: { id: Number(env.OWNER_ID), type: "private" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "/random top",
+          entities: [{ offset: 0, length: 7, type: "bot_command" }],
+        },
+      }),
+    });
+    expect(rndRes.status).toBe(200);
+    expect(tg.calls.some((c) => c.url.endsWith("/sendAudio") && c.body.includes("BF_FAV1"))).toBe(true);
+
+    // 3. Direct SSRF localhost URL reply to dead-letter is rejected (no override job created)
+    const ssrfRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 203,
+        message: {
+          message_id: 781,
+          date: now,
+          chat: { id: -100222, type: "supergroup", title: "Backend" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "http://127.0.0.1:8080/track.flac",
+          reply_to_message: {
+            message_id: 780,
+            date: now - 10,
+            chat: { id: -100222, type: "supergroup", title: "Backend" },
+          },
+        },
+      }),
+    });
+    expect(ssrfRes.status).toBe(200);
+    const jobsAfterSsrf = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM jobs WHERE type = 'override'").first<{ cnt: number }>();
+    expect(jobsAfterSsrf?.cnt).toBe(0);
+
+    // 4. Direct audio file reply <= 20 MB queues override with override_tg_file_id
+    const audioReplyRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 204,
+        message: {
+          message_id: 782,
+          date: now,
+          chat: { id: -100222, type: "supergroup", title: "Backend" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          audio: {
+            file_id: "TG_AUDIO_HOTSWAP_1",
+            file_unique_id: "u1",
+            duration: 200,
+            file_name: "rare_cut.m4a",
+            file_size: 8_000_000,
+          },
+          reply_to_message: {
+            message_id: 780,
+            date: now - 10,
+            chat: { id: -100222, type: "supergroup", title: "Backend" },
+          },
+        },
+      }),
+    });
+    expect(audioReplyRes.status).toBe(200);
+    const ovJob = await env.DB.prepare("SELECT payload_json FROM jobs WHERE type = 'override' ORDER BY id DESC LIMIT 1").first<{ payload_json: string }>();
+    expect(ovJob).not.toBeNull();
+    const ovPayload = JSON.parse(ovJob!.payload_json) as { override_file_id?: string; override_kind?: string };
+    expect(ovPayload.override_kind).toBe("tg_file");
+    expect(ovPayload.override_file_id).toBe("TG_AUDIO_HOTSWAP_1");
+  });
 });
+

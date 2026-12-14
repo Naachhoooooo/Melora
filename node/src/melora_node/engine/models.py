@@ -48,6 +48,7 @@ class LiveSnapshot:
     removed: int = 0
     failed: int = 0
     paused: bool = False
+    pause_reason: str = ""
     watch_mode: bool = False
     last_hb_age: int = 0
     completed_jobs: list[str] = field(default_factory=list)
@@ -86,6 +87,65 @@ def _fmt_elapsed(seconds: float) -> str:
     sec = max(1, int(seconds))
     m, s = divmod(sec, 60)
     return f"{m}m {s:02d}s" if m else f"{s}s"
+
+
+def format_playlist_header_html(
+    *,
+    slug: str,
+    display_name: str,
+    track_count: int,
+    lossless_count: int,
+    total_duration_ms: int,
+    total_size_bytes: int,
+    description: str | None = None,
+    status: str = "active",
+) -> str:
+    """Format Swiss-minimal Frontend showcase pinned header card HTML anchored at Message #1."""
+    del slug, status
+    lossless_pct = round((lossless_count / track_count) * 100) if track_count > 0 else 0
+    aac_pct = max(0, 100 - lossless_pct)
+    gb = 1024 * 1024 * 1024
+    mb = 1024 * 1024
+    size_str = (
+        f"{total_size_bytes / gb:.2f} GB"
+        if total_size_bytes >= gb
+        else f"{total_size_bytes / mb:.1f} MB"
+        if total_size_bytes > 0
+        else "0 MB"
+    )
+    avg_str = (
+        f"{(total_size_bytes / track_count) / mb:.2f} MB"
+        if track_count > 0 and total_size_bytes > 0
+        else "0 MB"
+    )
+    if track_count == 0:
+        quality = "Pending"
+    elif lossless_pct == 100:
+        quality = "100% ALAC"
+    elif lossless_pct == 0:
+        quality = "100% AAC"
+    else:
+        quality = f"{lossless_pct}% ALAC · {aac_pct}% AAC"
+    total_min = max(0, round(total_duration_ms / 60_000))
+    h, m = divmod(total_min, 60)
+    dur_str = f"{h}h {m:02d}m" if h > 0 else f"{m}m"
+    now_ts = int(time.time())
+    lines = [f"<b>{html.escape(display_name)}</b>"]
+    desc_clean = (description or "").strip()
+    if desc_clean:
+        lines.append(f"<i>{html.escape(desc_clean)}</i>")
+    lines.extend(
+        [
+            "",
+            f"<b>Total Tracks</b> · <code>{track_count}</code>",
+            f"<b>Total Runtime</b> · <code>{dur_str}</code>",
+            f"<b>Total Size</b> · <code>{html.escape(size_str)}</code>",
+            f"<b>Average Size</b> · <code>{html.escape(avg_str)}</code>",
+            f"<b>Audio Quality</b> · <code>{html.escape(quality)}</code>",
+            f'<b>Last Synced</b> · <tg-time unix="{now_ts}" format="r">just now</tg-time>',
+        ]
+    )
+    return "\n".join(lines)
 
 
 def extract_yt_video_id(url: str | None) -> str | None:
@@ -164,6 +224,11 @@ def format_backend_caption(
         f"<b>Track</b> · <code>{html.escape(title)}</code>",
         f"<b>Artist</b> · <code>{html.escape(artists)}</code>",
     ]
+    alb_clean = (track.album or "").strip()
+    if alb_clean:
+        if len(alb_clean) > 100:
+            alb_clean = f"{alb_clean[:99].rstrip()}…"
+        lines.append(f"<b>Album</b> · <code>{html.escape(alb_clean)}</code>")
     if playlist_name and playlist_name.strip():
         pl_clean = playlist_name.strip()
         if len(pl_clean) > 80:

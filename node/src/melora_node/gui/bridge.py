@@ -15,6 +15,13 @@ from ..config import NodeConfig
 from ..engine.media import purge_all_staging
 from ..engine.models import LiveSnapshot, RunEvent
 from ..engine.runner import NodeRunner
+from ..updater import (
+    ApplyResult,
+    UpdateInfo,
+    apply_staged_update,
+    check_for_update,
+    download_and_stage_update,
+)
 
 HANDSHAKE_TIMEOUT_SEC = 300
 
@@ -143,6 +150,40 @@ class NodeController:
 
         threading.Thread(target=_worker, name="melora-health", daemon=True).start()
 
+    def check_updates_async(
+        self,
+        repo: str,
+        on_done: Callable[[UpdateInfo | None, str | None], None],
+    ) -> None:
+        """Query GitHub Releases in a daemon thread and invoke on_done(info, error)."""
+
+        def _worker() -> None:
+            try:
+                info = check_for_update(repo)
+                on_done(info, None)
+            except Exception as exc:
+                on_done(None, str(exc))
+
+        threading.Thread(target=_worker, name="melora-update-check", daemon=True).start()
+
+    def install_update_async(
+        self,
+        info: UpdateInfo,
+        on_progress: Callable[[int, int], None],
+        on_done: Callable[[ApplyResult | None, str | None], None],
+    ) -> None:
+        """Download, SHA-256 verify, extract, and schedule update installation off the UI thread."""
+
+        def _worker() -> None:
+            try:
+                staged = download_and_stage_update(info, on_progress=on_progress)
+                res = apply_staged_update(staged)
+                on_done(res, None)
+            except Exception as exc:
+                on_done(None, str(exc))
+
+        threading.Thread(target=_worker, name="melora-update-install", daemon=True).start()
+
     def _emit(self, kind: str, payload: Any) -> None:
         self.messages.put(UiMessage(kind=kind, payload=payload))
 
@@ -250,11 +291,16 @@ class NodeController:
                 # Emit shallow copy so Tkinter always reads an immutable point-in-time snapshot
                 snap_copy = replace(snap, completed_jobs=list(snap.completed_jobs))
                 self._emit("snapshot", snap_copy)
+                paused_label = (
+                    f"Paused · {snap_copy.pause_reason}"
+                    if snap_copy.paused and snap_copy.pause_reason
+                    else ("Paused" if snap_copy.paused else "Connected")
+                )
                 self._emit(
                     "state",
                     {
                         "status": "paused" if snap_copy.paused else "connected",
-                        "label": "Paused" if snap_copy.paused else "Connected",
+                        "label": paused_label,
                     },
                 )
 

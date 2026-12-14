@@ -1,3 +1,4 @@
+import { parseTopicIconMap } from "../bot/topics";
 import {
   DeadLetterRow,
   GroupConfig,
@@ -44,34 +45,53 @@ export async function deleteSettings(db: D1Database, keys: string[]): Promise<vo
   await db.batch(keys.map((k) => db.prepare("DELETE FROM settings WHERE key = ?").bind(k)));
 }
 
-export async function getGroupConfig(db: D1Database): Promise<GroupConfig> {
-  const m = await getSettingsMap(db);
+export function parseGroupConfig(m: Record<string, string>): GroupConfig {
   const num = (k: string): number | null => (m[k] ? Number(m[k]) : null);
   return {
     frontendChatId: num("frontend_chat_id"),
     frontendTitle: m["frontend_title"] ?? null,
+    frontendLobbyMsgId: num("frontend_lobby_msg_id"),
     backendChatId: num("backend_chat_id"),
     backendTitle: m["backend_title"] ?? null,
     topicBackend: num("topic_backend"),
     topicIngest: num("topic_ingest"),
     topicOpsLogs: num("topic_ops_logs"),
     topicDeadLetter: num("topic_dead_letter"),
+    topicIcons: parseTopicIconMap(m["topic_icon_map"]),
   };
 }
 
-export async function getSyncSettings(db: D1Database): Promise<SyncSettings> {
-  const m = await getSettingsMap(db);
+export function parseSyncSettings(m: Record<string, string>): SyncSettings {
   const removal = (m["removal_policy"] ?? "archive") as SyncSettings["removalPolicy"];
   const changelog = (m["changelog_output"] ?? "backend") as SyncSettings["changelogOutput"];
+  const pickerDefault = (m["picker_default"] ?? "linked") as SyncSettings["pickerDefault"];
+  const audioMetadata = (m["audio_metadata"] ?? "standard") as SyncSettings["audioMetadata"];
   return {
     removalPolicy: ["archive", "delete", "keep"].includes(removal) ? removal : "archive",
     massRemovalFuse: Number(m["mass_removal_fuse"] ?? "50"),
     changelogOutput: ["backend", "both", "silent"].includes(changelog) ? changelog : "backend",
+    pickerDefault: ["linked", "all"].includes(pickerDefault) ? pickerDefault : "linked",
+    audioMetadata: ["standard", "rich"].includes(audioMetadata) ? audioMetadata : "standard",
     renameCheck: (m["rename_check"] ?? "1") === "1",
     reorderGuard: Number(m["reorder_guard"] ?? "50"),
     builtinFiltersOn: (m["builtin_filters_on"] ?? "1") === "1",
     queuePaused: (m["queue_paused"] ?? "0") === "1",
   };
+}
+
+export async function getControlSettings(
+  db: D1Database
+): Promise<{ groups: GroupConfig; settings: SyncSettings }> {
+  const m = await getSettingsMap(db);
+  return { groups: parseGroupConfig(m), settings: parseSyncSettings(m) };
+}
+
+export async function getGroupConfig(db: D1Database): Promise<GroupConfig> {
+  return parseGroupConfig(await getSettingsMap(db));
+}
+
+export async function getSyncSettings(db: D1Database): Promise<SyncSettings> {
+  return parseSyncSettings(await getSettingsMap(db));
 }
 
 export async function getIgnoreFilters(
@@ -317,10 +337,18 @@ export async function listSlugsForTrack(
   return res.results.map((r) => r.playlist_slug);
 }
 
-export async function cleanupExpiredState(db: D1Database): Promise<{ reclaimedJobs: number }> {
+export async function cleanupExpiredState(
+  db: D1Database
+): Promise<{
+  reclaimedJobs: number;
+  prunedJobs: number;
+  prunedDeadLetters: number;
+  prunedSessions: number;
+}> {
   const now = nowSec();
   const staleSessionCutoff = now - 7 * 86400;
-  const [, , , jobRes] = await db.batch([
+  const retentionCutoff = now - 30 * 86400;
+  const [, , sessRes, approvedSessRes, jobRes, prunedJobsRes, prunedDlRes] = await db.batch([
     db.prepare("DELETE FROM auth_nonces WHERE expires_at < ?").bind(now),
     db.prepare("DELETE FROM ui_state WHERE expires_at < ?").bind(now),
     db
@@ -330,9 +358,31 @@ export async function cleanupExpiredState(db: D1Database): Promise<{ reclaimedJo
       .bind(staleSessionCutoff),
     db
       .prepare(
-        "UPDATE jobs SET status = 'queued', lease_expires = NULL, updated_at = ? WHERE status IN ('leased','running','paused') AND lease_expires IS NOT NULL AND lease_expires < ?"
+        "DELETE FROM node_sessions WHERE status = 'approved' AND expires_at < ? AND session_id NOT IN (SELECT session_id FROM node_sessions ORDER BY created_at DESC LIMIT 1)"
+      )
+      .bind(retentionCutoff),
+    db
+      .prepare(
+        "UPDATE jobs SET status = 'queued', lease_expires = NULL, updated_at = ? WHERE status IN ('leased','running','paused') AND COALESCE(json_extract(payload_json, '$.executor'), 'node') != 'worker' AND lease_expires IS NOT NULL AND lease_expires < ?"
       )
       .bind(now, now),
+    db
+      .prepare(
+        "DELETE FROM jobs WHERE status IN ('done','aborted','failed','cancelled') AND updated_at < ?"
+      )
+      .bind(retentionCutoff),
+    db
+      .prepare(
+        "DELETE FROM dead_letter WHERE status IN ('resolved','ignored') AND created_at < ?"
+      )
+      .bind(retentionCutoff),
+    db.prepare("DELETE FROM d1_usage_daily WHERE updated_at < ?").bind(retentionCutoff),
   ]);
-  return { reclaimedJobs: Number(jobRes?.meta?.changes ?? 0) };
+  return {
+    reclaimedJobs: Number(jobRes?.meta?.changes ?? 0),
+    prunedJobs: Number(prunedJobsRes?.meta?.changes ?? 0),
+    prunedDeadLetters: Number(prunedDlRes?.meta?.changes ?? 0),
+    prunedSessions:
+      Number(sessRes?.meta?.changes ?? 0) + Number(approvedSessRes?.meta?.changes ?? 0),
+  };
 }

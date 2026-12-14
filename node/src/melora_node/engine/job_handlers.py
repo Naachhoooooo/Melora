@@ -1,4 +1,4 @@
-"""Job-type handlers (sync, soft/hard rebuild, override) and rename/removal policies."""
+"""Job-type handlers (sync, soft/hard rebuild, override), rename/removal policies, and cross-playlist fan-out."""
 
 from __future__ import annotations
 
@@ -14,11 +14,19 @@ from .bundler import (
     DELETE_WINDOW_SEC,
     ExistingTrackRef,
     TargetTrackRef,
+    apply_in_place_edits,
     execute_zero_downtime_rotation,
     plan_bundle_update,
     publish_bundles_to_topic,
 )
-from .models import _fmt_bytes_short, extract_yt_video_id, format_backend_caption
+from .local_lib import playlist_folder_path, remove_local_playlist
+from .media import BotCheckError, download_direct_audio_url, prepare_override_bytes
+from .models import (
+    _fmt_bytes_short,
+    extract_yt_video_id,
+    format_backend_caption,
+    format_playlist_header_html,
+)
 from .parser import (
     CsvTrack,
     ParsedPlaylist,
@@ -109,6 +117,10 @@ class JobHandlersMixin:
         if policy not in ("archive", "delete") or not missing_active:
             return sections
 
+        lib_dir = self.worker.cfg.local_library_dir
+        lib_layout = getattr(self.worker.cfg, "local_library_layout", "playlist")
+        sync_local_pl = bool(lib_dir and getattr(self.worker.cfg, "sync_local_playlists", True))
+
         for m_slug, m_pl in missing_active.items():
             if self._abort_job or self._stop_event.is_set():
                 break
@@ -126,11 +138,68 @@ class JobHandlersMixin:
                 if thread_id:
                     await self.tg.delete_forum_topic(fe_chat, int(thread_id))
                 await self.worker.update_playlist_status(m_slug, "delete")
+                if sync_local_pl and lib_dir:
+                    try:
+                        remove_local_playlist(lib_dir, title, layout=lib_layout)
+                    except Exception as exc:
+                        self.emit("WARN", f"Local playlist cleanup skipped ({title}): {exc}")
                 self.emit("WARN", f"Deleted missing playlist topic: {title}")
                 sections.append(
                     f"<b>{html.escape(title)}</b> · <i>Deleted (removed from export)</i>"
                 )
         return sections
+
+    async def _fanout_upgraded_tracks(
+        self: NodeRunner,
+        upgraded_file_ids: dict[str, str],
+        exclude_slug: str,
+        fe_chat: int,
+    ) -> int:
+        """Propagate quality-upgraded tracks to all other active Frontend playlists via surgical editMessageMedia."""
+        if not upgraded_file_ids:
+            return 0
+        refs = await self.worker.fetch_track_refs(
+            list(upgraded_file_ids.keys()),
+            exclude_slug=exclude_slug,
+        )
+        if not refs:
+            return 0
+
+        updates: list[dict[str, Any]] = []
+        touched_playlists: set[str] = set()
+        now_stamp = int(time.time())
+        for ref in refs:
+            if self._abort_job or self._stop_event.is_set():
+                break
+            uri = str(ref.get("spotify_uri") or "")
+            new_fid = upgraded_file_ids.get(uri)
+            msg_id = int(ref.get("frontend_msg_id") or 0)
+            if not new_fid or msg_id <= 0:
+                continue
+            try:
+                await self.tg.edit_frontend_audio(fe_chat, msg_id, new_fid)
+                updates.append(
+                    {
+                        "playlist_slug": str(ref["playlist_slug"]).lower(),
+                        "position": int(ref["position"]),
+                        "posted_at": now_stamp,
+                    }
+                )
+                touched_playlists.add(str(ref.get("display_name") or ref["playlist_slug"]))
+            except Exception as exc:
+                self.emit(
+                    "WARN",
+                    f"Cross-playlist upgrade skipped ({ref.get('display_name')} #{msg_id}): {exc}",
+                )
+
+        if updates:
+            for i in range(0, len(updates), 200):
+                await self.worker.touch_playlist_refs(updates[i : i + 200])
+            self.emit(
+                "PUBLISH",
+                f"Propagated {len(updates)} quality upgrade(s) across {len(touched_playlists)} other playlist(s)",
+            )
+        return len(updates)
 
     async def _run_sync_job(
         self: NodeRunner, job: dict[str, Any], boot: dict[str, Any]
@@ -141,6 +210,7 @@ class JobHandlersMixin:
         be_chat = int(groups["backendChatId"])
         be_topic = int(groups["topicBackend"])
         payload = job["payload"]
+        topic_icons = settings.get("topicIcons") if isinstance(settings.get("topicIcons"), dict) else None
 
         self.snapshot.stage = "Downloading Exportify archive"
         self.push_snapshot()
@@ -164,6 +234,20 @@ class JobHandlersMixin:
                 if pl_row.get("status") == "active" and slug not in archive_slugs
             }
         missing_states: dict[str, dict[str, Any]] = {}
+
+        lib_dir = self.worker.cfg.local_library_dir
+        lib_layout = getattr(self.worker.cfg, "local_library_layout", "playlist")
+        sync_local_pl = bool(lib_dir and getattr(self.worker.cfg, "sync_local_playlists", True))
+        auto_upgrade = bool(
+            lib_dir
+            and getattr(self.worker.cfg, "auto_upgrade_local_lossless", True)
+            and self.local_index.entries
+        )
+        newest_local_sec = (
+            max((e.mtime_ns for e in self.local_index.entries), default=0) // 1_000_000_000
+            if auto_upgrade
+            else 0
+        )
 
         self.snapshot.playlist_total = len(playlists)
         sections: list[str] = []
@@ -198,6 +282,7 @@ class JobHandlersMixin:
                 )
                 continue
             previous_slug: str | None = None
+            previous_display_name: str | None = None
             preloaded_refs: list[ExistingTrackRef] | None = None
 
             if not db_pl and settings.get("renameCheck", True) and missing_active:
@@ -206,6 +291,7 @@ class JobHandlersMixin:
                     cand_slug, cand_pl, refs = renamed
                     db_pl = cand_pl
                     previous_slug = cand_slug
+                    previous_display_name = str(cand_pl.get("display_name") or "") or None
                     preloaded_refs = refs
                     missing_active.pop(cand_slug, None)
                     if cand_pl.get("frontend_thread_id"):
@@ -215,22 +301,32 @@ class JobHandlersMixin:
                             pl.display_name,
                         )
 
+            display_name = (
+                pl.display_name
+                if previous_slug
+                else (db_pl["display_name"] if db_pl else pl.display_name)
+            )
+            needs_local_folder = bool(
+                sync_local_pl
+                and lib_dir
+                and not playlist_folder_path(lib_dir, display_name, layout=lib_layout).is_dir()
+            )
+            last_synced_at = int(db_pl.get("last_synced_at") or 0) if db_pl else 0
+            has_newer_local_files = bool(auto_upgrade and newest_local_sec > last_synced_at)
+
             if (
                 not previous_slug
                 and db_pl
                 and db_pl.get("last_csv_sha256") == pl.sha256
                 and db_pl.get("status") == "active"
                 and int(db_pl.get("track_count") or 0) == len(pl.tracks)
+                and not needs_local_folder
+                and not has_newer_local_files
             ):
                 unchanged += 1
                 self.emit("INFO", f"SHA-256 unchanged · skipped {pl.display_name}")
                 continue
 
-            display_name = (
-                pl.display_name
-                if previous_slug
-                else (db_pl["display_name"] if db_pl else pl.display_name)
-            )
             state = await self.worker.fetch_playlist_state(
                 previous_slug or pl.slug, [t.spotify_uri for t in pl.tracks]
             )
@@ -279,6 +375,9 @@ class JobHandlersMixin:
                 be_topic=be_topic,
                 reorder_guard=int(settings.get("reorderGuard", 50)),
                 force_rotation=False,
+                topic_icons=topic_icons,
+                previous_display_name=previous_display_name,
+                playlist_description=db_pl.get("description") if db_pl else None,
             )
             if sec:
                 sections.append(sec)
@@ -295,12 +394,14 @@ class JobHandlersMixin:
         self: NodeRunner, job: dict[str, Any], boot: dict[str, Any], *, hard: bool
     ) -> str:
         groups = boot["groups"]
+        settings = boot["settings"]
         fe_chat = int(groups["frontendChatId"])
         be_chat = int(groups["backendChatId"])
         be_topic = int(groups["topicBackend"])
         payload = job["payload"]
         slug = str(payload["playlist_slug"]).lower()
         display_name = str(payload["display_name"])
+        topic_icons = settings.get("topicIcons") if isinstance(settings.get("topicIcons"), dict) else None
 
         db_pl = next((p for p in boot["playlists"] if p["slug"].lower() == slug), None)
         if not db_pl:
@@ -349,6 +450,8 @@ class JobHandlersMixin:
             force_rotation=True,
             pre_approved_rotation=True,
             replace_backend=all_cached if hard else None,
+            topic_icons=topic_icons,
+            playlist_description=db_pl.get("description"),
         )
 
     @staticmethod
@@ -382,41 +485,45 @@ class JobHandlersMixin:
         raw_bytes: bytes | None = None,
         overwrite: bool = False,
         playlist_name: str | None = None,
-    ) -> None:
+    ) -> Path | None:
         lib_dir = self.worker.cfg.local_library_dir
         if not (lib_dir and self.worker.cfg.mirror_local_library):
-            return
+            return None
         try:
-            self.local_index.archive_file(
+            return self.local_index.archive_file(
                 lib_dir,
                 track,
                 src_path=src_path,
                 raw_bytes=raw_bytes,
                 overwrite=overwrite,
-                layout=getattr(self.worker.cfg, "local_library_layout", "flat"),
+                layout=getattr(self.worker.cfg, "local_library_layout", "playlist"),
                 playlist_name=playlist_name,
             )
         except Exception as exc:
             self.emit("WARN", f"Local archive save failed ({track.title}): {exc}")
+            return None
 
     async def _run_override_job(
         self: NodeRunner, job: dict[str, Any], boot: dict[str, Any]
     ) -> tuple[int | None, str]:
         groups = boot["groups"]
+        settings = boot["settings"]
         fe_chat = int(groups["frontendChatId"])
         be_chat = int(groups["backendChatId"])
         be_topic = int(groups["topicBackend"])
+        topic_icons = settings.get("topicIcons") if isinstance(settings.get("topicIcons"), dict) else None
         p = job["payload"]
         dl_raw = p.get("dead_letter_id")
         dl_id = int(dl_raw) if dl_raw else None
         slug = str(p.get("playlist_slug") or "").lower()
+        override_kind = str(p.get("override_kind") or "").lower()
 
         track = CsvTrack(
             position=0,
             spotify_uri=p["spotify_uri"],
             title=p["title"],
             artists=p["artists"],
-            album="",
+            album=str(p.get("album") or ""),
             release_year="",
             album_image_url="",
             duration_ms=int(p.get("duration_ms") or 180000),
@@ -433,7 +540,7 @@ class JobHandlersMixin:
         self.snapshot.track_isrc = track.isrc or "None"
         self.snapshot.track_size_label = "Pending"
         self.snapshot.eta_label = "Finalizing..."
-        self.snapshot.stage = "Downloading M4A + HD Art"
+        self.snapshot.stage = "Preparing Override Media"
         self._reset_file_transfer("DL")
         self.push_snapshot()
 
@@ -444,22 +551,98 @@ class JobHandlersMixin:
         source = "override"
         vid = extract_yt_video_id(yt_url)
         score: float | None = None
-        if not yt_url:
-            match, reason = await loop.run_in_executor(
-                self.executor, self.matcher.match, track
-            )
-            if not match:
-                raise RuntimeError(f"Retry match failed: {reason}")
-            yt_url = match.url
-            source = match.source
-            vid = match.video_id
-            score = match.score
-            if not track.album_image_url and match.thumb_url:
-                track = replace(track, album_image_url=match.thumb_url)
 
-        media = await loop.run_in_executor(
-            self.executor, self._download_media, int(job["id"]), track, yt_url, transfer_cb
-        )
+        if override_kind == "tg_file" and p.get("override_file_id"):
+            self.snapshot.stage = "Downloading Telegram Override Audio"
+            self.push_snapshot()
+            raw_bytes = await self.tg.download_file_bytes(str(p["override_file_id"]))
+            fname = str(p.get("override_file_name") or "override.m4a")
+            self.snapshot.stage = "Packaging Override Audio"
+            self._reset_file_transfer("PREP")
+            self.push_snapshot()
+            media = await loop.run_in_executor(
+                self.executor,
+                lambda: prepare_override_bytes(
+                    int(job["id"]),
+                    track,
+                    raw_bytes,
+                    fname,
+                    rich_metadata=self._rich_metadata,
+                ),
+            )
+            source = "override"
+            vid = None
+            yt_url = None
+        elif override_kind == "direct_url" and yt_url:
+            self.snapshot.stage = "Downloading Direct Override URL"
+            self.push_snapshot()
+            media = await loop.run_in_executor(
+                self.executor,
+                lambda: download_direct_audio_url(
+                    int(job["id"]),
+                    track,
+                    str(yt_url),
+                    transfer_cb,
+                    rich_metadata=self._rich_metadata,
+                ),
+            )
+            source = "override"
+            vid = None
+        else:
+            if not yt_url:
+                match, reason = await loop.run_in_executor(
+                    self.executor, self.matcher.match, track
+                )
+                if not match:
+                    raise RuntimeError(f"Retry match failed: {reason}")
+                yt_url = match.url
+                source = match.source
+                vid = match.video_id
+                score = match.score
+                if not track.album_image_url and match.thumb_url:
+                    track = replace(track, album_image_url=match.thumb_url)
+
+            while True:
+                try:
+                    media = await loop.run_in_executor(
+                        self.executor,
+                        lambda: self._download_media(
+                            int(job["id"]),
+                            track,
+                            str(yt_url),
+                            transfer_cb,
+                            rich_metadata=self._rich_metadata,
+                        ),
+                    )
+                    break
+                except BotCheckError as exc:
+                    self.snapshot.paused = True
+                    self.snapshot.pause_reason = "YouTube Sign-In Check"
+                    self.snapshot.stage = "Paused · YouTube Sign-In Check"
+                    self._reset_file_transfer("-")
+                    self.emit(
+                        "WARN",
+                        f"YouTube sign-in check triggered on override '{track.title}'. Refresh cookies and press Resume. ({exc})",
+                    )
+                    try:
+                        await self.worker.send_alert(
+                            "bot_check",
+                            "YouTube Sign-In Check",
+                            f"Paused on override '{track.title}': {exc}",
+                            job_id=int(job["id"]),
+                        )
+                    except Exception:
+                        pass
+                    self.push_snapshot()
+                    await self._wait_if_paused()
+                    if self._abort_job or self._stop_event.is_set():
+                        raise RuntimeError("Override aborted during sign-in pause")
+                    self.snapshot.pause_reason = ""
+                    self._reload_cookies_config()
+                    self.snapshot.stage = "Downloading M4A + HD Art"
+                    self._reset_file_transfer("DL")
+                    self.push_snapshot()
+
         self.snapshot.track_size_label = _fmt_bytes_short(media.file_size_bytes)
         self.snapshot.stage = "Uploading to #backend"
         self._reset_file_transfer("UP")
@@ -477,6 +660,7 @@ class JobHandlersMixin:
                 score=score,
                 video_id=vid,
                 yt_url=yt_url,
+                codec_label=media.codec_label,
             )
             up = await self.tg.upload_to_backend(
                 be_chat,
@@ -528,7 +712,7 @@ class JobHandlersMixin:
         finally:
             media.cleanup()
 
-        # Auto-publish resolved override track into active Frontend playlist topics
+        # Auto-publish resolved override track into active Frontend playlist topics (prefer surgical editMessageMedia)
         raw_slugs = p.get("affected_slugs") or ([slug] if slug else [])
         target_slugs = [str(s).lower() for s in raw_slugs if str(s).strip()]
         pl_by_slug = {pl["slug"].lower(): pl for pl in boot["playlists"]}
@@ -575,29 +759,76 @@ class JobHandlersMixin:
                     )
                 )
 
-            # Flag the overridden URI as dirty so in-place #backend replacements republish affected bundles
+            old_tid = int(db_pl["frontend_thread_id"])
+            disp = str(db_pl["display_name"])
+            total_sz = sum(t.file_size_bytes for t in targets)
+
             plan = plan_bundle_update(
                 existing_refs,
                 targets,
                 force_dirty_uris={track.spotify_uri},
+                allow_in_place_edit=True,
             )
-            old_tid = int(db_pl["frontend_thread_id"])
-            disp = str(db_pl["display_name"])
-            if plan.republish_count > 0:
-                total_sz = sum(t.file_size_bytes for t in targets)
 
-                async def _commit_override_rotation(new_tid: int, all_rows: list[dict[str, Any]]) -> None:
-                    await self.worker.commit_playlist(
+            if plan.in_place_edits:
+                try:
+                    await apply_in_place_edits(
+                        self.tg,
+                        fe_chat,
+                        existing_refs,
+                        plan.in_place_edits,
+                    )
+                    now_stamp = int(time.time())
+                    await self.worker.patch_playlist_tracks(
                         {
                             "slug": target_slug,
                             "display_name": disp,
-                            "frontend_thread_id": new_tid,
-                            "status": "active",
                             "csv_sha256": None,
                             "total_size_bytes": total_sz,
-                            "tracks": all_rows,
+                            "patches": [
+                                {
+                                    "position": old_ref.position,
+                                    "spotify_uri": new_t.spotify_uri,
+                                    "posted_at": now_stamp,
+                                }
+                                for old_ref, new_t in plan.in_place_edits
+                            ],
                         }
                     )
+                    updated_playlists.append(disp)
+                    continue
+                except Exception as exc:
+                    self.emit(
+                        "WARN",
+                        f"In-place override edit failed on {disp} ({exc}); falling back to bundle update",
+                    )
+                    plan = plan_bundle_update(
+                        existing_refs,
+                        targets,
+                        force_dirty_uris={track.spotify_uri},
+                        allow_in_place_edit=False,
+                    )
+
+            if plan.republish_count > 0:
+                override_header_id: int | None = None
+
+                def _capture_hdr(mid: int) -> None:
+                    nonlocal override_header_id
+                    override_header_id = mid
+
+                async def _commit_override_rotation(new_tid: int, all_rows: list[dict[str, Any]]) -> None:
+                    body: dict[str, Any] = {
+                        "slug": target_slug,
+                        "display_name": disp,
+                        "frontend_thread_id": new_tid,
+                        "status": "active",
+                        "csv_sha256": None,
+                        "total_size_bytes": total_sz,
+                        "tracks": all_rows,
+                    }
+                    if override_header_id is not None:
+                        body["header_msg_id"] = override_header_id
+                    await self.worker.commit_playlist(body)
 
                 needs_rot = plan.needs_topic_rotation
                 if not needs_rot and plan.stale_msg_ids:
@@ -621,12 +852,28 @@ class JobHandlersMixin:
                         "Backend Only",
                     )
                     if dec == "ok":
+                        total_dur_ms = sum(
+                            int(all_cached.get(t.spotify_uri, {}).get("duration_ms") or 0)
+                            for t in targets
+                        )
+                        hdr_html = format_playlist_header_html(
+                            slug=target_slug,
+                            display_name=disp,
+                            track_count=len(targets),
+                            lossless_count=0,
+                            total_duration_ms=total_dur_ms,
+                            total_size_bytes=total_sz,
+                            description=db_pl.get("description"),
+                        )
                         await execute_zero_downtime_rotation(
                             self.tg,
                             fe_chat,
                             old_tid,
                             disp,
                             targets,
+                            topic_icons=topic_icons,
+                            header_html=hdr_html,
+                            on_header_created=_capture_hdr,
                             on_before_delete_old=_commit_override_rotation,
                         )
                         updated_playlists.append(disp)

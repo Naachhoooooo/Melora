@@ -1,4 +1,4 @@
-"""Per-playlist track resolution, pipelined lookahead, backend upload, and bundle publication."""
+"""Per-playlist track resolution, pipelined lookahead, quality auto-upgrade, backend upload, and bundle publication."""
 
 from __future__ import annotations
 
@@ -7,19 +7,27 @@ import html
 import time
 from collections import deque
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..config import DEFAULT_PREFETCH_DEPTH, MAX_PREFETCH_DEPTH, MIN_PREFETCH_DEPTH
 from .bundler import (
     ExistingTrackRef,
     TargetTrackRef,
+    apply_in_place_edits,
     execute_zero_downtime_rotation,
     plan_bundle_update,
     publish_bundles_to_topic,
 )
+from .local_lib import is_higher_quality_than_cached, sync_local_playlist
 from .matcher import MatchResult
 from .media import BotCheckError, PreparedMedia
-from .models import _fmt_bytes_short, _fmt_eta_seconds, format_backend_caption
+from .models import (
+    _fmt_bytes_short,
+    _fmt_eta_seconds,
+    format_backend_caption,
+    format_playlist_header_html,
+)
 from .parser import CsvTrack
 
 if TYPE_CHECKING:
@@ -27,7 +35,7 @@ if TYPE_CHECKING:
 
 
 class SyncPipelineMixin:
-    """Playlist-level sync pipeline with configurable lookahead, batched D1 commits, and bundle diffing."""
+    """Playlist-level sync pipeline with configurable lookahead, local quality upgrades, batched D1 commits, and surgical edits."""
 
     async def _sync_single_playlist(
         self: NodeRunner,
@@ -48,20 +56,38 @@ class SyncPipelineMixin:
         force_rotation: bool,
         pre_approved_rotation: bool = False,
         replace_backend: dict[str, dict[str, Any]] | None = None,
+        topic_icons: dict[str, str] | None = None,
+        previous_display_name: str | None = None,
+        playlist_description: str | None = None,
     ) -> str:
         loop = asyncio.get_running_loop()
         resolved_targets: list[TargetTrackRef] = []
         diff_lines: list[str] = []
+        fe_added: list[str] = []
+        fe_upgraded: list[str] = []
         playlist_failed = 0
         playlist_cached = 0
         playlist_uploaded = 0
         old_uris = {r.spotify_uri for r in existing_refs}
         new_uris = {t.spotify_uri for t in tracks}
-        removed_count = len(old_uris - new_uris)
+        removed_uris = old_uris - new_uris
+        removed_count = len(removed_uris)
         self.snapshot.removed += removed_count
+
+        fe_removed: list[str] = []
+        for uri in sorted(removed_uris):
+            c = cached_map.get(uri)
+            if c and c.get("title"):
+                fe_removed.append(f"{c['title']} — {c.get('artists') or 'Unknown'}")
+            else:
+                fe_removed.append(uri)
 
         pending_track_commits: list[dict[str, Any]] = []
         stale_be_msg_ids: list[int] = []
+        upgraded_uris: set[str] = set()
+        upgraded_file_ids: dict[str, str] = {}
+        local_ordered_tracks: list[tuple[CsvTrack, Path]] = []
+        local_extra_managed: set[Path] = set()
         commit_lock = asyncio.Lock()
         active_commit_task: asyncio.Task[None] | None = None
         last_commit_ts = time.monotonic()
@@ -72,6 +98,18 @@ class SyncPipelineMixin:
         now_ts = time.time()
         track_durations: deque[float] = deque(maxlen=15)
         self.snapshot.eta_label = "Calculating..." if tracks else "-"
+
+        lib_dir = self.worker.cfg.local_library_dir
+        lib_layout = getattr(self.worker.cfg, "local_library_layout", "playlist")
+        auto_upgrade = bool(
+            lib_dir
+            and getattr(self.worker.cfg, "auto_upgrade_local_lossless", True)
+            and self.local_index.entries
+        )
+        sync_local_pl = bool(
+            lib_dir and getattr(self.worker.cfg, "sync_local_playlists", True)
+        )
+        write_m3u8 = bool(getattr(self.worker.cfg, "write_m3u8", False))
 
         async def _flush_pending_commits(*, raise_on_error: bool = False) -> None:
             nonlocal last_commit_ts
@@ -104,9 +142,24 @@ class SyncPipelineMixin:
                 avg_s = sum(track_durations) / len(track_durations)
                 self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem)
 
+        def _try_external_providers(
+            cand: CsvTrack, progress_cb: Any
+        ) -> tuple[MatchResult, PreparedMedia] | None:
+            for provider in self.external_providers:
+                try:
+                    hit = provider.fetch(job_id, cand, progress_cb)
+                    if hit is not None:
+                        return hit.match, hit.media
+                except Exception as exc:
+                    self.emit(
+                        "WARN",
+                        f"Plugin provider '{getattr(provider, 'name', 'plugin')}' failed ({cand.title}): {exc}",
+                    )
+            return None
+
         async def _prepare_uncached(
             cand: CsvTrack, progress_cb: Any
-        ) -> tuple[str, Any, PreparedMedia | None]:
+        ) -> tuple[str, Any, PreparedMedia | None, Path | None]:
             local_hit = await loop.run_in_executor(self.executor, self.local_index.find, cand)
             if local_hit is not None:
                 try:
@@ -118,6 +171,7 @@ class SyncPipelineMixin:
                             local_hit.path,
                             progress_cb,
                             is_lossless=local_hit.is_lossless,
+                            rich_metadata=self._rich_metadata,
                         ),
                     )
                     m_local = MatchResult(
@@ -127,16 +181,24 @@ class SyncPipelineMixin:
                         score=100.0,
                         matched_title=local_hit.path.name,
                     )
-                    return "ok", m_local, prep
+                    return "ok", m_local, prep, local_hit.path
                 except Exception as exc:
                     self.emit(
                         "WARN",
-                        f"Local file prep failed ({local_hit.path.name}): {exc}; falling back to YouTube",
+                        f"Local file prep failed ({local_hit.path.name}): {exc}; falling back to network",
                     )
+
+            if self.external_providers:
+                ext_hit = await loop.run_in_executor(
+                    self.executor, _try_external_providers, cand, progress_cb
+                )
+                if ext_hit is not None:
+                    ext_match, ext_media = ext_hit
+                    return "ok", ext_match, ext_media, None
 
             match, reason = await loop.run_in_executor(self.executor, self.matcher.match, cand)
             if not match:
-                return "match_fail", reason, None
+                return "match_fail", reason, None, None
             dl_track = (
                 replace(cand, album_image_url=match.thumb_url)
                 if not cand.album_image_url and match.thumb_url
@@ -145,19 +207,23 @@ class SyncPipelineMixin:
             try:
                 prep = await loop.run_in_executor(
                     self.executor,
-                    self._download_media,
-                    job_id,
-                    dl_track,
-                    match.url,
-                    progress_cb,
+                    lambda: self._download_media(
+                        job_id,
+                        dl_track,
+                        match.url,
+                        progress_cb,
+                        rich_metadata=self._rich_metadata,
+                    ),
                 )
-                return "ok", match, prep
+                return "ok", match, prep, None
             except BotCheckError as exc:
-                return "bot_check", (match, str(exc)), None
+                return "bot_check", (match, str(exc)), None, None
             except Exception as exc:
-                return "dl_fail", (match, str(exc)[:180]), None
+                return "dl_fail", (match, str(exc)[:180]), None, None
 
-        prefetch_queue: dict[int, asyncio.Task[tuple[str, Any, PreparedMedia | None]]] = {}
+        prefetch_queue: dict[
+            int, asyncio.Task[tuple[str, Any, PreparedMedia | None, Path | None]]
+        ] = {}
 
         async def _cancel_all_prefetches() -> None:
             if not prefetch_queue:
@@ -169,7 +235,7 @@ class SyncPipelineMixin:
                     task.cancel()
             for task in items:
                 try:
-                    _, _, orphan = await task
+                    _, _, orphan, _ = await task
                     if orphan is not None:
                         orphan.cleanup()
                 except BaseException:
@@ -196,10 +262,8 @@ class SyncPipelineMixin:
         # Bounded backfill queue prevents unbounded Task RAM growth on large cached playlists
         backfill_queue: asyncio.Queue[tuple[CsvTrack, str] | None] = asyncio.Queue(maxsize=32)
         backfill_workers: list[asyncio.Task[None]] = []
-        backfill_enabled = bool(
-            self.worker.cfg.local_library_dir and self.worker.cfg.mirror_local_library
-        )
-        lib_layout = getattr(self.worker.cfg, "local_library_layout", "flat")
+        backfill_enabled = bool(lib_dir and self.worker.cfg.mirror_local_library)
+        backfilled_paths: dict[str, Path] = {}
 
         async def _backfill_worker() -> None:
             while True:
@@ -212,9 +276,10 @@ class SyncPipelineMixin:
                         continue
                     already = await loop.run_in_executor(self.executor, self.local_index.find, tr)
                     if already is not None:
-                        if lib_layout == "playlist" and self.worker.cfg.local_library_dir:
+                        backfilled_paths[tr.spotify_uri] = already.path
+                        if lib_layout == "playlist" and lib_dir:
                             target_dir = self.local_index.resolve_target_dir(
-                                self.worker.cfg.local_library_dir,
+                                lib_dir,
                                 tr,
                                 lib_layout,
                                 playlist_name=display_name,
@@ -226,22 +291,26 @@ class SyncPipelineMixin:
                             if in_target:
                                 continue
                             if already.path.suffix.lower() == ".m4a" and not already.is_lossless:
-                                await loop.run_in_executor(
+                                saved = await loop.run_in_executor(
                                     self.executor,
                                     lambda t=tr, p=already.path: self._mirror_audio_to_local(
                                         t, src_path=p, playlist_name=display_name
                                     ),
                                 )
+                                if saved is not None:
+                                    backfilled_paths[tr.spotify_uri] = saved
                                 continue
                         else:
                             continue
                     raw = await self.tg.download_file_bytes(fid)
-                    await loop.run_in_executor(
+                    saved = await loop.run_in_executor(
                         self.executor,
                         lambda t=tr, b=raw: self._mirror_audio_to_local(
                             t, raw_bytes=b, playlist_name=display_name
                         ),
                     )
+                    if saved is not None:
+                        backfilled_paths[tr.spotify_uri] = saved
                 except Exception as exc:
                     if item is not None:
                         self.emit("WARN", f"Local backfill skipped ({item[0].title}): {exc}")
@@ -262,10 +331,36 @@ class SyncPipelineMixin:
                 self.snapshot.track_label = f"{track.title} — {track.artists}"
                 self.snapshot.track_isrc = track.isrc or "None"
                 cached = cached_map.get(track.spotify_uri)
-                if cached:
+                upgrading_cached = False
+                upgrade_local_hit = None
+                if cached and auto_upgrade:
+                    cand_local = await loop.run_in_executor(
+                        self.executor, self.local_index.find, track
+                    )
+                    if cand_local is not None and is_higher_quality_than_cached(
+                        cand_local, cached, track.duration_ms
+                    ):
+                        upgrading_cached = True
+                        upgrade_local_hit = cand_local
+
+                if cached and not upgrading_cached:
                     cached_size = int(cached.get("file_size_bytes") or 0)
-                    if backfill_enabled and 0 < cached_size <= 19 * 1024 * 1024:
-                        await backfill_queue.put((track, str(cached["backend_file_id"])))
+                    if lib_dir and (backfill_enabled or sync_local_pl):
+                        existing_local = await loop.run_in_executor(
+                            self.executor, self.local_index.find, track
+                        )
+                        if existing_local is not None:
+                            local_path = existing_local.path
+                            if lib_layout == "vault":
+                                local_path = await loop.run_in_executor(
+                                    self.executor,
+                                    lambda t=track, p=local_path: self.local_index.promote_to_vault(
+                                        lib_dir, t, p, layout="vault"
+                                    ),
+                                )
+                            local_ordered_tracks.append((track, local_path))
+                        elif backfill_enabled and 0 < cached_size <= 19 * 1024 * 1024:
+                            await backfill_queue.put((track, str(cached["backend_file_id"])))
                     playlist_cached += 1
                     self.snapshot.cached += 1
                     self.snapshot.stage = "Reusing #backend cache"
@@ -278,6 +373,7 @@ class SyncPipelineMixin:
                         diff_lines.append(
                             f"~ {html.escape(track.title)} — {html.escape(track.artists)} (cached)"
                         )
+                        fe_added.append(f"{track.title} — {track.artists}")
                     resolved_targets.append(
                         TargetTrackRef(
                             position=len(resolved_targets),
@@ -289,14 +385,69 @@ class SyncPipelineMixin:
                     self.push_snapshot()
                     continue
 
-                if idx in prefetch_queue:
+                local_master_path: Path | None = None
+                if upgrading_cached and upgrade_local_hit is not None:
+                    self.snapshot.track_size_label = "Pending"
+                    self.snapshot.stage = (
+                        "Upgrading to 16-bit ALAC"
+                        if upgrade_local_hit.is_lossless
+                        else "Upgrading from Local HQ"
+                    )
+                    self._reset_file_transfer("PREP")
+                    self.push_snapshot()
+                    try:
+                        media = await loop.run_in_executor(
+                            self.executor,
+                            lambda hit=upgrade_local_hit: self._prepare_local_media(
+                                job_id,
+                                track,
+                                hit.path,
+                                self._make_transfer_cb(loop),
+                                is_lossless=hit.is_lossless,
+                                rich_metadata=self._rich_metadata,
+                            ),
+                        )
+                        m_upg = MatchResult(
+                            video_id="",
+                            url="",
+                            source="local",
+                            score=100.0,
+                            matched_title=upgrade_local_hit.path.name,
+                        )
+                        self.emit(
+                            "MATCH",
+                            f"UPGRADE {media.codec_label} · {track.title} ({upgrade_local_hit.path.name})",
+                        )
+                        self.snapshot.track_meta = f"UPGRADE · {media.codec_label}"
+                        prep_kind, prep_info = "ok", m_upg
+                        local_master_path = upgrade_local_hit.path
+                    except Exception as exc:
+                        self.emit(
+                            "WARN",
+                            f"Local quality upgrade prep failed ({upgrade_local_hit.path.name}): {exc}; keeping cached track",
+                        )
+                        cached_size = int(cached.get("file_size_bytes") or 0) if cached else 0
+                        playlist_cached += 1
+                        self.snapshot.cached += 1
+                        resolved_targets.append(
+                            TargetTrackRef(
+                                position=len(resolved_targets),
+                                spotify_uri=track.spotify_uri,
+                                backend_file_id=cached["backend_file_id"],
+                                file_size_bytes=cached_size,
+                            )
+                        )
+                        _update_eta(idx, iter_t0, min_sec=0.05)
+                        self.push_snapshot()
+                        continue
+                elif idx in prefetch_queue:
                     task = prefetch_queue.pop(idx)
                     if not task.done():
                         self.snapshot.track_size_label = "Pending"
                         self.snapshot.stage = "Preparing Next Track"
                         self._reset_file_transfer("DL")
                         self.push_snapshot()
-                    prep_kind, prep_info, media = await task
+                    prep_kind, prep_info, media, local_master_path = await task
                     if prep_kind in ("ok", "bot_check", "dl_fail"):
                         m_obj = prep_info[0] if isinstance(prep_info, tuple) else prep_info
                         isrc_tag = f" · {track.isrc}" if track.isrc else ""
@@ -307,6 +458,12 @@ class SyncPipelineMixin:
                                 f"LOCAL {codec_tag} · {track.title}{isrc_tag} ({m_obj.matched_title})",
                             )
                             self.snapshot.track_meta = f"LOCAL · {codec_tag}"
+                        elif not m_obj.video_id:
+                            self.emit(
+                                "MATCH",
+                                f"{m_obj.source.upper()} · {track.title}{isrc_tag}",
+                            )
+                            self.snapshot.track_meta = m_obj.source.upper()
                         else:
                             self.emit(
                                 "MATCH",
@@ -339,6 +496,7 @@ class SyncPipelineMixin:
                                     local_hit.path,
                                     self._make_transfer_cb(loop),
                                     is_lossless=local_hit.is_lossless,
+                                    rich_metadata=self._rich_metadata,
                                 ),
                             )
                             m_local = MatchResult(
@@ -354,12 +512,29 @@ class SyncPipelineMixin:
                             )
                             self.snapshot.track_meta = f"LOCAL · {media.codec_label}"
                             prep_kind, prep_info = "ok", m_local
+                            local_master_path = local_hit.path
                         except Exception as exc:
                             self.emit(
                                 "WARN",
-                                f"Local file prep failed ({local_hit.path.name}): {exc}; falling back to YouTube",
+                                f"Local file prep failed ({local_hit.path.name}): {exc}; falling back to network",
                             )
                             media = None
+
+                    if prep_kind != "ok" and self.external_providers:
+                        ext_hit = await loop.run_in_executor(
+                            self.executor,
+                            _try_external_providers,
+                            track,
+                            self._make_transfer_cb(loop),
+                        )
+                        if ext_hit is not None:
+                            ext_match, media = ext_hit
+                            self.emit(
+                                "MATCH",
+                                f"{ext_match.source.upper()} · {track.title}",
+                            )
+                            self.snapshot.track_meta = ext_match.source.upper()
+                            prep_kind, prep_info = "ok", ext_match
 
                     if prep_kind != "ok":
                         match, reason = await loop.run_in_executor(
@@ -386,11 +561,13 @@ class SyncPipelineMixin:
                             try:
                                 media = await loop.run_in_executor(
                                     self.executor,
-                                    self._download_media,
-                                    job_id,
-                                    dl_track,
-                                    match.url,
-                                    transfer_cb,
+                                    lambda: self._download_media(
+                                        job_id,
+                                        dl_track,
+                                        match.url,
+                                        transfer_cb,
+                                        rich_metadata=self._rich_metadata,
+                                    ),
                                 )
                                 prep_kind, prep_info = "ok", match
                             except BotCheckError as exc:
@@ -432,16 +609,27 @@ class SyncPipelineMixin:
                     transfer_cb = self._make_transfer_cb(loop)
                     while True:
                         self.snapshot.paused = True
+                        self.snapshot.pause_reason = "YouTube Sign-In Check"
                         self.snapshot.stage = "Paused · YouTube Sign-In Check"
                         self._reset_file_transfer("-")
                         self.emit(
                             "WARN",
                             f"YouTube sign-in check triggered on '{track.title}'. Refresh cookies in Settings or config.json, then press Resume. ({bot_err})",
                         )
+                        try:
+                            await self.worker.send_alert(
+                                "bot_check",
+                                "YouTube Sign-In Check",
+                                f"Paused on '{track.title}' in {display_name}: {bot_err}",
+                                job_id=job_id,
+                            )
+                        except Exception:
+                            pass
                         self.push_snapshot()
                         await self._wait_if_paused()
                         if self._abort_job or self._stop_event.is_set():
                             return ""
+                        self.snapshot.pause_reason = ""
                         self._reload_cookies_config()
                         self.snapshot.stage = "Downloading M4A + HD Art"
                         self._reset_file_transfer("DL")
@@ -449,11 +637,13 @@ class SyncPipelineMixin:
                         try:
                             media = await loop.run_in_executor(
                                 self.executor,
-                                self._download_media,
-                                job_id,
-                                dl_track,
-                                match.url,
-                                transfer_cb,
+                                lambda: self._download_media(
+                                    job_id,
+                                    dl_track,
+                                    match.url,
+                                    transfer_cb,
+                                    rich_metadata=self._rich_metadata,
+                                ),
                             )
                             prep_kind, prep_info = "ok", match
                             break
@@ -492,6 +682,30 @@ class SyncPipelineMixin:
                     # Maintain configurable lookahead while uploading current track to Telegram
                     _schedule_prefetches(idx)
 
+                    # Commit local mirror/vault copy BEFORE Telegram upload so local library is always durable
+                    final_local_path: Path | None = local_master_path
+                    if lib_dir:
+                        if match.source == "local" and local_master_path is not None:
+                            if lib_layout == "vault":
+                                final_local_path = await loop.run_in_executor(
+                                    self.executor,
+                                    lambda tr=track, p=local_master_path: self.local_index.promote_to_vault(
+                                        lib_dir, tr, p, layout="vault"
+                                    ),
+                                )
+                        elif backfill_enabled:
+                            mirrored = await loop.run_in_executor(
+                                self.executor,
+                                lambda tr=track, ap=media.audio_path: self._mirror_audio_to_local(
+                                    tr, src_path=ap, playlist_name=display_name
+                                ),
+                            )
+                            if mirrored is not None:
+                                final_local_path = mirrored
+                                local_extra_managed.add(mirrored)
+                        if final_local_path is not None:
+                            local_ordered_tracks.append((track, final_local_path))
+
                     size_str = _fmt_bytes_short(media.file_size_bytes)
                     self.snapshot.stage = "Uploading to #backend"
                     self.snapshot.track_size_label = size_str
@@ -524,16 +738,17 @@ class SyncPipelineMixin:
                         "BACKEND",
                         f"#{up.message_id} · {track.title} · {_fmt_bytes_short(up.file_size_bytes)}",
                     )
-                    if match.source != "local" or (lib_layout == "playlist" and backfill_enabled):
-                        await loop.run_in_executor(
-                            self.executor,
-                            lambda tr=track, ap=media.audio_path: self._mirror_audio_to_local(
-                                tr, src_path=ap, playlist_name=display_name
-                            ),
-                        )
+                    prev_cached_entry = cached if upgrading_cached else (
+                        replace_backend.get(track.spotify_uri) if replace_backend else None
+                    )
                     cached_map[track.spotify_uri] = {
                         "backend_file_id": up.file_id,
+                        "backend_msg_id": up.message_id,
                         "file_size_bytes": up.file_size_bytes,
+                        "match_source": match.source,
+                        "title": track.title,
+                        "artists": track.artists,
+                        "duration_ms": track.duration_ms,
                     }
                     pending_track_commits.append(
                         {
@@ -550,12 +765,23 @@ class SyncPipelineMixin:
                             "match_source": match.source,
                         }
                     )
-                    if replace_backend:
+                    if prev_cached_entry:
                         stale_id = self._stale_backend_msg_id(
-                            replace_backend.get(track.spotify_uri), up.message_id, now_ts
+                            prev_cached_entry, up.message_id, now_ts
                         )
                         if stale_id:
                             stale_be_msg_ids.append(stale_id)
+
+                    if upgrading_cached:
+                        upgraded_uris.add(track.spotify_uri)
+                        upgraded_file_ids[track.spotify_uri] = up.file_id
+                        fe_upgraded.append(f"{track.title} — {track.artists}")
+                        diff_lines.append(
+                            f"^ {html.escape(track.title)} — {html.escape(track.artists)} ({html.escape(media.codec_label)})"
+                        )
+                    else:
+                        fe_added.append(f"{track.title} — {track.artists}")
+                        diff_lines.append(f"+ {html.escape(track.title)} — {html.escape(track.artists)}")
 
                     # Batch D1 track commits (every 10 tracks or 15s) to cut Worker calls & auth_nonces by ~90%
                     should_flush = (
@@ -569,7 +795,6 @@ class SyncPipelineMixin:
 
                     playlist_uploaded += 1
                     self.snapshot.uploaded += 1
-                    diff_lines.append(f"+ {html.escape(track.title)} — {html.escape(track.artists)}")
                     resolved_targets.append(
                         TargetTrackRef(
                             position=len(resolved_targets),
@@ -604,14 +829,138 @@ class SyncPipelineMixin:
         if pending_track_commits:
             await _flush_pending_commits(raise_on_error=True)
 
+        # Sync local ordered playlist folder / manifest / optional .m3u8
+        if sync_local_pl and lib_dir:
+            ordered_for_disk: list[tuple[CsvTrack, Path]] = []
+            local_by_uri = {tr.spotify_uri: p for tr, p in local_ordered_tracks}
+            local_by_uri.update(backfilled_paths)
+            for tr in tracks:
+                p = local_by_uri.get(tr.spotify_uri)
+                if p is not None and p.exists():
+                    ordered_for_disk.append((tr, p))
+            if ordered_for_disk:
+                try:
+                    await loop.run_in_executor(
+                        self.executor,
+                        lambda: sync_local_playlist(
+                            lib_dir,
+                            display_name,
+                            ordered_for_disk,
+                            layout=lib_layout,
+                            playlist_slug=slug,
+                            previous_display_name=previous_display_name,
+                            extra_managed_paths=local_extra_managed,
+                            write_m3u8=write_m3u8,
+                        ),
+                    )
+                except Exception as exc:
+                    self.emit("WARN", f"Local playlist folder sync skipped ({display_name}): {exc}")
+
+        # Cross-playlist upgrade fan-out: update any OTHER active playlists containing upgraded tracks in-place
+        if upgraded_file_ids:
+            try:
+                await self._fanout_upgraded_tracks(upgraded_file_ids, slug, fe_chat)
+            except Exception as exc:
+                self.emit("WARN", f"Cross-playlist upgrade fan-out skipped: {exc}")
+
         plan = plan_bundle_update(
             existing_refs,
             resolved_targets,
             force_full_rotation=force_rotation,
+            force_dirty_uris=upgraded_uris if upgraded_uris else None,
+            allow_in_place_edit=(old_thread_id is not None and not previous_slug),
         )
 
         if plan.republish_count == 0 and old_thread_id is not None and not previous_slug:
             return ""
+
+        total_size = sum(t.file_size_bytes for t in resolved_targets)
+        total_duration_ms = sum(t.duration_ms for t in tracks if t.spotify_uri in {rt.spotify_uri for rt in resolved_targets})
+        lossless_count = sum(
+            1
+            for rt in resolved_targets
+            if str(cached_map.get(rt.spotify_uri, {}).get("match_source") or "").lower() == "local"
+            and rt.file_size_bytes >= 12 * 1024 * 1024
+        )
+        playlist_stats = {
+            "cached": playlist_cached,
+            "uploaded": playlist_uploaded,
+            "removed": removed_count,
+            "failed": playlist_failed,
+        }
+
+        # Surgical in-place editMessageMedia fast path (<= 10 track swaps, bypasses 48h delete cutoff)
+        if plan.in_place_edits and old_thread_id is not None and not previous_slug:
+            self.snapshot.prefix_note = (
+                f"In-Place Surgical Swap ({len(plan.in_place_edits)} track{'s' if len(plan.in_place_edits) != 1 else ''})"
+            )
+            self.push_snapshot()
+
+            async def _on_edit(e_idx: int, e_tot: int) -> None:
+                self.snapshot.stage = f"Swapping Track {e_idx} / {e_tot} In-Place"
+                self.emit("PUBLISH", f"Swapped track {e_idx}/{e_tot} in {display_name}")
+                self.push_snapshot()
+
+            try:
+                await apply_in_place_edits(
+                    self.tg,
+                    fe_chat,
+                    existing_refs,
+                    plan.in_place_edits,
+                    on_edit_done=_on_edit,
+                )
+                now_stamp = int(time.time())
+                patches = [
+                    {
+                        "position": old_ref.position,
+                        "spotify_uri": new_t.spotify_uri,
+                        "posted_at": now_stamp,
+                    }
+                    for old_ref, new_t in plan.in_place_edits
+                ]
+                await self.worker.patch_playlist_tracks(
+                    {
+                        "slug": slug,
+                        "display_name": display_name,
+                        "csv_sha256": csv_sha256 if playlist_failed == 0 else "",
+                        "total_size_bytes": total_size,
+                        "notify": True,
+                        "stats": playlist_stats,
+                        "patches": patches,
+                    }
+                )
+                self._frontend_report_sections.append(
+                    {
+                        "slug": slug,
+                        "display_name": display_name,
+                        "thread_id": old_thread_id,
+                        "added": fe_added[:40],
+                        "removed": fe_removed[:40],
+                        "upgraded": fe_upgraded[:40],
+                    }
+                )
+                delta_tag = f"~{len(plan.in_place_edits)} swapped"
+                body = "\n".join(diff_lines[:60]) if diff_lines else ""
+                if len(diff_lines) > 60:
+                    body += f"\n… and {len(diff_lines) - 60} more"
+                return (
+                    f"<b>{html.escape(display_name)}</b> · <code>{delta_tag}</code>\n"
+                    f"<blockquote expandable>{body}</blockquote>"
+                    if body
+                    else f"<b>{html.escape(display_name)}</b> · <code>{delta_tag}</code>"
+                )
+            except Exception as exc:
+                self.emit(
+                    "WARN",
+                    f"In-place editMessageMedia failed on {display_name} ({exc}); falling back to bundle update",
+                )
+                plan = plan_bundle_update(
+                    existing_refs,
+                    resolved_targets,
+                    force_full_rotation=force_rotation,
+                    force_dirty_uris=upgraded_uris if upgraded_uris else None,
+                    allow_in_place_edit=False,
+                )
 
         if plan.needs_topic_rotation and old_thread_id is not None and not pre_approved_rotation:
             est_min = max(1, (len(resolved_targets) + 19) // 20)
@@ -669,29 +1018,28 @@ class SyncPipelineMixin:
                 f"<i>Skipped ({playlist_failed} failed)</i>"
             )
 
-        total_size = sum(t.file_size_bytes for t in resolved_targets)
-        playlist_stats = {
-            "cached": playlist_cached,
-            "uploaded": playlist_uploaded,
-            "removed": removed_count,
-            "failed": playlist_failed,
-        }
+        created_header_msg_id: int | None = None
+
+        def _on_header_created(msg_id: int) -> None:
+            nonlocal created_header_msg_id
+            created_header_msg_id = msg_id
 
         async def _commit_full_playlist(target_tid: int, rows_payload: list[dict[str, Any]]) -> None:
-            await self.worker.commit_playlist(
-                {
-                    "slug": slug,
-                    "previous_slug": previous_slug,
-                    "display_name": display_name,
-                    "frontend_thread_id": target_tid,
-                    "status": "active",
-                    "csv_sha256": csv_sha256 if playlist_failed == 0 else "",
-                    "total_size_bytes": total_size,
-                    "tracks": rows_payload,
-                    "notify": True,
-                    "stats": playlist_stats,
-                }
-            )
+            commit_body: dict[str, Any] = {
+                "slug": slug,
+                "previous_slug": previous_slug,
+                "display_name": display_name,
+                "frontend_thread_id": target_tid,
+                "status": "active",
+                "csv_sha256": csv_sha256 if playlist_failed == 0 else "",
+                "total_size_bytes": total_size,
+                "tracks": rows_payload,
+                "notify": True,
+                "stats": playlist_stats,
+            }
+            if created_header_msg_id is not None:
+                commit_body["header_msg_id"] = created_header_msg_id
+            await self.worker.commit_playlist(commit_body)
 
         needs_rotation_now = plan.needs_topic_rotation or old_thread_id is None
         if not needs_rotation_now and plan.stale_msg_ids:
@@ -713,12 +1061,24 @@ class SyncPipelineMixin:
         if needs_rotation_now:
             self.snapshot.prefix_note = "Zero-Downtime Topic Rotation"
             self.push_snapshot()
+            header_html = format_playlist_header_html(
+                slug=slug,
+                display_name=display_name,
+                track_count=len(resolved_targets),
+                lossless_count=lossless_count,
+                total_duration_ms=total_duration_ms,
+                total_size_bytes=total_size,
+                description=playlist_description,
+            )
             thread_id, all_rows = await execute_zero_downtime_rotation(
                 self.tg,
                 fe_chat,
                 old_thread_id,
                 display_name,
                 resolved_targets,
+                topic_icons=topic_icons,
+                header_html=header_html,
+                on_header_created=_on_header_created,
                 on_bundle_sent=_on_bundle,
                 on_before_delete_old=_commit_full_playlist,
             )
@@ -772,6 +1132,18 @@ class SyncPipelineMixin:
                         "stats": playlist_stats,
                     }
                 )
+
+        if fe_added or fe_removed or fe_upgraded:
+            self._frontend_report_sections.append(
+                {
+                    "slug": slug,
+                    "display_name": display_name,
+                    "thread_id": thread_id,
+                    "added": fe_added[:40],
+                    "removed": fe_removed[:40],
+                    "upgraded": fe_upgraded[:40],
+                }
+            )
 
         delta_tag = f"+{len(diff_lines)}" + (f" / -{removed_count}" if removed_count else "")
         if not diff_lines:

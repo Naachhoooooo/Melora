@@ -1,0 +1,13 @@
+{
+  "name": "melora-monorepo",
+  "version": "2.2.0",
+  "private": true,
+  "scripts": {
+    "postinstall": "npm --prefix worker install",
+    "dev": "npm --prefix worker run dev -- --ip 0.0.0.0 --port 3000",
+    "build": "npm --prefix worker run typecheck",
+    "lint": "npm --prefix worker run typecheck",
+    "test": "npm --prefix worker run test",
+    "db:migrate:local": "npm --prefix worker run db:migrate:local"
+  }
+}

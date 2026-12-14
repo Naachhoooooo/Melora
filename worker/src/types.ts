@@ -1,26 +1,43 @@
 /// <reference path="../worker-configuration.d.ts" />
 
+export interface SoftRebuildWorkflowBinding {
+  create(options?: {
+    id?: string;
+    params?: {
+      jobId: number;
+      playlistSlug: string;
+      displayName: string;
+      ingestMsgId: number | null;
+    };
+  }): Promise<{ id: string }>;
+}
+
 export type Env = Omit<Cloudflare.Env, "BOT_INFO"> & {
   BOT_INFO: string;
   SETUP_SECRET?: string;
   TZ_OFFSET_MINUTES?: string;
+  SOFT_REBUILD_WORKFLOW?: SoftRebuildWorkflowBinding;
 };
 
 export interface GroupConfig {
   frontendChatId: number | null;
   frontendTitle: string | null;
+  frontendLobbyMsgId?: number | null;
   backendChatId: number | null;
   backendTitle: string | null;
   topicBackend: number | null;
   topicIngest: number | null;
   topicOpsLogs: number | null;
   topicDeadLetter: number | null;
+  topicIcons: Record<string, string>;
 }
 
 export interface SyncSettings {
   removalPolicy: "archive" | "delete" | "keep";
   massRemovalFuse: number; // 0 = off, else 30 | 50 | 70
   changelogOutput: "backend" | "both" | "silent";
+  pickerDefault: "linked" | "all";
+  audioMetadata: "standard" | "rich";
   renameCheck: boolean;
   reorderGuard: number; // 0 = off, else 25 | 50 | 100
   builtinFiltersOn: boolean;
@@ -31,7 +48,9 @@ export interface PlaylistRow {
   id: number;
   slug: string;
   display_name: string;
+  description?: string | null;
   frontend_thread_id: number | null;
+  header_msg_id?: number | null;
   status: "active" | "archived";
   last_csv_sha256: string | null;
   track_count: number;

@@ -17,9 +17,16 @@ from .config import (
     MIN_PREFETCH_DEPTH,
     VALID_LIBRARY_LAYOUTS,
     NodeConfig,
+    _normalize_github_repo,
 )
-from .engine.media import detect_js_runtimes, purge_all_staging
+from .engine.media import detect_js_runtimes, purge_all_staging, validate_cookies_file
 from .engine.runner import NodeRunner, RunEvent
+from .updater import (
+    apply_staged_update,
+    check_for_update,
+    download_and_stage_update,
+    is_frozen_binary,
+)
 
 app = typer.Typer(
     name="melora-node",
@@ -116,7 +123,22 @@ def cmd_config(
     library_layout: str | None = typer.Option(
         None,
         "--library-layout",
-        help="Archive folder layout: flat, playlist, artist, or artist_album",
+        help=f"Archive folder layout: {', '.join(VALID_LIBRARY_LAYOUTS)}",
+    ),
+    auto_upgrade: bool | None = typer.Option(
+        None,
+        "--auto-upgrade/--no-auto-upgrade",
+        help="Automatically upgrade cached tracks when higher-quality local masters exist",
+    ),
+    sync_playlists: bool | None = typer.Option(
+        None,
+        "--sync-playlists/--no-sync-playlists",
+        help="Maintain ordered hardlinked local playlist folders + melora.json manifest",
+    ),
+    m3u8: bool | None = typer.Option(
+        None,
+        "--m3u8/--no-m3u8",
+        help="Generate portable .m3u8 playlist files alongside local folders",
     ),
     musicbrainz: bool | None = typer.Option(
         None,
@@ -127,6 +149,16 @@ def cmd_config(
         None,
         "--prefetch-depth",
         help=f"Lookahead track prefetch concurrency ({MIN_PREFETCH_DEPTH}-{MAX_PREFETCH_DEPTH})",
+    ),
+    github_repo: str | None = typer.Option(
+        None,
+        "--github-repo",
+        help="GitHub repository ('owner/repo') for checking official releases",
+    ),
+    auto_update: bool | None = typer.Option(
+        None,
+        "--auto-update/--no-auto-update",
+        help="Check GitHub Releases on startup and prompt before installing",
     ),
 ) -> None:
     """View or update local node settings in ~/.melora/config.json safely."""
@@ -139,9 +171,11 @@ def cmd_config(
         changed = True
     if cookies_file is not None:
         resolved = Path(cookies_file).expanduser().resolve()
-        if not resolved.is_file():
-            typer.echo(f"Error: cookies file not found: {resolved}", err=True)
-            raise typer.Exit(code=1)
+        ok_ck, msg_ck = validate_cookies_file(resolved)
+        if not ok_ck:
+            typer.echo(f"Warning: {msg_ck}", err=True)
+            if not resolved.is_file():
+                raise typer.Exit(code=1)
         cfg.cookies_file = str(resolved)
         cfg.cookies_browser = None
         changed = True
@@ -163,6 +197,15 @@ def cmd_config(
             raise typer.Exit(code=1)
         cfg.local_library_layout = norm_layout
         changed = True
+    if auto_upgrade is not None:
+        cfg.auto_upgrade_local_lossless = auto_upgrade
+        changed = True
+    if sync_playlists is not None:
+        cfg.sync_local_playlists = sync_playlists
+        changed = True
+    if m3u8 is not None:
+        cfg.write_m3u8 = m3u8
+        changed = True
     if musicbrainz is not None:
         cfg.enable_musicbrainz_enrichment = musicbrainz
         changed = True
@@ -175,20 +218,125 @@ def cmd_config(
             raise typer.Exit(code=1)
         cfg.prefetch_depth = prefetch_depth
         changed = True
+    if github_repo is not None:
+        cleaned_repo = github_repo.strip()
+        if not cleaned_repo:
+            cfg.github_repo = ""
+            changed = True
+        else:
+            norm_repo = _normalize_github_repo(cleaned_repo)
+            if not norm_repo:
+                typer.echo(
+                    f"Error: invalid GitHub repo '{github_repo}'. Use 'owner/repo'.",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            cfg.github_repo = norm_repo
+            changed = True
+    if auto_update is not None:
+        cfg.auto_check_updates = auto_update
+        changed = True
 
     if changed:
         cfg.save()
 
     runtimes = ", ".join(detect_js_runtimes().keys()) or "none detected (install deno or node)"
-    typer.echo(f"Worker URL   {cfg.worker_url}")
-    typer.echo(f"Key ID       {cfg.key_id}")
-    typer.echo(f"Hostname     {cfg.hostname}")
-    typer.echo(f"JS Runtime   {runtimes}")
-    typer.echo(f"Cookies File {cfg.cookies_file or 'none'}")
-    typer.echo(f"Cookies Brws {cfg.cookies_browser or 'none'}")
-    typer.echo(f"Library Dir  {cfg.local_library_dir or 'none'} ({cfg.local_library_layout})")
-    typer.echo(f"MusicBrainz  {'enabled' if cfg.enable_musicbrainz_enrichment else 'disabled'}")
-    typer.echo(f"Prefetch     {cfg.prefetch_depth} track(s)")
+    typer.echo(f"Worker URL    {cfg.worker_url}")
+    typer.echo(f"Key ID        {cfg.key_id}")
+    typer.echo(f"Hostname      {cfg.hostname}")
+    typer.echo(f"JS Runtime    {runtimes}")
+    typer.echo(f"Cookies File  {cfg.cookies_file or 'none'}")
+    typer.echo(f"Cookies Brws  {cfg.cookies_browser or 'none'}")
+    typer.echo(f"Library Dir   {cfg.local_library_dir or 'none'} ({cfg.local_library_layout})")
+    typer.echo(f"Auto Upgrade  {'enabled' if cfg.auto_upgrade_local_lossless else 'disabled'}")
+    typer.echo(f"Sync Folders  {'enabled' if cfg.sync_local_playlists else 'disabled'} (m3u8: {'on' if cfg.write_m3u8 else 'off'})")
+    typer.echo(f"MusicBrainz   {'enabled' if cfg.enable_musicbrainz_enrichment else 'disabled'}")
+    typer.echo(f"Prefetch      {cfg.prefetch_depth} track(s)")
+    typer.echo(f"GitHub Repo   {cfg.github_repo or 'not configured'}")
+    typer.echo(f"Auto Update   {'enabled' if cfg.auto_check_updates else 'disabled'}")
+
+
+@app.command("update")
+def cmd_update(
+    check_only: bool = typer.Option(
+        False, "--check", help="Only check for a newer GitHub Release without installing"
+    ),
+    repo: str | None = typer.Option(
+        None, "--repo", help="GitHub repository ('owner/repo'); defaults to configured github_repo"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip interactive confirmation prompt before installing"
+    ),
+) -> None:
+    """Check GitHub Releases for a newer version of Melora Node and install with SHA-256 verification."""
+    target_repo = (repo or "").strip()
+    if not target_repo and NodeConfig.exists():
+        try:
+            target_repo = NodeConfig.load().github_repo
+        except Exception:
+            target_repo = ""
+
+    if not target_repo:
+        typer.echo(
+            "No GitHub repository configured. Set one with `melora-node config --github-repo owner/repo` "
+            "or pass `--repo owner/repo`.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        info = check_for_update(target_repo, current_version=__version__)
+    except Exception as exc:
+        typer.echo(f"Update check failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Repository       {info.repo}")
+    typer.echo(f"Current Version  v{info.current_version}")
+    typer.echo(f"Latest Release   v{info.latest_version} ({info.tag_name})")
+
+    if not info.is_update_available:
+        typer.echo("You are already running the latest version.")
+        raise typer.Exit(code=0)
+
+    typer.echo(f"Release Page     {info.html_url}")
+    if info.asset_name:
+        mb = info.asset_size / (1024 * 1024) if info.asset_size > 0 else 0.0
+        typer.echo(f"Platform Asset   {info.asset_name} ({mb:.1f} MB)")
+    else:
+        typer.echo("Platform Asset   none published for this OS/architecture")
+
+    if check_only:
+        raise typer.Exit(code=0)
+
+    if not is_frozen_binary():
+        typer.echo("")
+        typer.echo(
+            "Running from a Python source/editable install. Update with:\n"
+            "  git pull && pip install -e ./node"
+        )
+        raise typer.Exit(code=0)
+
+    if not yes:
+        confirmed = typer.confirm(
+            f"Download, verify SHA-256, and install v{info.latest_version}?",
+            default=True,
+        )
+        if not confirmed:
+            typer.echo("Update cancelled.")
+            raise typer.Exit(code=0)
+
+    def _on_prog(done: int, total: int) -> None:
+        if total > 0 and done == total:
+            typer.echo(f"Downloaded {done / (1024 * 1024):.1f} MB — verifying SHA-256...")
+
+    try:
+        staged = download_and_stage_update(info, on_progress=_on_prog)
+        typer.echo(f"SHA-256 verified ({staged.sha256[:16]}...)")
+        result = apply_staged_update(staged)
+        typer.echo(result.message)
+    except Exception as exc:
+        typer.echo(f"Update installation failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 async def _run_plain(cfg: NodeConfig, watch: bool) -> list[str]:

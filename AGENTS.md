@@ -1,19 +1,21 @@
-# Melora v2.1 — Engineering & Production Codebase Rules
+# Melora v2.2 — Engineering & Production Codebase Rules
 
-These rules govern all changes across the **Melora v2.1** split-plane repository (`worker/` + `node/`). Both components share strict security, Telegram Bot API, and Cloudflare Workers Free Tier invariants.
+These rules govern all changes across the **Melora v2.2** split-plane repository (`worker/` + `node/`). Both components share strict security, Telegram Bot API, and Cloudflare Workers Free Tier invariants.
 
 ## 1. Split-Plane Architecture Invariants
 
 - **Strict Responsibility Split**:
-  - `worker/` (Cloudflare Workers + D1): Control plane ONLY. Handles Telegram webhooks, bot UI menus, zero-decompression Exportify ZIP central-directory inspection, D1 metadata/job queue state, and signed `/api/node/*` endpoints. **Never** run audio matching, `yt-dlp`, `ffmpeg`, media transcoding, or large file streaming inside the Worker.
-  - `node/` (Python 3.12+ Local Media Node): Heavy execution plane ONLY. Runs `ytmusicapi` + `rapidfuzz` matching, `yt-dlp` M4A download, `ffmpeg` 320x320 JPEG cover normalization, `mutagen` MP4 tagging, and Telegram Bot API media uploads (`#backend` indexing + 10-track Frontend bundles).
+  - `worker/` (Cloudflare Workers + D1): Control plane ONLY. Handles Telegram webhooks, emoji-free bot UI menus, zero-decompression Exportify ZIP central-directory inspection, 3-tier D1 quota circuit breaker, serverless Cloud Soft Rebuild workflows, D1 metadata/job queue state, and signed `/api/node/*` endpoints. **Never** run audio matching, `yt-dlp`, `ffmpeg`, media transcoding, or large file streaming inside the Worker.
+  - `node/` (Python 3.12+ Local Media Node): Heavy execution plane ONLY. Runs Priority-0 local library scanning/upgrades, optional plugin providers, `ytmusicapi` + `rapidfuzz` matching, `yt-dlp` M4A download, SSRF-checked direct URL fetches, `ffmpeg` 320x320/640x640 JPEG cover normalization, `mutagen` rich MP4 tagging, SHA-256 verified GitHub Releases auto-updating, and Telegram Bot API media uploads (`#backend` indexing + 10-track Frontend bundles + surgical `editMessageMedia`).
 - **Zero-Trust Credential Model**:
   - `BOT_TOKEN`, `TG_WEBHOOK_SECRET`, `JWT_SECRET`, and `OWNER_ID` live strictly in Cloudflare Worker Secrets (Dashboard Variables & Secrets / `wrangler secret put`) — **never** in `wrangler.jsonc`, `node/config.json`, or source files.
   - Local node Ed25519 private keys live strictly in the OS keyring (`melora-node-ed25519` via `keyring`); `BOT_TOKEN` and session JWTs live strictly in RAM (`SessionVault`) and are never written to disk or logged (`repr()` must redact secrets).
-  - Non-secret node config (`~/.melora/config.json`) stores only `worker_url`, `key_id`, `hostname`, and local preferences (`cookies_*`, `local_library_*`, `enable_musicbrainz_enrichment`, `prefetch_depth`).
+  - Non-secret node config (`~/.melora/config.json`) stores only `worker_url`, `key_id`, `hostname`, and local preferences (`cookies_*`, `local_library_*`, `auto_upgrade_local_lossless`, `sync_local_playlists`, `write_m3u8`, `enable_musicbrainz_enrichment`, `prefetch_depth`, `github_repo`, `auto_check_updates`).
 - **Single-Owner Authorization**:
-  - All Telegram updates (`message`, `callback_query`) must enforce `ctx.from?.id === Number(env.OWNER_ID)` in middleware before touching D1 state.
+  - All Telegram updates (`message`, `callback_query`, `message_reaction`) must enforce `ctx.from?.id === Number(env.OWNER_ID)` in middleware before touching D1 state.
   - Note: Owner must not enable Telegram's "Remain Anonymous" admin toggle in linked Frontend/Backend supergroups (`ctx.from.id` becomes `1087968824`).
+- **Emoji-Free Minimal UI**:
+  - Never add decorative UI emojis to Telegram inline buttons, menu headers, status cards, changelogs, forum topics (color-only), CLI output, or Tkinter Desktop GUI widgets. Native Telegram `message_reaction` emojis are permitted strictly for `/random` scoring in `worker/src/bot/commands/random.ts`.
 
 ## 2. Cross-Plane Contract Rules (`worker/` <-> `node/`)
 
@@ -25,10 +27,10 @@ These rules govern all changes across the **Melora v2.1** split-plane repository
   - `playlists.slug` is always lowercase filename (`<name>.csv`). Normalize slugs at API boundaries (`toLowerCase()` / `.lower()`).
   - `tracks.spotify_uri` is the immutable primary key; `playlist_tracks` tracks `(playlist_slug, position)` 0-based order with `bundle_index = floor(position / 10)`.
 - **Telegram Bot API Hard Limits**:
-  - Downloads via `getFile` are capped at **20 MB** (enforce `<= 19 MB` guard on both `.zip` and `.csv` uploads).
+  - Downloads via `getFile` are capped at **20 MB** (enforce `<= 19 MB` guard on both `.zip` and `.csv` uploads, and `<= 20 MB` on Telegram audio overrides).
   - Audio uploads (`sendAudio`) are capped at **50 MB** (enforce `MAX_UPLOAD_BYTES = 48 MB` and `MAX_THUMB_BYTES = 195 KB`).
-  - Per-group message rate limit is **20 msg/min** (enforce `<= 19 req/min` dual sliding-window buckets for Frontend and Backend).
-  - Bot `deleteMessages` cannot delete messages **>= 48h old** (enforce `DELETE_WINDOW_SEC = 47 * 3600` buffer and fall back to Zero-Downtime Topic Rotation via `createForumTopic` -> publish -> `deleteForumTopic` -> `editForumTopic`).
+  - Per-group message rate limit is **20 msg/min** (enforce isolated dual sliding-window buckets: Frontend `20 / 64.0s` and Backend `19 / 60.5s`).
+  - Bot `deleteMessages` cannot delete messages **>= 48h old** (enforce `DELETE_WINDOW_SEC = 47 * 3600` buffer, use surgical `editMessageMedia` for <=10 in-place swaps, and fall back to Zero-Downtime Topic Rotation via `createForumTopic` -> pin header -> publish -> `deleteForumTopic` -> `editForumTopic`).
   - Inline keyboard `callback_data` must stay **<= 64 bytes** (store transient payloads in `ui_state` keyed by short random hex IDs).
   - HTML messages must stay **<= 4096 chars** (escape all dynamic text via `esc()` / `html.escape()`; split multi-section changelogs strictly on safe boundaries).
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -11,8 +12,8 @@ from urllib.parse import urlparse
 CONFIG_DIR = Path.home() / ".melora"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 STAGING_ROOT = CONFIG_DIR / "staging"
-VALID_LIBRARY_LAYOUTS = ("flat", "playlist", "artist", "artist_album")
-
+VALID_LIBRARY_LAYOUTS = ("playlist", "flat", "artist", "artist_album", "vault")
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 MIN_PREFETCH_DEPTH = 1
 MAX_PREFETCH_DEPTH = 4
@@ -29,6 +30,20 @@ def _validate_worker_url(raw_url: str) -> str:
     return cleaned
 
 
+def _normalize_github_repo(raw_repo: str | None) -> str:
+    cleaned = (raw_repo or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("https://github.com/", "http://github.com/")):
+        cleaned = urlparse(cleaned).path.strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    cleaned = cleaned.strip("/")
+    if not _GITHUB_REPO_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
 @dataclass
 class NodeConfig:
     worker_url: str
@@ -41,6 +56,11 @@ class NodeConfig:
     local_library_layout: str = "flat"
     enable_musicbrainz_enrichment: bool = False
     prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
+    auto_upgrade_local_lossless: bool = False
+    sync_local_playlists: bool = True
+    write_m3u8: bool = False
+    github_repo: str = ""
+    auto_check_updates: bool = True
 
     def __post_init__(self) -> None:
         self.worker_url = _validate_worker_url(self.worker_url)
@@ -51,6 +71,7 @@ class NodeConfig:
         except (TypeError, ValueError):
             depth = DEFAULT_PREFETCH_DEPTH
         self.prefetch_depth = max(MIN_PREFETCH_DEPTH, min(MAX_PREFETCH_DEPTH, depth))
+        self.github_repo = _normalize_github_repo(self.github_repo)
 
     @classmethod
     def exists(cls) -> bool:
@@ -71,6 +92,13 @@ class NodeConfig:
         layout = str(raw.get("local_library_layout") or "flat").strip().lower()
         mb_enrich = bool(raw.get("enable_musicbrainz_enrichment", False))
         prefetch_raw = raw.get("prefetch_depth", DEFAULT_PREFETCH_DEPTH)
+        auto_up = bool(raw.get("auto_upgrade_local_lossless", False))
+        sync_pl_raw = raw.get("sync_local_playlists")
+        sync_pl = True if sync_pl_raw is None else bool(sync_pl_raw)
+        write_m3u8 = bool(raw.get("write_m3u8", False))
+        github_repo = str(raw.get("github_repo") or "").strip()
+        auto_check_raw = raw.get("auto_check_updates")
+        auto_check = True if auto_check_raw is None else bool(auto_check_raw)
         return cls(
             worker_url=str(raw["worker_url"]),
             key_id=str(raw["key_id"]),
@@ -82,15 +110,25 @@ class NodeConfig:
             local_library_layout=layout,
             enable_musicbrainz_enrichment=mb_enrich,
             prefetch_depth=prefetch_raw,
+            auto_upgrade_local_lossless=auto_up,
+            sync_local_playlists=sync_pl,
+            write_m3u8=write_m3u8,
+            github_repo=github_repo,
+            auto_check_updates=auto_check,
         )
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        defaults = {
+        defaults: dict[str, object] = {
             "mirror_local_library": True,
             "local_library_layout": "flat",
             "enable_musicbrainz_enrichment": False,
             "prefetch_depth": DEFAULT_PREFETCH_DEPTH,
+            "auto_upgrade_local_lossless": False,
+            "sync_local_playlists": True,
+            "write_m3u8": False,
+            "github_repo": "",
+            "auto_check_updates": True,
         }
         payload = {
             k: v

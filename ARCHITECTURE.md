@@ -1,6 +1,6 @@
 # Melora Architecture
 
-Melora v2.1 uses a strict **split-plane architecture** to combine 24/7 serverless Telegram availability on the **Cloudflare Workers Free Tier** with local, on-demand audio processing on the operator's computer.
+Melora v2.2 uses a strict **split-plane architecture** to combine 24/7 serverless Telegram availability on the **Cloudflare Workers Free Tier** with local, on-demand audio processing on the operator's computer.
 
 ---
 
@@ -9,26 +9,29 @@ Melora v2.1 uses a strict **split-plane architecture** to combine 24/7 serverles
 ```mermaid
 flowchart TB
     subgraph TG["Telegram Platform"]
-        DM["Owner DM<br/>Commands · Approvals · Alerts"]
-        FE["Frontend Supergroup<br/>1 Forum Topic per Playlist<br/>(10-track Audio Bundles)"]
+        DM["Owner DM<br/>Commands · Approvals · Alerts · /random"]
+        FE["Frontend Supergroup<br/>Lobby Index + 1 Forum Topic per Playlist<br/>(Pinned Header Card + 10-track Audio Bundles)"]
         BE["Backend Supergroup<br/>#ingest · #backend · #changelog · #dead-letter"]
     end
 
     subgraph CF["Control Plane · worker/ (Cloudflare Workers + D1)"]
         HTTP["Hono HTTP Router<br/>/telegram/webhook · /api/node/* · /setup · /health"]
-        BOT["grammY Bot Engine<br/>Single-Owner Gate · Inline Menus"]
+        BOT["grammY Bot Engine<br/>Single-Owner Gate · Emoji-Free Inline Menus · Reaction Tracking"]
         ZIP["Zero-Decompression ZIP Reader<br/>Central Directory Parser (<=19 MB)"]
+        QUOTA["3-Tier D1 Quota Circuit Breaker<br/>green / yellow / red + Adaptive Heartbeats"]
+        WF["Cloud Soft Rebuild Workflow<br/>Zero-Downtime Republish from #backend"]
         AUTH["Ed25519 Verifier + Nonce Replay Guard"]
-        D1[("Cloudflare D1 (SQLite + FTS5)<br/>playlists · tracks · playlist_tracks<br/>jobs · node_keys · sessions · auth_nonces")]
+        D1[("Cloudflare D1 (SQLite + FTS5)<br/>playlists · tracks · playlist_tracks · track_reactions<br/>jobs · node_keys · sessions · auth_nonces · d1_quota")]
     end
 
     subgraph LOCAL["Execution Plane · node/ (Python 3.12+ Desktop App & CLI)"]
         GUI["Tkinter + ttk Desktop App<br/>Thread-Safe NodeController Queue Bridge"]
+        UPD["Verified Auto-Updater<br/>GitHub Releases + SHA256SUMS + Safe Archive Swap"]
         RUNNER["Async Engine<br/>runner · job_handlers · sync_pipeline · models"]
-        LIB["Priority-0 Local Scanner<br/>Parallel ThreadPoolExecutor (FLAC/WAV/ALAC/M4A)"]
-        MATCH["3-Tier Audio Matcher<br/>ISRC -> Fuzzy -> MusicBrainz -> #dead-letter"]
-        MEDIA["Media Pipeline<br/>yt-dlp + ffmpeg 320x320 Cover + Mutagen"]
-        UPLOAD["Telegram Media Client<br/>Dual 19 rpm Buckets + Topic Rotation"]
+        LIB["Priority-0 Local Scanner<br/>Parallel ThreadPoolExecutor + Quality Auto-Upgrade + melora.json"]
+        MATCH["3-Tier Audio Matcher + Plugins<br/>Local -> Plugins -> ISRC -> Fuzzy -> MusicBrainz -> #dead-letter"]
+        MEDIA["Media Pipeline<br/>yt-dlp + SSRF-Safe Direct URL + ffmpeg Cover + Rich MP4 Tags"]
+        UPLOAD["Telegram Media Client<br/>Frontend 20/64s + Backend 19/60.5s + editMessageMedia + Rotation"]
         KEYRING[("OS Keyring<br/>Ed25519 Private Key")]
         VAULT["RAM-Only SessionVault<br/>session_jwt + BOT_TOKEN"]
     end
@@ -37,11 +40,14 @@ flowchart TB
     BE <-->|Webhook / Bot API| HTTP
     HTTP --> BOT
     BOT --> ZIP
+    BOT --> WF
     HTTP --> AUTH
     BOT <--> D1
     AUTH <--> D1
+    QUOTA <--> D1
 
     GUI <--> RUNNER
+    GUI <--> UPD
     RUNNER <-->|Signed HTTP/2 + Bearer JWT| AUTH
     RUNNER --> KEYRING
     RUNNER --> VAULT
@@ -50,7 +56,7 @@ flowchart TB
     RUNNER --> MEDIA
     RUNNER --> UPLOAD
     UPLOAD -->|sendAudio / sendMediaGroup| BE
-    UPLOAD -->|sendMediaGroup / Forum Topics| FE
+    UPLOAD -->|sendMediaGroup / editMessageMedia / Forum Topics| FE
 ```
 
 ---
@@ -60,8 +66,8 @@ flowchart TB
 | Boundary | Control Plane (`worker/`) | Execution Plane (`node/`) |
 | --- | --- | --- |
 | **Runtime** | Cloudflare Workers Free Tier (10 ms CPU, 128 MB RAM) | Operator desktop (Windows / macOS / Linux, Python 3.12+) |
-| **Always On** | Yes (serverless webhook + daily cleanup cron) | No (manual launch, Drain & Exit or optional Watch Mode) |
-| **Persistent State** | Cloudflare D1 SQLite (`0001`–`0006` migrations) | Non-secret `~/.melora/config.json` + OS Keyring private key |
+| **Always On** | Yes (serverless webhook + Cloud Soft Rebuild Workflow + daily cleanup cron) | No (manual launch, Drain & Exit or optional Watch Mode) |
+| **Persistent State** | Cloudflare D1 SQLite (`0001`–`0010` migrations) | Non-secret `~/.melora/config.json` + OS Keyring private key |
 | **Secrets Stored** | `BOT_TOKEN`, `OWNER_ID`, `TG_WEBHOOK_SECRET`, `JWT_SECRET` | Ed25519 private key in OS Keyring; session tokens in RAM only |
 | **Explicitly Forbidden** | `yt-dlp`, `ffmpeg`, audio transcoding, ZIP decompression | Hardcoded bot tokens, unauthenticated endpoints, disk secret writes |
 
@@ -85,7 +91,7 @@ sequenceDiagram
     Note over Node: Unlock RAM-only SessionVault (never written to disk)
     loop Active Session
         Node->>Worker: POST /api/node/lease & /api/node/heartbeat (Ed25519 + JWT)
-        Node->>Worker: POST /api/node/commit/tracks & /api/node/commit/playlist
+        Node->>Worker: POST /api/node/commit/tracks, /commit/playlist, /playlist/patch-tracks
     end
     Node->>Worker: POST /api/node/session/end
     Note over Node: Purge ~/.melora/staging/ and zero SessionVault RAM
@@ -108,10 +114,12 @@ Every request to `/api/node/*` includes four headers verified in lockstep betwee
 
 ## 4. Control Plane Internals (`worker/`)
 
-- **Zero-Decompression Exportify ZIP Inspection (`src/utils/zip.ts`)**: Reads only the ZIP End of Central Directory (EOCD) and Central Directory headers to list `.csv` entries and filter ignored playlists inside Cloudflare's Free Tier CPU budget—never inflating payload bytes in the Worker.
-- **Concurrent Ingest Lookups (`src/bot/ingest.ts`)**: Coalesces `listPlaylists` and `getActiveIgnorePatterns` via `Promise.all` before rendering the inline playlist picker.
-- **Compact Callback Payloads (`src/db/queries.ts`)**: Telegram restricts `callback_data` to `<= 64 bytes`. Transient picker and confirmation state is stored in `ui_state` keyed by short random hex tokens and garbage-collected by the daily cron (`0 3 * * *`).
-- **Full-Text Track Search (`migrations/0002_fts_and_indexes.sql`)**: FTS5 virtual table indexes `#backend` tracks for instant `/find <query>` lookups from Telegram DM.
+- **3-Tier D1 Quota Circuit Breaker (`src/db/quota.ts`)**: Aggregates D1 `rows_read`, `rows_written`, and `db_size_bytes` per UTC day (`green` -> `yellow` -> `red`). Dynamically lengthens node heartbeat intervals (`20s` / `45s` / `60s`), suppresses non-essential card edits under pressure, and pauses new job leases with HTTP `503 quota_exceeded` before hard D1 exhaustion.
+- **Cloud Soft Rebuild Workflow (`src/workflows/soft_rebuild.ts`)**: Republishes an existing playlist directly from cached `#backend` `file_id`s in a durable Cloudflare Workflow while setting a dual-plane `cloud_busy` lock so the local node pauses leasing cleanly.
+- **Pinned Showcase Headers & Frontend Lobby (`src/bot/headers.ts`)**: Maintains Message #1 pinned playlist cards (track count, runtime, size, quality ratio, `<tg-time>` sync stamp) and a pinned Frontend Lobby index.
+- **Zero-Decompression Exportify ZIP Inspection (`src/utils/zip.ts`)**: Reads only the ZIP EOCD and Central Directory headers to list `.csv` entries and filter ignored playlists inside Cloudflare's Free Tier CPU budget.
+- **Native Reaction Discovery (`src/bot/commands/random.ts`)**: Stores native Telegram `message_reaction` events in `track_reactions` and powers weighted `/random` discovery without decorative UI emojis.
+- **Full-Text Track Search (`migrations/0002_fts_and_indexes.sql`)**: FTS5 virtual table indexes `#backend` tracks for instant `/find <query>` lookups.
 
 ---
 
@@ -121,23 +129,27 @@ Every request to `/api/node/*` includes four headers verified in lockstep betwee
 
 | Module | Responsibility |
 | --- | --- |
-| `runner.py` | `NodeRunner` session lifecycle, job leasing, 10s/25s heartbeats, remote commands (`PAUSE`, `RESUME`, `ABORT_JOB`, `SHUTDOWN`), clean teardown |
-| `job_handlers.py` | `sync`, `soft_rebuild`, `hard_rebuild`, and `override` job orchestration; parallelized rename detection (`asyncio.gather` bounded by `Semaphore(4)`); removal policies |
-| `sync_pipeline.py` | Per-playlist track resolution, configurable lookahead prefetch (`1–4` tracks), bounded background local backfill queue (`maxsize=32`), batched D1 track commits (every 10 tracks or 15s) |
-| `models.py` | `LiveSnapshot`, `RunEvent`, human-readable byte/ETA/speed formatters, and Telegram HTML caption builder |
-| `local_lib.py` | Thread-safe Priority-0 local library scanner (parallel `ThreadPoolExecutor` over uncached audio files) and crash-safe atomic archive writer (`flat`, `playlist`, `artist`, `artist_album`) |
-| `matcher.py` | Tier 1 exact ISRC (`±5s`) → Tier 2 normalized title/artist `rapidfuzz` (`>= 78%`) → optional Tier 2.5 MusicBrainz ISRC alias fallback → Tier 3 `#dead-letter` escalation |
-| `media.py` | Native M4A download via `yt-dlp` (Deno-first / Node.js fallback), parallel cover fetch + `ffmpeg` 320x320 JPEG normalization (`<= 195 KB`), lossless 16-bit ALAC packaging, `mutagen` MP4 tagging (`<= 48 MB`) |
-| `bundler.py` | Prefix-preserving 10-track bundle diffing (`(first_diff // 10) * 10`) and **Zero-Downtime Topic Rotation** when edits touch messages older than Telegram's 47-hour safe deletion window |
-| `tg_upload.py` | Isolated dual sliding-window rate limiters (`<= 19 req/min` each for Frontend and Backend) with multipart stream rewinding on retries |
+| `runner.py` | `NodeRunner` session lifecycle, job leasing (`quota_paused` / `cloud_busy` aware), adaptive heartbeats, plugin loading, remote commands (`PAUSE`, `RESUME`, `ABORT_JOB`, `SHUTDOWN`), clean teardown |
+| `job_handlers.py` | `sync`, `soft_rebuild`, `hard_rebuild`, and `override` (`yt_url`, `direct_url`, `tg_file`) orchestration; parallelized rename detection; cross-playlist upgrade fan-out; removal policies |
+| `sync_pipeline.py` | Per-playlist track resolution, configurable lookahead prefetch (`1–4` tracks), local quality auto-upgrades, surgical in-place `editMessageMedia`, pinned header cards, bounded local backfill queue, batched D1 commits |
+| `models.py` | `LiveSnapshot`, `RunEvent`, human-readable byte/ETA/speed formatters, pinned playlist header HTML, and `#backend` caption builder |
+| `local_lib.py` | Thread-safe Priority-0 local library scanner (parallel `ThreadPoolExecutor` + inode dedupe), quality comparator, `vault` promotion, ordered hardlinked playlist folders, unified `melora.json`, optional `.m3u8` |
+| `providers/base.py` | Optional `AudioProvider` plugin protocol and safe discovery under `~/.melora/plugins/*.py` |
+| `matcher.py` | Tier 1 exact ISRC (`±5s`) → Tier 2 normalized title/artist `rapidfuzz` (`>= 78%`, zero-duration guard, collab-artist splitting) → optional Tier 2.5 MusicBrainz ISRC alias fallback → Tier 3 `#dead-letter` escalation |
+| `media.py` | Native M4A download via `yt-dlp` (Deno-first / Node.js fallback), SSRF/private-IP-checked direct audio URL downloader, Netscape cookie validator, `ffmpeg` 320x320/640x640 JPEG cover normalizer, 16-bit ALAC packaging, rich MP4 tagging (`genre`, `label`, `copyright`, `bpm`) |
+| `bundler.py` | Prefix-preserving 10-track bundle diffing, surgical `apply_in_place_edits` (`<= 10` edits via `editMessageMedia`), and crash-safe Zero-Downtime Topic Rotation |
+| `tg_upload.py` | Isolated dual sliding-window rate limiters (Frontend `20 / 64.0s`, Backend `19 / 60.5s`) with multipart stream rewinding and color-only forum topic management |
+
+### Verified Auto-Updater (`src/melora_node/updater.py`)
+
+- Validates `github_repo` strictly (`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`) and restricts asset downloads to HTTPS GitHub release hosts.
+- Compares SemVer tags (`vX.Y.Z`) and requires an exact `SHA256SUMS.txt` match via `hmac.compare_digest` before extracting.
+- Rejects absolute paths, `..` traversal, symlinks, and special files in `.zip` and `.tar.gz` archives.
+- For frozen PyInstaller binaries, launches an OS-specific swap-and-relaunch helper (`shlex.quote` on POSIX, single-quoted PowerShell paths on Windows) after the app exits cleanly.
 
 ### Desktop UI Threading Model (`src/melora_node/gui/`)
 
-Tkinter widgets must only be mutated from the main GUI thread. `NodeController` (`gui/bridge.py`) owns a single background daemon thread running an `asyncio` event loop and communicates exclusively through a thread-safe `queue.Queue[UiMessage]` polled every `60ms` by `MeloraDesktopApp` (`gui/app.py`):
-
-- Zero blocking network or `ffmpeg` calls on the UI thread
-- Immutable point-in-time `LiveSnapshot` copies prevent cross-thread races
-- Window close (`WM_DELETE_WINDOW`) triggers graceful shutdown, revokes the active Worker session, zeros `SessionVault`, and purges `~/.melora/staging/`
+Tkinter widgets are mutated strictly on the main GUI thread. `NodeController` (`gui/bridge.py`) runs the `asyncio` session and GitHub update checks on background daemon threads, communicating via a thread-safe `queue.Queue[UiMessage]` polled every `60ms` by `MeloraDesktopApp` (`gui/app.py`).
 
 ---
 
@@ -145,9 +157,9 @@ Tkinter widgets must only be mutated from the main GUI thread. `NodeController` 
 
 | Telegram Limit | Melora Enforcement |
 | --- | --- |
-| `getFile` download <= 20 MB | Rejects `.zip` / `.csv` ingest files > 19 MB |
+| `getFile` download <= 20 MB | Rejects `.zip` / `.csv` ingest files > 19 MB; cloud hot-swap guards <= 20 MB |
 | `sendAudio` upload <= 50 MB | `MAX_UPLOAD_BYTES = 48 MB`, `MAX_THUMB_BYTES = 195 KB` |
-| Group rate limit <= 20 msg/min | Dual isolated `GroupRateLimiter(max_per_minute=19)` buckets |
-| `deleteMessages` < 48 hours old | `DELETE_WINDOW_SEC = 47 * 3600` + Zero-Downtime Topic Rotation |
+| Group rate limit <= 20 msg/min | Isolated `GroupRateLimiter` buckets (Frontend `20 / 64.0s`, Backend `19 / 60.5s`) |
+| `deleteMessages` < 48 hours old | `DELETE_WINDOW_SEC = 47 * 3600`, surgical `editMessageMedia`, + Zero-Downtime Topic Rotation |
 | Inline `callback_data` <= 64 bytes | Short hex IDs backed by D1 `ui_state` |
-| HTML message <= 4096 chars | Escaped dynamic text + safe section chunking for changelogs |
+| HTML message <= 4096 chars | Escaped dynamic text + safe section/blockquote chunking |

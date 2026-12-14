@@ -4,6 +4,39 @@ All notable changes to Melora are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-14
+
+### Added
+- **Verified GitHub Releases Auto-Updater (`node/src/melora_node/updater.py`)**:
+  - Checks GitHub Releases on desktop startup (configurable via `github_repo` and `auto_check_updates`) and prompts before installing via the new `UpdateDialog` (plus a manual **Updates** header button and `melora-node update [--check] [--repo owner/repo]` CLI command).
+  - Enforces HTTPS-only GitHub download hosts, strict SHA-256 verification against `SHA256SUMS.txt` using constant-time comparison, zip-slip / tar path-traversal confinement, and safe OS-specific swap-and-relaunch scripts for frozen PyInstaller builds (with `git pull && pip install -e ./node` guidance for source installs).
+- **3-Tier Cloudflare D1 Free Tier Circuit Breaker (`worker/src/db/quota.ts`, migration `0008`)**:
+  - Tracks daily D1 row reads/writes and database size across `green` / `yellow` / `red` tiers with adaptive heartbeat intervals (`20s` / `45s` / `60s`), automatic progress-card throttling, HTTP `503 quota_exceeded` signaling, and `/status` quota diagnostics.
+- **Cloud Soft Rebuild Workflow (`worker/src/workflows/soft_rebuild.ts`)**:
+  - Serverless Cloudflare Workflow executing zero-downtime Frontend Soft Rebuilds directly from `#backend` `file_id`s with a dual-plane lock (`cloud_busy`) preventing concurrent local node leasing conflicts.
+- **Pinned Showcase Headers & Frontend Lobby Index (`worker/src/bot/headers.ts`, migrations `0008`–`0009`)**:
+  - Automatic Message #1 pinned playlist stat cards (tracks, runtime, size, quality mix, live `<tg-time>` sync timestamp) and a pinned Frontend Lobby index with direct deep links to every active playlist topic.
+- **Discovery & Native Telegram Reactions (`worker/src/bot/commands/random.ts`, migration `0010`)**:
+  - Added `/random` weighted discovery across `#backend` tracks using native Telegram `message_reaction` scoring (`track_reactions`) with instant play/reroll controls.
+- **Local Library Quality Auto-Upgrade, `vault` Layout, & Playlist Sync (`node/src/melora_node/engine/local_lib.py`)**:
+  - Compares local master quality (lossless FLAC/WAV/ALAC/AIFF or high-bitrate lossy) against cached `#backend` tracks (`auto_upgrade_local_lossless`), upgrades `#backend`, and fans out updates across all affected Frontend playlists in place via `editMessageMedia`.
+  - Added `vault` archive layout, ordered hardlinked playlist folders tracked by a unified `melora.json` manifest, and optional `.m3u8` export.
+- **Surgical In-Place `editMessageMedia` Updates (`bundler.py`, `/api/node/playlist/patch-tracks`)**:
+  - Swaps up to 10 changed tracks in place without triggering full topic rotation or hitting Telegram's 48-hour delete cutoff.
+- **External Audio Provider Plugin Hook (`node/src/melora_node/engine/providers/`)**:
+  - Safe optional plugin loader discovering `AudioProvider` modules in `~/.melora/plugins/*.py`.
+- **Direct Audio URL & Telegram File Overrides (`media.py`, `ingest.ts`, `job_handlers.py`)**:
+  - Supports replying to `#dead-letter` or `#backend` tracks with a direct HTTPS audio link (protected by SSRF/private-IP validation) or an uploaded audio file (with cloud hot-swap for Telegram files `<= 20 MB`).
+- **Rich MP4 Metadata Tagging & Cookie Validation (`parser.py`, `media.py`)**:
+  - Parses Exportify genre, record label, copyright, and BPM/tempo fields into MP4 atoms when `richMetadata` is enabled; validates Netscape `cookies.txt` YouTube auth tokens and expiry.
+
+### Changed
+- **Emoji-Free Minimal UI Across Bot & Desktop App**:
+  - Removed all decorative UI emojis from Telegram inline buttons, command headers, status cards, changelogs, forum topics (color-only `topics.ts` / `topics.py`), CLI output, and Tkinter Desktop GUI while preserving native Telegram `message_reaction` emoji scoring for `/random`.
+- **Frontend Rate Limiter Tuning**: Updated Frontend sliding-window bucket to `20 slots / 64.0s` so back-to-back 10-track `sendMediaGroup` bundles publish smoothly while absorbing clock skew.
+- **Release Workflow & Packaging**: Updated `node/packaging/melora_node.spec` hiddenimports and `.github/workflows/release.yml` to support publishing Windows, macOS, and Linux bundles + `SHA256SUMS.txt` on both tag pushes (`v*`) and manual `workflow_dispatch`.
+- **Migrations**: Added D1 migrations `0007_maintenance_indexes.sql`, `0008_header_and_quota.sql`, `0009_v25_showcase_and_metadata.sql`, and `0010_reactions_and_random.sql`.
+
 ## [2.1.0] - 2026-12-13
 
 ### Added

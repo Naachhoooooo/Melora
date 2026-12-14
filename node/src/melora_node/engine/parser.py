@@ -1,4 +1,4 @@
-"""Exportify CSV & ZIP parser preserving exact row order, explicit flags, normalized ISRCs, and SHA-256."""
+"""Exportify CSV & ZIP parser preserving exact row order, explicit flags, normalized ISRCs, rich metadata, and SHA-256."""
 
 from __future__ import annotations
 
@@ -26,6 +26,11 @@ class CsvTrack:
     duration_ms: int
     isrc: str | None
     explicit: bool | None = None
+    label: str = ""
+    copyrights: str = ""
+    album_genres: str = ""
+    artist_genres: str = ""
+    tempo: float | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +109,15 @@ def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist
             dur_ms = int(float((row.get("Track Duration (ms)") or "0").strip() or "0"))
         except ValueError:
             dur_ms = 0
+        tempo_val: float | None = None
+        raw_tempo = (row.get("Tempo") or "").strip()
+        if raw_tempo:
+            try:
+                t_f = float(raw_tempo)
+                if 20.0 <= t_f <= 300.0:
+                    tempo_val = t_f
+            except ValueError:
+                tempo_val = None
 
         tracks.append(
             CsvTrack(
@@ -117,6 +131,11 @@ def parse_exportify_csv_bytes(filename: str, raw_bytes: bytes) -> ParsedPlaylist
                 duration_ms=dur_ms,
                 isrc=isrc_norm,
                 explicit=explicit,
+                label=(row.get("Label") or "").strip(),
+                copyrights=(row.get("Copyrights") or "").strip(),
+                album_genres=(row.get("Album Genres") or "").strip(),
+                artist_genres=(row.get("Artist Genres") or "").strip(),
+                tempo=tempo_val,
             )
         )
         pos += 1

@@ -1,13 +1,16 @@
-"""Zero-transcode M4A downloader (yt-dlp + Deno/Node fallback), parallel ffmpeg art normalizer, mutagen tagger."""
+"""Zero-transcode M4A downloader (yt-dlp + Deno/Node fallback), direct URL SSRF-safe fetcher, ffmpeg art normalizer, rich mutagen tagger."""
 
 from __future__ import annotations
 
 import atexit
+import base64
 import hashlib
 import importlib.util
+import ipaddress
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -17,9 +20,12 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 import yt_dlp
+from mutagen import File as MutagenFile
+from mutagen.flac import FLAC, Picture
 from mutagen.mp4 import AtomDataType, MP4, MP4Cover, MP4FreeForm
 
 from ..config import STAGING_ROOT
@@ -29,14 +35,62 @@ MAX_UPLOAD_BYTES = 48 * 1024 * 1024  # 48 MB guard below Telegram's 50 MB Bot AP
 MAX_THUMB_BYTES = 195 * 1024         # Strictly below Telegram's 200 KB thumbnail limit
 MAX_EMBED_COVER_BYTES = 512 * 1024   # HD cover art budget embedded directly in M4A covr atom
 ALAC_SKIP_DURATION_SEC = 540         # >9m stereo 16-bit/44.1kHz ALAC almost always exceeds 48 MB; encode 256k AAC directly
+MAX_DIRECT_AUDIO_DOWNLOAD_BYTES = 200 * 1024 * 1024
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _BOT_CHECK_RE = re.compile(
     r"confirm you['’]?re not a bot|sign in to confirm", re.IGNORECASE
 )
+_YT_AUTH_COOKIE_NAMES = {"__Secure-3PSID", "SAPISID", "LOGIN_INFO", "SID"}
+_COPYRIGHT_NOISE_RE = re.compile(r"\b(?:C\s*(?:©|\(C\))|P\s*(?:℗|\(P\)))\s*", re.IGNORECASE)
 
 
 class BotCheckError(RuntimeError):
     """Raised when YouTube gates downloads behind a sign-in / anti-bot check."""
+
+
+def validate_cookies_file(path: str | Path) -> tuple[bool, str]:
+    """Inspect a Netscape cookies.txt for valid YouTube authentication cookies and expiry."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return False, f"File not found: {p}"
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return False, f"Could not read cookies file: {exc}"
+
+    now = int(time.time())
+    yt_entries = 0
+    valid_auth = 0
+    expired_auth = 0
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].lower()
+        if "youtube.com" not in domain and "google.com" not in domain:
+            continue
+        yt_entries += 1
+        name = parts[5]
+        try:
+            exp = int(parts[4])
+        except ValueError:
+            exp = 0
+        if name in _YT_AUTH_COOKIE_NAMES:
+            if exp == 0 or exp > now:
+                valid_auth += 1
+            else:
+                expired_auth += 1
+
+    if yt_entries == 0:
+        return False, "No YouTube/Google entries found (expected tab-separated Netscape cookies.txt)"
+    if valid_auth == 0 and expired_auth > 0:
+        return False, f"YouTube auth cookies are expired ({expired_auth} expired) — re-export fresh cookies"
+    if valid_auth == 0:
+        return False, "Missing signed-in YouTube auth cookies (SID/SAPISID/__Secure-3PSID)"
+    return True, f"Valid ({yt_entries} YT/Google cookies, {valid_auth} active auth tokens)"
 
 
 def _strip_ansi(text: str) -> str:
@@ -188,14 +242,14 @@ def _render_jpeg(
     return out_path if out_path.exists() and out_path.stat().st_size <= max_bytes else None
 
 
-def _prepare_cover_art(cover_url: str, work_dir: Path) -> tuple[Path | None, Path | None]:
-    """Return (hd_embed_cover_640, tg_thumbnail_320) generated in a single ffmpeg pass when possible."""
-    if not cover_url:
+def _normalize_cover_bytes(raw_bytes: bytes, work_dir: Path) -> tuple[Path | None, Path | None]:
+    """Normalize raw cover bytes into (hd_embed_cover_640, tg_thumbnail_320) in one ffmpeg pass."""
+    if not raw_bytes:
         return None, None
     raw_img = work_dir / "cover_raw.img"
     try:
-        raw_img.write_bytes(_download_cover_bytes(cover_url))
-    except Exception:
+        raw_img.write_bytes(raw_bytes)
+    except OSError:
         return None, None
 
     thumb_path = work_dir / "cover_320.jpg"
@@ -258,7 +312,110 @@ def _prepare_cover_art(cover_url: str, work_dir: Path) -> tuple[Path | None, Pat
     return embed_cover or tg_thumb, tg_thumb
 
 
-def _tag_m4a(audio_path: Path, track: CsvTrack, cover_path: Path | None) -> int:
+def _extract_embedded_cover_bytes(src_path: Path) -> bytes | None:
+    """Extract raw embedded artwork bytes from FLAC, MP4/M4A, MP3 (ID3 APIC), or Vorbis tags."""
+    suffix = src_path.suffix.lower()
+    try:
+        if suffix == ".flac":
+            fl = FLAC(str(src_path))
+            if fl.pictures:
+                return bytes(fl.pictures[0].data)
+        if suffix in (".m4a", ".mp4", ".alac"):
+            mp4 = MP4(str(src_path))
+            covr = mp4.tags.get("covr") if mp4.tags else None
+            if covr:
+                return bytes(covr[0])
+        mf = MutagenFile(str(src_path))
+        if mf is not None and mf.tags:
+            for k, v in mf.tags.items():
+                if str(k).startswith("APIC") and hasattr(v, "data") and v.data:
+                    return bytes(v.data)
+            mbp = mf.tags.get("metadata_block_picture")
+            if isinstance(mbp, list) and mbp:
+                pic = Picture(base64.b64decode(mbp[0]))
+                if pic.data:
+                    return bytes(pic.data)
+    except Exception:
+        return None
+    return None
+
+
+def _prepare_cover_art(cover_url: str, work_dir: Path) -> tuple[Path | None, Path | None]:
+    """Return (hd_embed_cover_640, tg_thumbnail_320) generated in a single ffmpeg pass when possible."""
+    if not cover_url:
+        return None, None
+    try:
+        raw_bytes = _download_cover_bytes(cover_url)
+    except Exception:
+        return None, None
+    return _normalize_cover_bytes(raw_bytes, work_dir)
+
+
+def resolve_rich_metadata(track: CsvTrack) -> dict[str, str | int]:
+    """Resolve Genre (Album -> Artist fallback), Label (Label -> Copyright entity), Copyrights & BPM."""
+    out: dict[str, str | int] = {}
+
+    raw_genres = (track.album_genres or "").strip() or (track.artist_genres or "").strip()
+    if raw_genres:
+        seen_g: set[str] = set()
+        clean_genres: list[str] = []
+        for token in raw_genres.split(","):
+            g = token.strip()
+            if not g:
+                continue
+            low = g.lower()
+            if low in seen_g:
+                continue
+            seen_g.add(low)
+            clean_genres.append(g.title())
+            if len(clean_genres) >= 3:
+                break
+        if clean_genres:
+            out["genre"] = ", ".join(clean_genres)
+
+    raw_cprt = (track.copyrights or "").strip()
+    clean_cprt = ""
+    if raw_cprt:
+        parts = [
+            p.strip(" ,.")
+            for p in re.split(
+                r",\s*(?=(?:C|P)\s*(?:©|℗|\(C\)|\(P\)|\d{4}))", raw_cprt
+            )
+            if p.strip()
+        ]
+        primary = parts[0] if parts else raw_cprt
+        cleaned = _COPYRIGHT_NOISE_RE.sub("© ", primary).strip()
+        cleaned = re.sub(r"^(?:C|P)\s+(?=\d{4}\b)", "© ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"©\s*©", "©", cleaned)
+        clean_cprt = cleaned[:180]
+
+    label = (track.label or "").strip()
+    if not label and clean_cprt:
+        m_lbl = re.sub(r"^[©℗\s]*\d{4}\s*", "", clean_cprt).strip(" ,.")
+        if m_lbl:
+            label = m_lbl[:100]
+    if label:
+        out["label"] = label
+
+    if not clean_cprt and label:
+        yr = (track.release_year or "").strip()
+        clean_cprt = f"℗ {yr} {label}".strip() if yr else f"℗ {label}"
+    if clean_cprt:
+        out["copyright"] = clean_cprt
+
+    if track.tempo is not None and 20.0 <= track.tempo <= 300.0:
+        out["bpm"] = int(round(track.tempo))
+
+    return out
+
+
+def _tag_m4a(
+    audio_path: Path,
+    track: CsvTrack,
+    cover_path: Path | None,
+    *,
+    rich_metadata: bool = False,
+) -> int:
     mp4 = MP4(str(audio_path))
     mp4["\xa9nam"] = [track.title]
     mp4["\xa9ART"] = [track.artists]
@@ -274,6 +431,18 @@ def _tag_m4a(audio_path: Path, track: CsvTrack, cover_path: Path | None) -> int:
         mp4["----:com.apple.iTunes:SPOTIFY_URI"] = [
             MP4FreeForm(track.spotify_uri.encode("utf-8"), dataformat=AtomDataType.UTF8)
         ]
+    if rich_metadata:
+        rich = resolve_rich_metadata(track)
+        if "genre" in rich:
+            mp4["\xa9gen"] = [str(rich["genre"])]
+        if "label" in rich:
+            mp4["----:com.apple.iTunes:LABEL"] = [
+                MP4FreeForm(str(rich["label"]).encode("utf-8"), dataformat=AtomDataType.UTF8)
+            ]
+        if "copyright" in rich:
+            mp4["cprt"] = [str(rich["copyright"])]
+        if "bpm" in rich:
+            mp4["tmpo"] = [int(rich["bpm"])]
     if cover_path and cover_path.exists():
         mp4["covr"] = [MP4Cover(cover_path.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
     mp4.save()
@@ -316,12 +485,17 @@ def _finalize_m4a_container(
     is_lossless: bool,
     copy_if_aac: bool,
     prefetched_cover: tuple[Path | None, Path | None] | None = None,
+    rich_metadata: bool = False,
 ) -> PreparedMedia:
     """Package audio as 16-bit ALAC (.m4a) when lossless & <= 48 MB, else 256k AAC (.m4a)."""
     if prefetched_cover is not None:
         embed_cover, thumb_path = prefetched_cover
     else:
         embed_cover, thumb_path = _prepare_cover_art(track.album_image_url, work_dir)
+    if embed_cover is None and thumb_path is None:
+        embedded_raw = _extract_embedded_cover_bytes(src_path)
+        if embedded_raw:
+            embed_cover, thumb_path = _normalize_cover_bytes(embedded_raw, work_dir)
     tag_headroom = (
         (embed_cover.stat().st_size if embed_cover and embed_cover.exists() else 0) + 128 * 1024
     )
@@ -377,7 +551,7 @@ def _finalize_m4a_container(
             f"Track size {size_bytes / (1024 * 1024):.1f} MB exceeds 48 MB Telegram Bot API guard"
         )
 
-    duration_sec = _tag_m4a(audio_m4a, track, embed_cover)
+    duration_sec = _tag_m4a(audio_m4a, track, embed_cover, rich_metadata=rich_metadata)
     final_size = audio_m4a.stat().st_size
     if final_size > MAX_UPLOAD_BYTES:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -402,6 +576,7 @@ def prepare_local_media(
     on_progress: Callable[[TransferProgress], None] | None = None,
     *,
     is_lossless: bool = False,
+    rich_metadata: bool = False,
 ) -> PreparedMedia:
     """Prepare a local audio file for Telegram upload (16-bit ALAC preferred, 256k AAC fallback)."""
     track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
@@ -411,13 +586,20 @@ def prepare_local_media(
         src_sz = source_path.stat().st_size if source_path.exists() else 0
         on_progress(TransferProgress(phase="process", done_bytes=src_sz, total_bytes=src_sz))
 
-    copy_if_aac = (not is_lossless) and source_path.suffix.lower() == ".m4a"
+    copy_if_aac = False
+    if (not is_lossless) and source_path.suffix.lower() == ".m4a":
+        try:
+            codec = str(getattr(MP4(str(source_path)).info, "codec", "") or "").lower()
+            copy_if_aac = codec.startswith("mp4a") or codec == "aac"
+        except Exception:
+            copy_if_aac = False
     return _finalize_m4a_container(
         source_path,
         work_dir,
         track,
         is_lossless=is_lossless,
         copy_if_aac=copy_if_aac,
+        rich_metadata=rich_metadata,
     )
 
 
@@ -429,6 +611,7 @@ def download_and_prepare(
     *,
     cookies_browser: str | None = None,
     cookies_file: str | None = None,
+    rich_metadata: bool = False,
 ) -> PreparedMedia:
     """Download highest-quality audio in parallel with cover-art normalization, remux +faststart, and tag HD art + ISRC."""
     track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
@@ -502,6 +685,12 @@ def download_and_prepare(
     elif cookies_browser and cookies_browser.strip():
         base_opts["cookiesfrombrowser"] = (cookies_browser.strip(),)
 
+    def _cleanup_after_failure() -> None:
+        if cover_future is not None and not cover_future.cancel() and not cover_future.done():
+            cover_future.add_done_callback(lambda _: shutil.rmtree(work_dir, ignore_errors=True))
+        else:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
     info: dict[str, Any] = {}
     downloaded: Path | None = None
     last_exc: Exception | None = None
@@ -520,18 +709,14 @@ def download_and_prepare(
         except Exception as exc:
             clean_msg = _strip_ansi(str(exc))
             if _BOT_CHECK_RE.search(clean_msg):
-                if cover_future is not None:
-                    cover_future.cancel()
-                shutil.rmtree(work_dir, ignore_errors=True)
+                _cleanup_after_failure()
                 raise BotCheckError(clean_msg) from exc
             last_exc = exc
             if attempt == 0:
                 time.sleep(0.6)
 
     if downloaded is None:
-        if cover_future is not None:
-            cover_future.cancel()
-        shutil.rmtree(work_dir, ignore_errors=True)
+        _cleanup_after_failure()
         clean_err = _strip_ansi(str(last_exc or "unknown error"))
         raise RuntimeError(f"yt-dlp download failed: {clean_err}") from last_exc
 
@@ -545,6 +730,8 @@ def download_and_prepare(
             prefetched_cover = cover_future.result(timeout=45)
         except Exception:
             prefetched_cover = (None, None)
+    elif isinstance(info.get("thumbnail"), str) and str(info["thumbnail"]).startswith("http"):
+        prefetched_cover = _prepare_cover_art(str(info["thumbnail"]), work_dir)
 
     acodec = str(info.get("acodec") or "").lower()
     if acodec and acodec != "none":
@@ -558,6 +745,166 @@ def download_and_prepare(
         is_lossless=False,
         copy_if_aac=is_aac,
         prefetched_cover=prefetched_cover,
+        rich_metadata=rich_metadata,
+    )
+
+
+def _validate_public_http_url(url: str) -> str:
+    """Validate that a direct audio URL points exclusively to a public HTTP(S) host."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Direct audio URL must use http or https with a valid hostname")
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise ValueError("Refusing to download from local hostname")
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if (
+            ip_literal.is_private
+            or ip_literal.is_loopback
+            or ip_literal.is_link_local
+            or ip_literal.is_reserved
+            or ip_literal.is_multicast
+            or ip_literal.is_unspecified
+        ):
+            raise ValueError(f"Refusing to download from non-public IP address ({ip_literal})")
+        return url.strip()
+
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as exc:
+        raise RuntimeError(f"Could not resolve host '{host}': {exc}") from exc
+    for _, _, _, _, sockaddr in infos:
+        ip_obj = ipaddress.ip_address(sockaddr[0])
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Refusing to download from non-public IP address ({ip_obj})")
+    return url.strip()
+
+
+def _detect_is_lossless_suffix(name: str, content_type: str = "") -> bool:
+    low = name.lower()
+    ct = content_type.lower()
+    return (
+        low.endswith((".flac", ".wav", ".aiff", ".aif", ".alac"))
+        or "flac" in ct
+        or "wav" in ct
+        or "aiff" in ct
+    )
+
+
+def download_direct_audio_url(
+    job_id: int,
+    track: CsvTrack,
+    url: str,
+    on_progress: Callable[[TransferProgress], None] | None = None,
+    *,
+    rich_metadata: bool = False,
+) -> PreparedMedia:
+    """Download a direct HTTP(S) audio file (FLAC/M4A/WAV/MP3) with public-host verification and package to ALAC/AAC."""
+    safe_url = _validate_public_http_url(url)
+    track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
+    work_dir = STAGING_ROOT / f"job_{job_id}" / f"{track_hash}_url"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    url_path = urlparse(safe_url).path
+    ext = Path(url_path).suffix.lower()
+    if ext not in (".flac", ".m4a", ".mp3", ".wav", ".alac", ".aac", ".ogg", ".opus", ".aiff", ".aif"):
+        ext = ".audio"
+    raw_file = work_dir / f"direct{ext}"
+
+    t0 = time.monotonic()
+    downloaded = 0
+    content_type = ""
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(120.0, connect=20.0),
+            follow_redirects=True,
+            headers={"User-Agent": "MeloraNode/2.2"},
+        ) as client:
+            with client.stream("GET", safe_url) as resp:
+                resp.raise_for_status()
+                _validate_public_http_url(str(resp.url))
+                content_type = resp.headers.get("content-type", "")
+                total_bytes = int(resp.headers.get("content-length") or 0)
+                if total_bytes > MAX_DIRECT_AUDIO_DOWNLOAD_BYTES:
+                    raise RuntimeError("Direct audio file exceeds 200 MB safety ceiling")
+                if ext == ".audio":
+                    if "flac" in content_type.lower():
+                        raw_file = work_dir / "direct.flac"
+                    elif "mp4" in content_type.lower() or "m4a" in content_type.lower():
+                        raw_file = work_dir / "direct.m4a"
+                    elif "mpeg" in content_type.lower() or "mp3" in content_type.lower():
+                        raw_file = work_dir / "direct.mp3"
+                    elif "wav" in content_type.lower():
+                        raw_file = work_dir / "direct.wav"
+                with raw_file.open("wb") as fh:
+                    for chunk in resp.iter_bytes(256 * 1024):
+                        if not chunk:
+                            continue
+                        downloaded += len(chunk)
+                        if downloaded > MAX_DIRECT_AUDIO_DOWNLOAD_BYTES:
+                            raise RuntimeError("Direct audio stream exceeded 200 MB safety ceiling")
+                        fh.write(chunk)
+                        if on_progress is not None:
+                            elapsed = max(0.05, time.monotonic() - t0)
+                            on_progress(
+                                TransferProgress(
+                                    phase="download",
+                                    done_bytes=downloaded,
+                                    total_bytes=total_bytes or downloaded,
+                                    speed_bps=downloaded / elapsed,
+                                )
+                            )
+    except Exception:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+
+    is_lossless = _detect_is_lossless_suffix(raw_file.name, content_type)
+    copy_if_aac = (not is_lossless) and raw_file.suffix.lower() == ".m4a"
+    return _finalize_m4a_container(
+        raw_file,
+        work_dir,
+        track,
+        is_lossless=is_lossless,
+        copy_if_aac=copy_if_aac,
+        rich_metadata=rich_metadata,
+    )
+
+
+def prepare_override_bytes(
+    job_id: int,
+    track: CsvTrack,
+    raw_bytes: bytes,
+    file_name: str,
+    *,
+    rich_metadata: bool = False,
+) -> PreparedMedia:
+    """Package raw audio bytes uploaded via Telegram #backend reply into tagged ALAC/AAC."""
+    track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
+    work_dir = STAGING_ROOT / f"job_{job_id}" / f"{track_hash}_tg"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(file_name).suffix.lower() or ".m4a"
+    raw_file = work_dir / f"upload{ext}"
+    raw_file.write_bytes(raw_bytes)
+    is_lossless = _detect_is_lossless_suffix(raw_file.name)
+    copy_if_aac = (not is_lossless) and raw_file.suffix.lower() == ".m4a"
+    return _finalize_m4a_container(
+        raw_file,
+        work_dir,
+        track,
+        is_lossless=is_lossless,
+        copy_if_aac=copy_if_aac,
+        rich_metadata=rich_metadata,
     )
 
 

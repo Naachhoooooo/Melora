@@ -9,9 +9,11 @@ ROOT = Path(SPECPATH).resolve().parent
 SRC = ROOT / "src"
 
 hiddenimports = (
-    collect_submodules("keyring.backends")
+    collect_submodules("melora_node")
+    + collect_submodules("keyring.backends")
     + collect_submodules("yt_dlp.extractor")
     + [
+        "melora_node.updater",
         "melora_node.gui.app",
         "melora_node.gui.bridge",
         "melora_node.gui.dialogs",
@@ -19,6 +21,9 @@ hiddenimports = (
         "melora_node.engine.models",
         "melora_node.engine.sync_pipeline",
         "melora_node.engine.job_handlers",
+        "melora_node.engine.topics",
+        "melora_node.engine.providers",
+        "melora_node.engine.providers.base",
         "ytmusicapi",
         "mutagen.mp4",
         "mutagen.flac",

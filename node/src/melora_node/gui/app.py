@@ -9,8 +9,9 @@ from tkinter import filedialog, messagebox, ttk
 from .. import __version__
 from ..config import NodeConfig
 from ..engine.models import LiveSnapshot, RunEvent, _fmt_bytes_short
+from ..updater import UpdateInfo
 from .bridge import NodeController, UiMessage
-from .dialogs import PublicKeyDialog, SettingsDialog, SetupDialog
+from .dialogs import PublicKeyDialog, SettingsDialog, SetupDialog, UpdateDialog
 from .theme import COLORS, apply_theme
 
 MAX_LOG_ENTRIES = 1200
@@ -31,6 +32,7 @@ class MeloraDesktopApp(tk.Tk):
         self._closing = False
         self._log_buffer: list[RunEvent] = []
         self._current_status = "offline"
+        self._checking_updates = False
 
         self.var_watch = tk.BooleanVar(value=watch_mode)
         self.var_warn_only = tk.BooleanVar(value=False)
@@ -38,7 +40,7 @@ class MeloraDesktopApp(tk.Tk):
         # Header & workspace reactive variables
         self.var_status = tk.StringVar(value="Offline")
         self.var_worker = tk.StringVar(value="Not paired")
-        self.var_fe_group = tk.StringVar(value="Unlinked (0 / 19 rpm)")
+        self.var_fe_group = tk.StringVar(value="Unlinked (0 / 20 · 64s)")
         self.var_be_group = tk.StringVar(value="Unlinked (0 / 19 rpm)")
         self.var_hb = tk.StringVar(value="-")
         self.var_vault = tk.StringVar(value="Locked")
@@ -69,6 +71,7 @@ class MeloraDesktopApp(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self.after(60, self._poll_controller)
+        self.after(900, self._startup_update_check)
 
     # ── Layout Construction ────────────────────────────────────────────────
 
@@ -132,7 +135,15 @@ class MeloraDesktopApp(tk.Tk):
             style="Secondary.TButton",
             command=self._open_pubkey,
         )
-        self.btn_pubkey.pack(side="left")
+        self.btn_pubkey.pack(side="left", padx=(0, 6))
+
+        self.btn_updates = ttk.Button(
+            controls,
+            text="Updates",
+            style="Secondary.TButton",
+            command=lambda: self._check_updates(silent=False),
+        )
+        self.btn_updates.pack(side="left")
 
         # Subtle bottom hairline under header
         tk.Frame(self, height=1, background=COLORS["border"]).grid(row=0, column=0, sticky="sew")
@@ -530,6 +541,81 @@ class MeloraDesktopApp(tk.Tk):
         self._show_banner(None)
         self._append_event(RunEvent("INFO", f"Saved node configuration for {cfg.worker_url}"))
 
+    def _startup_update_check(self) -> None:
+        if self._closing or self.cfg is None:
+            return
+        if self.cfg.auto_check_updates and self.cfg.github_repo:
+            self._check_updates(silent=True)
+
+    def _check_updates(self, *, silent: bool) -> None:
+        if self._checking_updates:
+            return
+        repo = self.cfg.github_repo if self.cfg else ""
+        if not repo:
+            if not silent:
+                messagebox.showinfo(
+                    "Updates Not Configured",
+                    "Set your GitHub repository ('owner/repo') in Settings -> Updates Repo to enable release checks.",
+                    parent=self,
+                )
+            return
+
+        self._checking_updates = True
+        self.btn_updates.configure(state="disabled")
+        if not silent:
+            self._append_event(RunEvent("INFO", f"Checking GitHub Releases ({repo})..."))
+
+        def _done(info: UpdateInfo | None, err: str | None) -> None:
+            def _apply() -> None:
+                self._checking_updates = False
+                if not self.winfo_exists():
+                    return
+                self.btn_updates.configure(state="normal")
+                if err or info is None:
+                    if not silent:
+                        self._append_event(RunEvent("WARN", f"Update check failed: {err}"))
+                        messagebox.showwarning(
+                            "Update Check Failed",
+                            str(err or "Could not query GitHub Releases."),
+                            parent=self,
+                        )
+                    return
+
+                if info.is_update_available:
+                    self._append_event(
+                        RunEvent(
+                            "INFO",
+                            f"Update available: v{info.latest_version} (current v{info.current_version})",
+                        )
+                    )
+                    UpdateDialog(
+                        self,
+                        info,
+                        self.controller,
+                        self.fonts,
+                        on_relaunch=self._relaunch_after_update,
+                    )
+                elif not silent:
+                    self._append_event(
+                        RunEvent("INFO", f"Melora Node v{info.current_version} is up to date.")
+                    )
+                    messagebox.showinfo(
+                        "Up to Date",
+                        f"Melora Node v{info.current_version} is already the latest release ({info.tag_name}).",
+                        parent=self,
+                    )
+
+            self.after(0, _apply)
+
+        self.controller.check_updates_async(repo, _done)
+
+    def _relaunch_after_update(self) -> None:
+        self._closing = True
+        if self.controller.is_running:
+            self.controller.stop()
+            self.controller.wait_until_stopped(timeout=4.0)
+        self.destroy()
+
     # ── Controller Polling Loop ────────────────────────────────────────────
 
     def _poll_controller(self) -> None:
@@ -619,7 +705,7 @@ class MeloraDesktopApp(tk.Tk):
             self.btn_abort.configure(state="disabled")
 
     def _apply_snapshot(self, snap: LiveSnapshot) -> None:
-        self.var_fe_group.set(f"{snap.frontend_title} ({snap.frontend_rpm} / 19 rpm)")
+        self.var_fe_group.set(f"{snap.frontend_title} ({snap.frontend_rpm} / 20 · 64s)")
         self.var_be_group.set(f"{snap.backend_title} ({snap.backend_rpm} / 19 rpm)")
         self.var_hb.set(f"{snap.last_hb_age}s ago")
 
@@ -643,7 +729,10 @@ class MeloraDesktopApp(tk.Tk):
         else:
             self.var_playlist.set(snap.playlist_name or "-")
 
-        self.var_stage.set(snap.stage or "Idle")
+        stage_text = snap.stage or "Idle"
+        if snap.paused and snap.pause_reason and snap.pause_reason not in stage_text:
+            stage_text = f"Paused · {snap.pause_reason}"
+        self.var_stage.set(stage_text)
         self.var_track.set(snap.track_label or "-")
         meta_bits = [f"ISRC: {snap.track_isrc or '-'}", f"Size: {snap.track_size_label or '-'}"]
         if snap.track_meta:

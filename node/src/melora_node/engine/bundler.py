@@ -1,15 +1,18 @@
-"""Prefix-Match 10-Track Bundle Planner & Crash-Safe 47-Hour Zero-Downtime Topic Rotation."""
+"""Prefix-Match 10-Track Bundle Planner, Surgical In-Place Edits, & Zero-Downtime Topic Rotation."""
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+from .topics import resolve_playlist_topic_style
 
 if TYPE_CHECKING:
     from .tg_upload import TelegramMediaClient
 
 DELETE_WINDOW_SEC = 47 * 3600  # 1-hour safety buffer below Telegram's hard 48h bot deletion cutoff
+MAX_IN_PLACE_EDITS = 10
 
 
 @dataclass
@@ -36,6 +39,7 @@ class BundlePlan:
     tail_targets: list[TargetTrackRef]
     needs_topic_rotation: bool
     republish_count: int
+    in_place_edits: list[tuple[ExistingTrackRef, TargetTrackRef]] = field(default_factory=list)
 
 
 def plan_bundle_update(
@@ -44,6 +48,7 @@ def plan_bundle_update(
     *,
     force_full_rotation: bool = False,
     force_dirty_uris: set[str] | None = None,
+    allow_in_place_edit: bool = False,
     now_sec: int | None = None,
 ) -> BundlePlan:
     """
@@ -51,6 +56,8 @@ def plan_bundle_update(
     - Keeps every intact 10-track bundle before the first divergent position.
     - Treats any URI in `force_dirty_uris` (e.g., in-place #backend track replacement) as divergent
       even when position and spotify_uri are unchanged.
+    - When `allow_in_place_edit=True`, playlist length is unchanged, and <= 10 tracks differ, uses
+      surgical Telegram `editMessageMedia` swaps (bypasses 48h delete cutoff & preserves bundles).
     - Checks whether any message to delete is >= 47h old; if so, flags Topic Rotation.
     - Pure appends after a full 10-track boundary require zero deletions regardless of age.
     """
@@ -86,6 +93,25 @@ def plan_bundle_update(
             republish_count=0,
         )
 
+    # Surgical in-place fast path: when playlist length is unchanged and <= 10 positions differ,
+    # swap audio via Telegram editMessageMedia (no 48h cutoff, preserves 10-track bundles & order).
+    if allow_in_place_edit and len(existing_sorted) == len(targets):
+        diffs = [
+            (existing_sorted[i], targets[i])
+            for i in range(len(targets))
+            if existing_sorted[i].spotify_uri != targets[i].spotify_uri
+            or targets[i].spotify_uri in dirty
+        ]
+        if 1 <= len(diffs) <= MAX_IN_PLACE_EDITS:
+            return BundlePlan(
+                unchanged_prefix_count=len(existing_sorted) - len(diffs),
+                stale_msg_ids=[],
+                tail_targets=[],
+                needs_topic_rotation=False,
+                republish_count=len(diffs),
+                in_place_edits=diffs,
+            )
+
     # Align rewrite start to the start of its 10-track bundle
     bundle_start = (first_diff // 10) * 10
     stale = [e for e in existing_sorted if e.position >= bundle_start]
@@ -110,6 +136,42 @@ def plan_bundle_update(
         needs_topic_rotation=False,
         republish_count=len(tail),
     )
+
+
+async def apply_in_place_edits(
+    tg: TelegramMediaClient,
+    frontend_chat_id: int,
+    existing: list[ExistingTrackRef],
+    edits: list[tuple[ExistingTrackRef, TargetTrackRef]],
+    *,
+    on_edit_done: Callable[[int, int], Awaitable[None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Apply surgical editMessageMedia swaps and return full updated playlist_tracks rows."""
+    edited_by_pos: dict[int, TargetTrackRef] = {}
+    total = len(edits)
+    for idx, (old_ref, new_target) in enumerate(edits, start=1):
+        await tg.edit_frontend_audio(
+            frontend_chat_id,
+            old_ref.frontend_msg_id,
+            new_target.backend_file_id,
+        )
+        edited_by_pos[old_ref.position] = new_target
+        if on_edit_done is not None:
+            await on_edit_done(idx, total)
+
+    rows: list[dict[str, Any]] = []
+    for ref in sorted(existing, key=lambda r: r.position):
+        upd = edited_by_pos.get(ref.position)
+        rows.append(
+            {
+                "position": ref.position,
+                "spotify_uri": upd.spotify_uri if upd else ref.spotify_uri,
+                "frontend_msg_id": ref.frontend_msg_id,
+                "bundle_index": ref.bundle_index,
+                "posted_at": ref.posted_at,
+            }
+        )
+    return rows
 
 
 async def publish_bundles_to_topic(
@@ -156,22 +218,38 @@ async def execute_zero_downtime_rotation(
     display_name: str,
     targets: list[TargetTrackRef],
     *,
+    topic_icons: dict[str, str] | None = None,
+    header_html: str | None = None,
+    on_header_created: Callable[[int], None] | None = None,
     on_bundle_sent: Callable[[int, int, int], Awaitable[None]] | None = None,
     on_before_delete_old: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """
     Crash-Safe Zero-Downtime Topic Rotation:
-    1. Create `<Name> (Syncing)` topic so listeners keep the live playlist during upload.
-    2. Publish all tracks in exact CSV order as clean 10-track bundles.
-    3. Optionally persist new thread_id to D1 (`on_before_delete_old`) BEFORE deleting old topic so
+    1. Create `<Name> (Syncing)` topic (color-only, no UI emojis) so listeners keep the live playlist.
+    2. Optionally pin Message #1 playlist header card before audio bundles.
+    3. Publish all tracks in exact CSV order as clean 10-track bundles.
+    4. Optionally persist new thread_id to D1 (`on_before_delete_old`) BEFORE deleting old topic so
        a commit failure never leaves D1 pointing at a deleted topic.
-    4. Delete old topic via deleteForumTopic (bypasses 48h message cutoff).
-    5. Rename new topic cleanly to `<Name>`.
+    5. Delete old topic via deleteForumTopic (bypasses 48h message cutoff) and rename new topic cleanly.
     """
     temp_name = f"{display_name[:115]} (Syncing)" if old_thread_id else display_name
-    new_thread_id = await tg.create_forum_topic(frontend_chat_id, temp_name)
+    init_color, _ = resolve_playlist_topic_style(
+        display_name, topic_icons, syncing=bool(old_thread_id)
+    )
+    new_thread_id = await tg.create_forum_topic(
+        frontend_chat_id,
+        temp_name,
+        icon_color=init_color,
+    )
 
     try:
+        if header_html:
+            header_msg_id = await tg.send_and_pin_header(
+                frontend_chat_id, new_thread_id, header_html
+            )
+            if header_msg_id is not None and on_header_created is not None:
+                on_header_created(header_msg_id)
         rows = await publish_bundles_to_topic(
             tg,
             frontend_chat_id,

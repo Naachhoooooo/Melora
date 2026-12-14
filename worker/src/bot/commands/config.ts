@@ -8,14 +8,9 @@ import {
   setSetting,
 } from "../../db/queries";
 import { logWarn } from "../../utils/log";
+import { upsertFrontendLobbyCard } from "../headers";
+import { BACKEND_TOPIC_SPECS } from "../topics";
 import { ackSilent, ackToast, esc, menuHeader, renderOrEdit } from "../ui";
-
-const BACKEND_TOPICS = [
-  { key: "topic_backend", name: "backend" },
-  { key: "topic_ingest", name: "ingest" },
-  { key: "topic_ops_logs", name: "ops-logs" },
-  { key: "topic_dead_letter", name: "dead-letter" },
-] as const;
 
 function parseChatId(raw: string | undefined): number | null {
   if (!raw || !/^-?\d+$/.test(raw)) return null;
@@ -98,6 +93,9 @@ export async function renderConfigMenu(ctx: Context, env: Env): Promise<void> {
   if (anyLinked || cfg.backendChatId) {
     kb.row();
   }
+  if (cfg.frontendChatId) {
+    kb.text(cfg.frontendLobbyMsgId ? "Refresh Lobby" : "Pin Lobby Card", "cfg:lobby").row();
+  }
   kb.text("Close", "ui:close");
 
   await renderOrEdit(ctx, lines.join("\n"), kb);
@@ -116,13 +114,16 @@ async function checkGroupPermissions(
   const member = await bot.api.getChatMember(chatId, bot.botInfo.id);
   const isAdmin = member.status === "administrator" || member.status === "creator";
   if (!isAdmin) {
-    missing.push("Promote Melora to <b>Administrator</b> with Manage Topics and Delete Messages.");
+    missing.push(
+      "Promote Melora to <b>Administrator</b> with Manage Topics, Delete Messages, and Pin Messages."
+    );
   } else if (member.status === "administrator") {
     const rights: string[] = [];
     if (!member.can_manage_topics) rights.push("Manage Topics");
     if (!member.can_delete_messages) rights.push("Delete Messages");
+    if (!member.can_pin_messages) rights.push("Pin Messages");
     if (rights.length > 0) {
-      missing.push(`Grant <b>${rights.join("</b> and <b>")}</b> admin rights.`);
+      missing.push(`Grant <b>${rights.join("</b>, <b>")}</b> admin rights.`);
     }
   }
   return { ok: missing.length === 0, title, missing };
@@ -144,7 +145,7 @@ export async function provisionBackendTopics(
   let created = 0;
   let reopened = 0;
 
-  for (const spec of BACKEND_TOPICS) {
+  for (const spec of BACKEND_TOPIC_SPECS) {
     const existing = map[spec.key];
     if (existing) {
       try {
@@ -161,18 +162,27 @@ export async function provisionBackendTopics(
         continue;
       } catch (err: unknown) {
         const msg = String(err);
-        if (msg.includes("TOPIC_NOT_MODIFIED")) continue;
+        const low = msg.toLowerCase();
+        if (low.includes("topic_not_modified")) continue;
+        // Only recreate a topic when Telegram explicitly reports the thread is deleted/invalid.
+        const isMissing =
+          low.includes("topic_id_invalid") ||
+          low.includes("message thread not found") ||
+          low.includes("topic_deleted");
+        if (!isMissing) {
+          logWarn("backend_topic_probe_transient_error", {
+            topic: spec.name,
+            reason: msg.slice(0, 140),
+          });
+          continue;
+        }
         logWarn("backend_topic_recreate", { topic: spec.name, reason: msg.slice(0, 140) });
       }
     }
-    const createdTopic = await bot.api.createForumTopic(chatId, spec.name);
+    const createdTopic = await bot.api.createForumTopic(chatId, spec.name, {
+      icon_color: spec.iconColor,
+    });
     await setSetting(env.DB, spec.key, String(createdTopic.message_thread_id));
-    if (spec.key === "topic_dead_letter") {
-      // Clear stale message IDs from any previously deleted #dead-letter topic so cards repost cleanly
-      await env.DB.prepare(
-        "UPDATE dead_letter SET dl_msg_id = NULL, status = 'open' WHERE status IN ('open', 'queued')"
-      ).run();
-    }
     created++;
   }
 
@@ -194,7 +204,7 @@ export async function handleStartGroupBind(
   if (!chatId || ctx.from?.id !== Number(env.OWNER_ID)) return true;
 
   if (ctx.message?.message_id) {
-    await bot.api.deleteMessage(chatId, ctx.message.message_id).catch(() => { });
+    await bot.api.deleteMessage(chatId, ctx.message.message_id).catch(() => {});
   }
 
   const nonceKey = `${role}_${nonce}`;
@@ -215,7 +225,7 @@ export async function handleStartGroupBind(
         ).join("\n"),
         { parse_mode: "HTML" }
       )
-      .catch(() => { });
+      .catch(() => {});
     return true;
   }
 
@@ -351,10 +361,10 @@ export async function handleConfigCallback(
       return;
     }
     if (role === "fe") {
-      await deleteSettings(env.DB, ["frontend_chat_id", "frontend_title"]);
+      await deleteSettings(env.DB, ["frontend_chat_id", "frontend_title", "frontend_lobby_msg_id"]);
       if (mode === "clear") {
         await env.DB.batch([
-          env.DB.prepare("UPDATE playlists SET frontend_thread_id = NULL"),
+          env.DB.prepare("UPDATE playlists SET frontend_thread_id = NULL, header_msg_id = NULL"),
           env.DB.prepare("DELETE FROM playlist_tracks"),
         ]);
       }
@@ -367,6 +377,7 @@ export async function handleConfigCallback(
         "topic_ingest",
         "topic_ops_logs",
         "topic_dead_letter",
+        "topic_icon_map",
       ]);
       if (mode === "clear") {
         await env.DB.batch([
@@ -382,24 +393,78 @@ export async function handleConfigCallback(
 
   if (action === "verify") {
     const cfg = await getGroupConfig(env.DB);
-    const issues: string[] = [];
+    const diagBlocks: string[] = [];
     if (cfg.frontendChatId) {
       const r = await checkGroupPermissions(bot, cfg.frontendChatId).catch(() => ({
         ok: false,
-        title: "Frontend",
-        missing: ["Bot removed or unreachable"],
+        title: cfg.frontendTitle ?? "Frontend",
+        missing: ["Bot was removed or group is unreachable."],
       }));
-      if (!r.ok) issues.push(`Frontend: ${r.missing.length} issue(s)`);
+      if (!r.ok) {
+        diagBlocks.push(
+          `<b>Frontend · ${esc(r.title)}</b>\n` +
+            r.missing.map((m, i) => `<code>${i + 1}.</code> ${m}`).join("\n")
+        );
+      }
     }
     if (cfg.backendChatId) {
       const r = await checkGroupPermissions(bot, cfg.backendChatId).catch(() => ({
         ok: false,
-        title: "Backend",
-        missing: ["Bot removed or unreachable"],
+        title: cfg.backendTitle ?? "Backend",
+        missing: ["Bot was removed or group is unreachable."],
       }));
-      if (!r.ok) issues.push(`Backend: ${r.missing.length} issue(s)`);
+      const missing = [...r.missing];
+      const activeTopics = [
+        cfg.topicBackend,
+        cfg.topicIngest,
+        cfg.topicOpsLogs,
+        cfg.topicDeadLetter,
+      ].filter(Boolean).length;
+      if (activeTopics < 4) {
+        missing.push(
+          `Only <b>${activeTopics}/4</b> internal topics registered — tap <b>Repair Topics</b>.`
+        );
+      }
+      if (!r.ok || activeTopics < 4) {
+        diagBlocks.push(
+          `<b>Backend · ${esc(r.title)}</b>\n` +
+            missing.map((m, i) => `<code>${i + 1}.</code> ${m}`).join("\n")
+        );
+      }
     }
-    await ackToast(ctx, issues.length === 0 ? "Permissions verified" : issues.join(" · "));
+    if (diagBlocks.length === 0) {
+      await ackToast(ctx, "Permissions verified");
+      await renderConfigMenu(ctx, env);
+      return;
+    }
+    await ackToast(ctx, "Permission issues found");
+    const html = [
+      ...menuHeader(
+        ["Melora Configurations", "Diagnostics"],
+        "<i>Resolve the items below, then tap Re-verify.</i>"
+      ),
+      diagBlocks.join("\n\n"),
+    ].join("\n");
+    const kb = new InlineKeyboard()
+      .text("Re-verify", "cfg:verify")
+      .text("Repair Topics", "cfg:repair")
+      .row()
+      .text("Back", "cfg:home");
+    await renderOrEdit(ctx, html, kb);
+    return;
+  }
+
+  if (action === "lobby") {
+    const cfg = await getGroupConfig(env.DB);
+    if (!cfg.frontendChatId) {
+      await ackToast(ctx, "Link Frontend first");
+      return;
+    }
+    const lobbyId = await upsertFrontendLobbyCard(bot, env, { allowCreate: true });
+    await ackToast(
+      ctx,
+      lobbyId ? "Frontend lobby updated" : "No active playlists yet (or missing Pin right)"
+    );
     await renderConfigMenu(ctx, env);
     return;
   }

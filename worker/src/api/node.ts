@@ -8,6 +8,7 @@ import {
   verifySignedNodeRequest,
 } from "../auth/ed25519";
 import {
+  getControlSettings,
   getGroupConfig,
   getIgnoreFilters,
   getSyncSettings,
@@ -17,8 +18,21 @@ import {
   nowSec,
   saveUiState,
 } from "../db/queries";
+import {
+  extractD1Meta,
+  getQuotaStatus,
+  maybeSendQuotaAlert,
+  recordD1Usage,
+} from "../db/quota";
 import { logInfo, logWarn } from "../utils/log";
 import { createBot } from "../bot/bot";
+import {
+  formatLiveRelativeTime,
+  type FrontendReportSection,
+  renderFrontendReleaseHtml,
+  upsertFrontendLobbyCard,
+  upsertPlaylistHeaderCard,
+} from "../bot/headers";
 import {
   esc,
   formatFileSize,
@@ -149,8 +163,8 @@ nodeApi.post("/session/request", async (c) => {
         ),
         `<b>Key</b> · <code>${esc(sig.data.keyId)}</code>`,
         `<b>Host</b> · <code>${esc(hostname)}</code>`,
-        `<b>IP</b> · <code>${esc(prevSession!.ip_address)}</code> → <code>${esc(ip)}</code>`,
-        "<i>If unexpected, revoke this key immediately via /server → Public Keys.</i>",
+        `<b>IP</b> · <code>${esc(prevSession!.ip_address)}</code> -> <code>${esc(ip)}</code>`,
+        "<i>If unexpected, revoke this key immediately via /server -> Public Keys.</i>",
       ].join("\n");
       scheduleBackground(
         c,
@@ -221,7 +235,6 @@ nodeApi.get("/session/poll", async (c) => {
     return c.json({ status: row.status });
   }
 
-  // Atomic one-time claim so BOT_TOKEN + session JWT cannot be re-fetched on an already-claimed session
   const now = nowSec();
   const claim = await c.env.DB.prepare(
     "UPDATE node_sessions SET claimed_at = ? WHERE session_id = ? AND status = 'approved' AND claimed_at IS NULL AND expires_at > ?"
@@ -269,9 +282,8 @@ nodeApi.get("/bootstrap", async (c) => {
   const auth = await requireActiveSession(c.env, c.req.raw);
   if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
 
-  const [groups, settings, filters, playlists] = await Promise.all([
-    getGroupConfig(c.env.DB),
-    getSyncSettings(c.env.DB),
+  const [{ groups, settings }, filters, playlists] = await Promise.all([
+    getControlSettings(c.env.DB),
     getIgnoreFilters(c.env.DB),
     listPlaylists(c.env.DB),
   ]);
@@ -323,6 +335,7 @@ nodeApi.post("/state/playlist", async (c) => {
     isrc: string | null;
     duration_ms: number;
     yt_video_id: string | null;
+    match_source: string;
     updated_at: number;
   };
   const cachedTracks: Record<string, CachedTrackPayload> = {};
@@ -332,19 +345,16 @@ nodeApi.post("/state/playlist", async (c) => {
       ? body.uris.filter((u): u is string => typeof u === "string" && u.length > 0)
       : []
   );
-  if (body.include_cached || uriSet.size === 0) {
-    for (const pt of playlistTracks) uriSet.add(pt.spotify_uri);
-  }
+  for (const pt of playlistTracks) uriSet.add(pt.spotify_uri);
   const uris = [...uriSet];
 
-  // Coalesce <= 80-param chunks into single D1 batch calls (reduces 13 RTTs -> 1 RTT per 1,000 tracks)
   const chunkStmts: D1PreparedStatement[] = [];
   for (let i = 0; i < uris.length; i += 80) {
     const chunk = uris.slice(i, i + 80);
     const placeholders = chunk.map(() => "?").join(",");
     chunkStmts.push(
       c.env.DB.prepare(
-        `SELECT spotify_uri, backend_file_id, backend_msg_id, file_size_bytes, title, artists, album, isrc, duration_ms, yt_video_id, updated_at FROM tracks WHERE spotify_uri IN (${placeholders})`
+        `SELECT spotify_uri, backend_file_id, backend_msg_id, file_size_bytes, title, artists, album, isrc, duration_ms, yt_video_id, match_source, updated_at FROM tracks WHERE spotify_uri IN (${placeholders})`
       ).bind(...chunk)
     );
   }
@@ -364,6 +374,7 @@ nodeApi.post("/state/playlist", async (c) => {
           isrc: r.isrc,
           duration_ms: r.duration_ms,
           yt_video_id: r.yt_video_id,
+          match_source: r.match_source,
           updated_at: r.updated_at,
         };
       }
@@ -373,14 +384,125 @@ nodeApi.post("/state/playlist", async (c) => {
   return c.json({ playlist_tracks: playlistTracks, cached_tracks: cachedTracks });
 });
 
+// 5b. Resolve all active Frontend playlist references for a batch of upgraded track URIs
+nodeApi.post("/state/track-refs", async (c) => {
+  const auth = await requireActiveSession(c.env, c.req.raw);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
+
+  const body = parseJsonBody<{
+    uris?: string[];
+    exclude_slug?: string | null;
+  }>(auth.bodyText, true);
+  if (!body || !Array.isArray(body.uris)) {
+    return c.json({ error: "Invalid track-refs payload" }, 400);
+  }
+
+  const excludeSlug =
+    typeof body.exclude_slug === "string" && body.exclude_slug.trim()
+      ? body.exclude_slug.trim().toLowerCase()
+      : null;
+  const uris = [
+    ...new Set(
+      body.uris.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+    ),
+  ];
+  if (uris.length === 0) return c.json({ refs: [] });
+
+  type TrackRefRow = {
+    playlist_slug: string;
+    display_name: string;
+    frontend_thread_id: number;
+    position: number;
+    spotify_uri: string;
+    frontend_msg_id: number;
+    bundle_index: number;
+    posted_at: number;
+  };
+
+  const refs: TrackRefRow[] = [];
+  const stmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < uris.length; i += 80) {
+    const chunk = uris.slice(i, i + 80);
+    const placeholders = chunk.map(() => "?").join(",");
+    stmts.push(
+      c.env.DB.prepare(
+        `SELECT pt.playlist_slug, p.display_name, p.frontend_thread_id, pt.position, pt.spotify_uri, pt.frontend_msg_id, pt.bundle_index, pt.posted_at
+         FROM playlist_tracks pt
+         JOIN playlists p ON p.slug = pt.playlist_slug
+         WHERE p.status = 'active' AND p.frontend_thread_id IS NOT NULL AND pt.spotify_uri IN (${placeholders})`
+      ).bind(...chunk)
+    );
+  }
+
+  for (let b = 0; b < stmts.length; b += 40) {
+    const batchRes = await c.env.DB.batch(stmts.slice(b, b + 40));
+    for (const res of batchRes) {
+      const rows = (res.results ?? []) as TrackRefRow[];
+      for (const r of rows) {
+        if (excludeSlug && r.playlist_slug.toLowerCase() === excludeSlug) continue;
+        refs.push(r);
+      }
+    }
+  }
+
+  return c.json({ refs });
+});
+
+// 5c. Stamp playlist_tracks.posted_at after surgical cross-playlist editMessageMedia upgrades
+nodeApi.post("/playlist/touch-refs", async (c) => {
+  const auth = await requireActiveSession(c.env, c.req.raw);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
+
+  const body = parseJsonBody<{
+    updates?: { playlist_slug: string; position: number; posted_at: number }[];
+  }>(auth.bodyText);
+  if (!body || !Array.isArray(body.updates) || body.updates.length > 250) {
+    return c.json({ error: "Invalid touch-refs payload" }, 400);
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  for (const u of body.updates) {
+    if (
+      !u ||
+      typeof u.playlist_slug !== "string" ||
+      !u.playlist_slug.trim() ||
+      !isNonNegSafeInt(u.position) ||
+      !isNonNegSafeInt(u.posted_at)
+    ) {
+      return c.json({ error: "Malformed update in touch-refs payload" }, 400);
+    }
+    stmts.push(
+      c.env.DB.prepare(
+        "UPDATE playlist_tracks SET posted_at = ? WHERE playlist_slug = ? AND position = ?"
+      ).bind(u.posted_at, u.playlist_slug.trim().toLowerCase(), u.position)
+    );
+  }
+
+  for (let i = 0; i < stmts.length; i += 100) {
+    await c.env.DB.batch(stmts.slice(i, i + 100));
+  }
+  return c.json({ ok: true, count: stmts.length });
+});
+
 // 6. Lease next queued job atomically
 nodeApi.post("/lease", async (c) => {
   const auth = await requireActiveSession(c.env, c.req.raw);
   if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
 
-  const settings = await getSyncSettings(c.env.DB);
+  const [settings, quota] = await Promise.all([
+    getSyncSettings(c.env.DB),
+    getQuotaStatus(c.env.DB),
+  ]);
   if (settings.queuePaused) {
     return c.json({ job: null, paused: true });
+  }
+  if (quota.level === "red") {
+    scheduleBackground(c, maybeSendQuotaAlert(c.env, quota));
+    return c.json({
+      job: null,
+      quota_paused: true,
+      resets_in_sec: quota.resetsInSec,
+    });
   }
 
   const now = nowSec();
@@ -390,12 +512,25 @@ nodeApi.post("/lease", async (c) => {
       auth.session.session_id
     ),
     c.env.DB.prepare(
-      "UPDATE jobs SET status = 'queued', lease_expires = NULL, updated_at = ? WHERE status IN ('leased','running','paused') AND lease_expires IS NOT NULL AND lease_expires < ?"
+      "UPDATE jobs SET status = 'failed', lease_expires = NULL, updated_at = ? WHERE status IN ('leased','running','paused') AND COALESCE(json_extract(payload_json, '$.executor'), 'node') = 'worker' AND lease_expires IS NOT NULL AND lease_expires < ?"
+    ).bind(now, now),
+    c.env.DB.prepare(
+      "UPDATE jobs SET status = 'queued', lease_expires = NULL, updated_at = ? WHERE status IN ('leased','running','paused') AND COALESCE(json_extract(payload_json, '$.executor'), 'node') != 'worker' AND lease_expires IS NOT NULL AND lease_expires < ?"
     ).bind(now, now),
   ]);
 
+  // Dual-plane Frontend lock: pause node leasing while a Cloud Workflow Soft Rebuild is publishing
+  const cloudActive = await c.env.DB.prepare(
+    "SELECT id FROM jobs WHERE status = 'running' AND json_extract(payload_json, '$.executor') = 'worker' AND (lease_expires IS NULL OR lease_expires > ?) LIMIT 1"
+  )
+    .bind(now)
+    .first<{ id: number }>();
+  if (cloudActive) {
+    return c.json({ job: null, cloud_busy: true, active_cloud_job_id: cloudActive.id });
+  }
+
   const candidate = await c.env.DB.prepare(
-    "SELECT id, type, ingest_file_id, ingest_msg_id, payload_json FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1"
+    "SELECT id, type, ingest_file_id, ingest_msg_id, payload_json FROM jobs WHERE status = 'queued' AND COALESCE(json_extract(payload_json, '$.executor'), 'node') != 'worker' ORDER BY created_at ASC LIMIT 1"
   ).first<{
     id: number;
     type: string;
@@ -427,7 +562,7 @@ nodeApi.post("/lease", async (c) => {
   });
 });
 
-// 7. Heartbeat + diff-gated live progress card edit (non-blocking via waitUntil) + remote command delivery
+// 7. Heartbeat + diff-gated live progress card edit + adaptive heartbeat interval
 nodeApi.post("/heartbeat", async (c) => {
   const auth = await requireActiveSession(c.env, c.req.raw);
   if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
@@ -449,6 +584,7 @@ nodeApi.post("/heartbeat", async (c) => {
       removed: number;
       failed: number;
       paused?: boolean;
+      pause_reason?: string;
     };
   }>(auth.bodyText, true);
   if (!body) return c.json({ error: "Invalid JSON body" }, 400);
@@ -496,12 +632,22 @@ nodeApi.post("/heartbeat", async (c) => {
       ).bind(now + LEASE_TTL_SEC, nextProgressJson, now, body.job_id)
     );
   }
-  await c.env.DB.batch(stmts);
+  const [hbBatchRes, quota] = await Promise.all([
+    c.env.DB.batch(stmts),
+    getQuotaStatus(c.env.DB),
+  ]);
+  const hbDelta = extractD1Meta(hbBatchRes);
+  if (hbDelta.rowsWritten >= 25 || hbDelta.rowsRead >= 500) {
+    scheduleBackground(c, recordD1Usage(c.env.DB, hbDelta));
+  }
+  if (quota.level !== "green") {
+    scheduleBackground(c, maybeSendQuotaAlert(c.env, quota));
+  }
 
-  // Offload Telegram progress card edit to waitUntil so heartbeat HTTP response returns immediately
   const progressChanged =
     Boolean(nextProgressJson) && nextProgressJson !== (prevJob?.progress_json ?? null);
   if (
+    !quota.suppressCardEdits &&
     typeof body.job_id === "number" &&
     body.progress &&
     progressChanged &&
@@ -527,17 +673,25 @@ nodeApi.post("/heartbeat", async (c) => {
           : Math.max(0, (pr.playlist_total ?? 0) - (pr.playlist_idx ?? 0));
       const runningLabel = pr.track?.trim() ? pr.track.trim() : pr.stage;
       const etaLine = pr.eta_label?.trim() ? pr.eta_label.trim() : "Calculating...";
-      const html = [
+      const pauseReason =
+        typeof pr.pause_reason === "string" ? pr.pause_reason.trim().slice(0, 180) : "";
+      const cardLines = [
         `<b>Sync ${isPaused ? "Paused" : "in Progress"} · Job #${jobId}</b>`,
         `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
         `<b>Queued</b> · <code>${remainingPlaylists} playlist${remainingPlaylists === 1 ? "" : "s"}</code>`,
         `<b>Running</b> · <code>${esc(runningLabel)}</code>`,
         `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
         `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
+      ];
+      if (isPaused && pauseReason) {
+        cardLines.push(`<b>Notice</b> · <i>${esc(pauseReason)}</i>`);
+      }
+      cardLines.push(
         "",
         `<b>Cached</b> · <code>${pr.cached}</code> · <b>Uploaded</b> · <code>${pr.uploaded}</code>`,
-        `<b>Removed</b> · <code>${pr.removed}</code> · <b>Failed</b> · <code>${pr.failed}</code>`,
-      ].join("\n");
+        `<b>Removed</b> · <code>${pr.removed}</code> · <b>Failed</b> · <code>${pr.failed}</code>`
+      );
+      const html = cardLines.join("\n");
       const kb = new InlineKeyboard()
         .text(isPaused ? "Resume" : "Pause", `job:${isPaused ? "resume" : "pause"}:${jobId}`)
         .text("Abort Run", `job:abort:${jobId}`);
@@ -565,7 +719,12 @@ nodeApi.post("/heartbeat", async (c) => {
     scheduleBackground(c, editTask);
   }
 
-  return c.json({ ok: true, command: pendingCmd });
+  return c.json({
+    ok: true,
+    command: pendingCmd,
+    heartbeat_interval_sec: quota.recommendedHeartbeatSec,
+    quota_level: quota.level,
+  });
 });
 
 // 8. Commit newly indexed #backend tracks in validated, safe batches
@@ -612,11 +771,9 @@ nodeApi.post("/commit/tracks", async (c) => {
   }
 
   const now = nowSec();
-  const stmts: D1PreparedStatement[] = [];
-  for (const t of body.tracks) {
-    stmts.push(
-      c.env.DB.prepare(
-        `INSERT INTO tracks (spotify_uri, isrc, title, artists, album, duration_ms, yt_video_id, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at)
+  const stmts: D1PreparedStatement[] = body.tracks.map((t) =>
+    c.env.DB.prepare(
+      `INSERT INTO tracks (spotify_uri, isrc, title, artists, album, duration_ms, yt_video_id, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(spotify_uri) DO UPDATE SET
          isrc = excluded.isrc,
@@ -630,29 +787,53 @@ nodeApi.post("/commit/tracks", async (c) => {
          file_size_bytes = excluded.file_size_bytes,
          match_source = excluded.match_source,
          updated_at = excluded.updated_at`
-      ).bind(
-        t.spotify_uri,
-        t.isrc ?? null,
-        t.title,
-        t.artists,
-        t.album ?? null,
-        t.duration_ms,
-        t.yt_video_id ?? null,
-        t.backend_file_id,
-        t.backend_msg_id,
-        t.file_size_bytes,
-        t.match_source,
-        now
-      ),
-      // Backed by idx_dl_uri_status (Migration 0006)
+    ).bind(
+      t.spotify_uri,
+      t.isrc ?? null,
+      t.title,
+      t.artists,
+      t.album ?? null,
+      t.duration_ms,
+      t.yt_video_id ?? null,
+      t.backend_file_id,
+      t.backend_msg_id,
+      t.file_size_bytes,
+      t.match_source,
+      now
+    )
+  );
+
+  const uniqueUris = [...new Set(body.tracks.map((t) => t.spotify_uri))];
+  for (let i = 0; i < uniqueUris.length; i += 80) {
+    const chunk = uniqueUris.slice(i, i + 80);
+    const placeholders = chunk.map(() => "?").join(",");
+    stmts.push(
       c.env.DB.prepare(
-        "UPDATE dead_letter SET status = 'resolved' WHERE spotify_uri = ? AND status IN ('open', 'queued')"
-      ).bind(t.spotify_uri)
+        `UPDATE dead_letter SET status = 'resolved' WHERE status IN ('open', 'queued') AND spotify_uri IN (${placeholders})`
+      ).bind(...chunk)
     );
   }
 
+  let rowsRead = 0;
+  let rowsWritten = 0;
+  let dbSizeBytes = 0;
   for (let i = 0; i < stmts.length; i += 100) {
-    await c.env.DB.batch(stmts.slice(i, i + 100));
+    const batchRes = await c.env.DB.batch(stmts.slice(i, i + 100));
+    const m = extractD1Meta(batchRes);
+    rowsRead += m.rowsRead;
+    rowsWritten += m.rowsWritten;
+    if (m.dbSizeBytes > dbSizeBytes) dbSizeBytes = m.dbSizeBytes;
+  }
+  if (rowsWritten > 0 || rowsRead > 0) {
+    scheduleBackground(
+      c,
+      recordD1Usage(c.env.DB, { rowsRead, rowsWritten, dbSizeBytes }, { force: true }).then(
+        async () => {
+          const q = await getQuotaStatus(c.env.DB);
+          await maybeSendQuotaAlert(c.env, q);
+        }
+      )
+    );
   }
   return c.json({ ok: true, count: body.tracks.length });
 });
@@ -667,6 +848,7 @@ nodeApi.post("/commit/playlist", async (c) => {
     previous_slug?: string | null;
     display_name?: string;
     frontend_thread_id?: number;
+    header_msg_id?: number | null;
     status?: "active" | "archived";
     csv_sha256?: string | null;
     total_size_bytes?: number;
@@ -733,18 +915,33 @@ nodeApi.post("/commit/playlist", async (c) => {
 
   const now = nowSec();
   const status = body.status === "archived" ? "archived" : "active";
+  const headerMsgId =
+    isNonNegSafeInt(body.header_msg_id) && body.header_msg_id > 0 ? body.header_msg_id : null;
 
   const headStmts: D1PreparedStatement[] = [];
   if (prevSlug && prevSlug !== slug) {
-    headStmts.push(c.env.DB.prepare("DELETE FROM playlists WHERE slug = ?").bind(prevSlug));
+    headStmts.push(
+      c.env.DB.prepare("DELETE FROM playlists WHERE slug = ?").bind(prevSlug),
+      c.env.DB.prepare(
+        "UPDATE dead_letter SET playlist_slug = ? WHERE playlist_slug = ? AND status IN ('open', 'queued')"
+      ).bind(slug, prevSlug)
+    );
   }
   headStmts.push(
     c.env.DB.prepare(
-      `INSERT INTO playlists (slug, display_name, frontend_thread_id, status, last_csv_sha256, track_count, total_size_bytes, last_synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      "UPDATE playlists SET frontend_thread_id = NULL WHERE frontend_thread_id = ? AND slug != ?"
+    ).bind(body.frontend_thread_id, slug),
+    c.env.DB.prepare(
+      `INSERT INTO playlists (slug, display_name, frontend_thread_id, header_msg_id, status, last_csv_sha256, track_count, total_size_bytes, last_synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(slug) DO UPDATE SET
          display_name = excluded.display_name,
          frontend_thread_id = excluded.frontend_thread_id,
+         header_msg_id = CASE
+           WHEN excluded.header_msg_id IS NOT NULL THEN excluded.header_msg_id
+           WHEN excluded.frontend_thread_id != playlists.frontend_thread_id THEN NULL
+           ELSE playlists.header_msg_id
+         END,
          status = excluded.status,
          last_csv_sha256 = CASE WHEN excluded.last_csv_sha256 = '' THEN NULL ELSE COALESCE(excluded.last_csv_sha256, playlists.last_csv_sha256) END,
          track_count = excluded.track_count,
@@ -754,6 +951,7 @@ nodeApi.post("/commit/playlist", async (c) => {
       slug,
       body.display_name,
       body.frontend_thread_id,
+      headerMsgId,
       status,
       body.csv_sha256 ?? null,
       effectiveTrackCount,
@@ -767,44 +965,86 @@ nodeApi.post("/commit/playlist", async (c) => {
       : c.env.DB.prepare("DELETE FROM playlist_tracks WHERE playlist_slug = ?").bind(slug)
   );
 
-  const trackStmts = body.tracks.map((pt) =>
-    c.env.DB.prepare(
-      "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES (?, ?, ?, ?, ?, ?)"
-    ).bind(slug, pt.position, pt.spotify_uri, pt.frontend_msg_id, pt.bundle_index, pt.posted_at)
-  );
+  const ROWS_PER_INSERT = 16;
+  const trackStmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < body.tracks.length; i += ROWS_PER_INSERT) {
+    const chunk = body.tracks.slice(i, i + ROWS_PER_INSERT);
+    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(",");
+    const bindArgs: (string | number)[] = [];
+    for (const pt of chunk) {
+      bindArgs.push(
+        slug,
+        pt.position,
+        pt.spotify_uri,
+        pt.frontend_msg_id,
+        pt.bundle_index,
+        pt.posted_at
+      );
+    }
+    trackStmts.push(
+      c.env.DB.prepare(
+        `INSERT OR REPLACE INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ${placeholders}`
+      ).bind(...bindArgs)
+    );
+  }
 
   const resolveDlStmt = c.env.DB.prepare(
     "UPDATE dead_letter SET status = 'resolved' WHERE playlist_slug = ? AND status IN ('open', 'queued') AND spotify_uri IN (SELECT spotify_uri FROM playlist_tracks WHERE playlist_slug = ?)"
   ).bind(slug, slug);
 
-  if (trackStmts.length <= 195) {
-    await c.env.DB.batch([...headStmts, ...trackStmts, resolveDlStmt]);
+  const allStmts = [...headStmts, ...trackStmts, resolveDlStmt];
+  let rowsRead = 0;
+  let rowsWritten = 0;
+  let dbSizeBytes = 0;
+  const absorb = (res: D1Result<unknown> | D1Result<unknown>[]) => {
+    const m = extractD1Meta(res);
+    rowsRead += m.rowsRead;
+    rowsWritten += m.rowsWritten;
+    if (m.dbSizeBytes > dbSizeBytes) dbSizeBytes = m.dbSizeBytes;
+  };
+  if (allStmts.length <= 200) {
+    absorb(await c.env.DB.batch(allStmts));
   } else {
-    await c.env.DB.batch(headStmts);
+    absorb(await c.env.DB.batch(headStmts));
     for (let i = 0; i < trackStmts.length; i += 200) {
-      await c.env.DB.batch(trackStmts.slice(i, i + 200));
+      absorb(await c.env.DB.batch(trackStmts.slice(i, i + 200)));
     }
-    await resolveDlStmt.run();
+    absorb(await resolveDlStmt.run());
   }
+
+  scheduleBackground(
+    c,
+    (async () => {
+      if (rowsWritten > 0 || rowsRead > 0) {
+        await recordD1Usage(c.env.DB, { rowsRead, rowsWritten, dbSizeBytes }, { force: true });
+        const q = await getQuotaStatus(c.env.DB);
+        await maybeSendQuotaAlert(c.env, q);
+      }
+      const bot = createBot(c.env);
+      await upsertPlaylistHeaderCard(bot, c.env, slug, { allowCreateOnExisting: false });
+      await upsertFrontendLobbyCard(bot, c.env, { allowCreate: false });
+    })()
+  );
 
   if (body.notify) {
     const displayName = body.display_name;
     const totalSize = isNonNegSafeInt(body.total_size_bytes) ? body.total_size_bytes : 0;
     const stats = body.stats;
     const notifyTask = (async () => {
-      const [cfg, settings] = await Promise.all([
-        getGroupConfig(c.env.DB),
-        getSyncSettings(c.env.DB),
-      ]);
+      const { groups: cfg, settings } = await getControlSettings(c.env.DB);
       if (!cfg.backendChatId || !cfg.topicOpsLogs || settings.changelogOutput === "silent") {
         return;
       }
       const details: string[] = [];
       if (stats) {
-        if (typeof stats.cached === "number" && stats.cached > 0) details.push(`Cached: ${stats.cached}`);
-        if (typeof stats.uploaded === "number" && stats.uploaded > 0) details.push(`Uploaded: ${stats.uploaded}`);
-        if (typeof stats.removed === "number" && stats.removed > 0) details.push(`Removed: ${stats.removed}`);
-        if (typeof stats.failed === "number" && stats.failed > 0) details.push(`Failed: ${stats.failed}`);
+        if (typeof stats.cached === "number" && stats.cached > 0)
+          details.push(`Cached: ${stats.cached}`);
+        if (typeof stats.uploaded === "number" && stats.uploaded > 0)
+          details.push(`Uploaded: ${stats.uploaded}`);
+        if (typeof stats.removed === "number" && stats.removed > 0)
+          details.push(`Removed: ${stats.removed}`);
+        if (typeof stats.failed === "number" && stats.failed > 0)
+          details.push(`Failed: ${stats.failed}`);
       }
       const lines = [
         `<b>Playlist Complete · ${esc(displayName)}</b>`,
@@ -828,18 +1068,129 @@ nodeApi.post("/commit/playlist", async (c) => {
   return c.json({ ok: true });
 });
 
+// 9b. Surgical row-level patch for in-place editMessageMedia updates
+nodeApi.post("/playlist/patch-tracks", async (c) => {
+  const auth = await requireActiveSession(c.env, c.req.raw);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
+
+  const body = parseJsonBody<{
+    slug?: string;
+    display_name?: string;
+    csv_sha256?: string | null;
+    total_size_bytes?: number;
+    notify?: boolean;
+    stats?: {
+      cached?: number;
+      uploaded?: number;
+      removed?: number;
+      failed?: number;
+    };
+    patches?: {
+      position: number;
+      spotify_uri: string;
+      posted_at: number;
+    }[];
+  }>(auth.bodyText);
+
+  if (
+    !body ||
+    typeof body.slug !== "string" ||
+    !body.slug.trim() ||
+    !Array.isArray(body.patches) ||
+    body.patches.length === 0 ||
+    body.patches.length > 50
+  ) {
+    return c.json({ error: "Invalid playlist patch payload" }, 400);
+  }
+
+  for (const pt of body.patches) {
+    if (
+      !pt ||
+      typeof pt !== "object" ||
+      !isNonNegSafeInt(pt.position) ||
+      typeof pt.spotify_uri !== "string" ||
+      !pt.spotify_uri.trim() ||
+      !isNonNegSafeInt(pt.posted_at)
+    ) {
+      return c.json({ error: "Malformed patch entry in playlist patch payload" }, 400);
+    }
+  }
+
+  const slug = body.slug.trim().toLowerCase();
+  const now = nowSec();
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `UPDATE playlists SET
+         display_name = COALESCE(?, display_name),
+         last_csv_sha256 = CASE WHEN ? = '' THEN NULL ELSE COALESCE(?, last_csv_sha256) END,
+         total_size_bytes = COALESCE(?, total_size_bytes),
+         last_synced_at = ?
+       WHERE slug = ?`
+    ).bind(
+      typeof body.display_name === "string" && body.display_name.trim() ? body.display_name : null,
+      body.csv_sha256 ?? null,
+      body.csv_sha256 ?? null,
+      isNonNegSafeInt(body.total_size_bytes) ? body.total_size_bytes : null,
+      now,
+      slug
+    ),
+    ...body.patches.map((pt) =>
+      c.env.DB.prepare(
+        "UPDATE playlist_tracks SET spotify_uri = ?, posted_at = ? WHERE playlist_slug = ? AND position = ?"
+      ).bind(pt.spotify_uri, pt.posted_at, slug, pt.position)
+    ),
+  ];
+
+  const batchRes = await c.env.DB.batch(stmts);
+  const delta = extractD1Meta(batchRes);
+  scheduleBackground(
+    c,
+    (async () => {
+      if (delta.rowsWritten > 0 || delta.rowsRead > 0) {
+        await recordD1Usage(c.env.DB, delta, { force: delta.rowsWritten >= 10 });
+      }
+      const bot = createBot(c.env);
+      await upsertPlaylistHeaderCard(bot, c.env, slug, { allowCreateOnExisting: false });
+      await upsertFrontendLobbyCard(bot, c.env, { allowCreate: false });
+      if (body.notify && typeof body.display_name === "string") {
+        const { groups: cfg, settings } = await getControlSettings(c.env.DB);
+        if (cfg.backendChatId && cfg.topicOpsLogs && settings.changelogOutput !== "silent") {
+          const lines = [
+            `<b>Playlist Updated In-Place · ${esc(body.display_name)}</b>`,
+            `<b>Swapped</b> · <code>${body.patches!.length} track${body.patches!.length === 1 ? "" : "s"}</code> · <b>Size</b> · <code>${esc(formatFileSize(isNonNegSafeInt(body.total_size_bytes) ? body.total_size_bytes : 0))}</code>`,
+          ];
+          await bot.api
+            .sendMessage(cfg.backendChatId, lines.join("\n"), {
+              message_thread_id: cfg.topicOpsLogs,
+              parse_mode: "HTML",
+            })
+            .catch(() => {});
+        }
+      }
+    })()
+  );
+
+  return c.json({ ok: true, patched: body.patches.length });
+});
+
 // 10. Update removed playlist status (archive / delete policy)
 nodeApi.post("/playlist/status", async (c) => {
   const auth = await requireActiveSession(c.env, c.req.raw);
   if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
 
   const body = parseJsonBody<{ slug?: string; action?: "archive" | "delete" }>(auth.bodyText);
-  if (!body || typeof body.slug !== "string" || !["archive", "delete"].includes(body.action ?? "")) {
+  if (
+    !body ||
+    typeof body.slug !== "string" ||
+    !["archive", "delete"].includes(body.action ?? "")
+  ) {
     return c.json({ error: "Invalid playlist status payload" }, 400);
   }
   const slug = body.slug.trim().toLowerCase();
   if (body.action === "archive") {
-    await c.env.DB.prepare("UPDATE playlists SET status = 'archived' WHERE slug = ?").bind(slug).run();
+    await c.env.DB.prepare("UPDATE playlists SET status = 'archived' WHERE slug = ?")
+      .bind(slug)
+      .run();
   } else {
     await c.env.DB.batch([
       c.env.DB.prepare("DELETE FROM playlists WHERE slug = ?").bind(slug),
@@ -850,46 +1201,6 @@ nodeApi.post("/playlist/status", async (c) => {
   }
   return c.json({ ok: true });
 });
-
-// Helper to publish a dead-letter card into #dead-letter and store its message ID
-async function postDeadLetterCard(
-  env: Env,
-  dlId: number,
-  info: {
-    playlist_name: string;
-    title: string;
-    artists: string;
-    isrc: string | null;
-    duration_ms: number;
-    reason: string;
-  }
-): Promise<void> {
-  const cfg = await getGroupConfig(env.DB);
-  if (!cfg.backendChatId || !cfg.topicDeadLetter) return;
-  const durSec = Math.round((info.duration_ms ?? 0) / 1000);
-  const dur = `${String(Math.floor(durSec / 60)).padStart(2, "0")}:${String(durSec % 60).padStart(2, "0")}`;
-  const html = [
-    `<b>Match Failed · ${esc(info.playlist_name)}</b>`,
-    `<b>Track</b> · <code>${esc(info.title)}</code> — <i>${esc(info.artists)}</i>`,
-    `<b>ISRC</b> · <code>${esc(info.isrc ?? "None")}</code> · <b>Duration</b> · <code>${dur}</code>`,
-    `<b>Reason</b> · <code>${esc(info.reason)}</code>`,
-    "",
-    "<i>Reply directly to this message with a YouTube or YouTube Music URL to override.</i>",
-  ].join("\n");
-  const kb = new InlineKeyboard()
-    .text("Retry Match", `dl:ret:${dlId}`)
-    .text("Ignore Track", `dl:ign:${dlId}`);
-
-  const bot = createBot(env);
-  const sent = await bot.api.sendMessage(cfg.backendChatId, html, {
-    message_thread_id: cfg.topicDeadLetter,
-    parse_mode: "HTML",
-    reply_markup: kb,
-  });
-  await env.DB.prepare("UPDATE dead_letter SET dl_msg_id = ? WHERE id = ?")
-    .bind(sent.message_id, dlId)
-    .run();
-}
 
 // 11. Report dead-letter failure (deduplicated per playlist + track) & post card in #dead-letter
 nodeApi.post("/dead-letter", async (c) => {
@@ -924,50 +1235,73 @@ nodeApi.post("/dead-letter", async (c) => {
     .bind(slug, body.spotify_uri)
     .first<{ id: number; dl_msg_id: number | null }>();
 
+  let dlId: number;
+  let deduplicated = false;
+
   if (existing) {
+    dlId = existing.id;
+    deduplicated = true;
     await c.env.DB.prepare("UPDATE dead_letter SET reason = ?, status = 'open' WHERE id = ?")
       .bind(reason, existing.id)
       .run();
-    if (!existing.dl_msg_id) {
-      await postDeadLetterCard(c.env, existing.id, {
-        playlist_name: body.playlist_name ?? slug,
-        title: body.title,
-        artists: body.artists,
-        isrc: body.isrc ?? null,
-        duration_ms: body.duration_ms ?? 0,
-        reason,
-      });
+    if (existing.dl_msg_id !== null) {
+      return c.json({ ok: true, dead_letter_id: dlId, deduplicated: true });
     }
-    return c.json({ ok: true, dead_letter_id: existing.id, deduplicated: true });
+  } else {
+    const now = nowSec();
+    const ins = await c.env.DB.prepare(
+      "INSERT INTO dead_letter (playlist_slug, spotify_uri, title, artists, isrc, duration_ms, reason, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)"
+    )
+      .bind(
+        slug,
+        body.spotify_uri,
+        body.title,
+        body.artists,
+        body.isrc ?? null,
+        body.duration_ms ?? 0,
+        reason,
+        now
+      )
+      .run();
+    dlId = Number(ins.meta.last_row_id);
   }
 
-  const now = nowSec();
-  const ins = await c.env.DB.prepare(
-    "INSERT INTO dead_letter (playlist_slug, spotify_uri, title, artists, isrc, duration_ms, reason, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)"
-  )
-    .bind(
-      slug,
-      body.spotify_uri,
-      body.title,
-      body.artists,
-      body.isrc ?? null,
-      body.duration_ms ?? 0,
-      reason,
-      now
-    )
-    .run();
-  const dlId = Number(ins.meta.last_row_id);
+  const cfg = await getGroupConfig(c.env.DB);
+  if (cfg.backendChatId && cfg.topicDeadLetter) {
+    const durSec = Math.round((body.duration_ms ?? 0) / 1000);
+    const dur = `${String(Math.floor(durSec / 60)).padStart(2, "0")}:${String(durSec % 60).padStart(2, "0")}`;
+    const html = [
+      `<b>Match Failed · ${esc(body.playlist_name ?? slug)}</b>`,
+      `<b>Track</b> · <code>${esc(body.title)}</code> — <i>${esc(body.artists)}</i>`,
+      `<b>ISRC</b> · <code>${esc(body.isrc ?? "None")}</code> · <b>Duration</b> · <code>${dur}</code>`,
+      `<b>Reason</b> · <code>${esc(reason)}</code>`,
+      "",
+      "<i>Reply directly to this message with a YouTube URL, direct download link, or audio file to override.</i>",
+    ].join("\n");
+    const kb = new InlineKeyboard()
+      .text("Retry Match", `dl:ret:${dlId}`)
+      .text("Ignore Track", `dl:ign:${dlId}`);
 
-  await postDeadLetterCard(c.env, dlId, {
-    playlist_name: body.playlist_name ?? slug,
-    title: body.title,
-    artists: body.artists,
-    isrc: body.isrc ?? null,
-    duration_ms: body.duration_ms ?? 0,
-    reason,
-  });
+    try {
+      const bot = createBot(c.env);
+      const sent = await bot.api.sendMessage(cfg.backendChatId, html, {
+        message_thread_id: cfg.topicDeadLetter,
+        parse_mode: "HTML",
+        reply_markup: kb,
+      });
+      await c.env.DB.prepare("UPDATE dead_letter SET dl_msg_id = ? WHERE id = ?")
+        .bind(sent.message_id, dlId)
+        .run();
+    } catch (err) {
+      logWarn("dead_letter_card_send_failed", {
+        dlId,
+        slug,
+        error: String(err).slice(0, 140),
+      });
+    }
+  }
 
-  return c.json({ ok: true, dead_letter_id: dlId });
+  return c.json({ ok: true, dead_letter_id: dlId, ...(deduplicated ? { deduplicated: true } : {}) });
 });
 
 // 12. Request human-in-the-loop confirmation
@@ -1036,7 +1370,69 @@ nodeApi.get("/confirm/poll", async (c) => {
   return c.json({ decision: state?.decision ?? null });
 });
 
-// 13. Mark job complete & emit clean HTML <blockquote expandable> changelog
+// 12b. Emit actionable operational alert (e.g., YouTube anti-bot pause / cookie expiry) to #ops-logs
+nodeApi.post("/alert", async (c) => {
+  const auth = await requireActiveSession(c.env, c.req.raw);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
+
+  const body = parseJsonBody<{
+    kind?: string;
+    title?: string;
+    detail?: string;
+    job_id?: number | null;
+  }>(auth.bodyText);
+  if (
+    !body ||
+    typeof body.title !== "string" ||
+    !body.title.trim() ||
+    typeof body.detail !== "string" ||
+    !body.detail.trim()
+  ) {
+    return c.json({ error: "Invalid alert payload" }, 400);
+  }
+
+  const title = body.title.trim().slice(0, 96);
+  const detail = body.detail.trim().slice(0, 1000);
+  const jobId = isNonNegSafeInt(body.job_id) && body.job_id > 0 ? body.job_id : null;
+  const kind = typeof body.kind === "string" ? body.kind.trim().slice(0, 32) : "notice";
+
+  const cfg = await getGroupConfig(c.env.DB);
+  const html = [
+    ...menuHeader(["Melora Node", title]),
+    esc(detail),
+    ...(kind === "bot_check"
+      ? [
+          "",
+          "<i>Refresh cookies via</i> <code>melora-node config --cookies-file &lt;path&gt;</code> <i>or</i> <code>--cookies-browser firefox</code><i>, then tap Resume.</i>",
+        ]
+      : []),
+  ].join("\n");
+  const kb =
+    jobId !== null && kind === "bot_check"
+      ? new InlineKeyboard()
+          .text("Resume Job", `job:resume:${jobId}`)
+          .text("Abort Run", `job:abort:${jobId}`)
+      : undefined;
+
+  const bot = createBot(c.env);
+  const targetChat =
+    cfg.backendChatId && cfg.topicOpsLogs ? cfg.backendChatId : Number(c.env.OWNER_ID);
+  const threadOpt =
+    cfg.backendChatId && cfg.topicOpsLogs ? { message_thread_id: cfg.topicOpsLogs } : {};
+  await bot.api
+    .sendMessage(targetChat, html, {
+      ...threadOpt,
+      parse_mode: "HTML",
+      ...(kb ? { reply_markup: kb } : {}),
+    })
+    .catch((err: unknown) => {
+      logWarn("node_alert_send_failed", { kind, error: String(err).slice(0, 140) });
+    });
+
+  return c.json({ ok: true });
+});
+
+// 13. Mark job complete idempotently & emit clean HTML <blockquote expandable> changelog
 nodeApi.post("/job/complete", async (c) => {
   const auth = await requireActiveSession(c.env, c.req.raw);
   if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
@@ -1047,6 +1443,7 @@ nodeApi.post("/job/complete", async (c) => {
     elapsed_label?: string;
     summary?: { cached: number; uploaded: number; removed: number; failed: number };
     changelog_html?: string;
+    frontend_report?: FrontendReportSection[];
     dead_letter_resolved_id?: number | null;
   }>(auth.bodyText);
 
@@ -1059,10 +1456,11 @@ nodeApi.post("/job/complete", async (c) => {
     return c.json({ error: "Invalid completion payload" }, 400);
   }
 
+  const now = nowSec();
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
-      "UPDATE jobs SET status = ?, lease_expires = NULL, updated_at = ? WHERE id = ?"
-    ).bind(body.status, nowSec(), body.job_id),
+      "UPDATE jobs SET status = ?, lease_expires = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('done','failed','cancelled') AND NOT (status = 'aborted' AND lease_expires IS NULL)"
+    ).bind(body.status, now, body.job_id),
   ];
   if (body.dead_letter_resolved_id) {
     stmts.push(
@@ -1071,30 +1469,17 @@ nodeApi.post("/job/complete", async (c) => {
       )
     );
   }
-  await c.env.DB.batch(stmts);
+  const results = await c.env.DB.batch(stmts);
+  if ((results[0]?.meta?.changes ?? 0) === 0) {
+    return c.json({ ok: true, already_completed: true });
+  }
 
-  const [cfg, settings, jobRow] = await Promise.all([
-    getGroupConfig(c.env.DB),
-    getSyncSettings(c.env.DB),
+  const [{ groups: cfg, settings }, jobRow] = await Promise.all([
+    getControlSettings(c.env.DB),
     c.env.DB.prepare("SELECT ingest_msg_id, payload_json FROM jobs WHERE id = ?")
       .bind(body.job_id)
       .first<{ ingest_msg_id: number | null; payload_json: string | null }>(),
   ]);
-
-  if (body.status === "failed" && jobRow?.payload_json) {
-    try {
-      const p = JSON.parse(jobRow.payload_json) as { dead_letter_id?: number | null };
-      if (typeof p.dead_letter_id === "number") {
-        await c.env.DB.prepare(
-          "UPDATE dead_letter SET status = 'open' WHERE id = ? AND status = 'queued'"
-        )
-          .bind(p.dead_letter_id)
-          .run();
-      }
-    } catch {
-      // ignore invalid payload_json
-    }
-  }
 
   const bot = createBot(c.env);
   const targets = resolveSyncCardTargets(
@@ -1104,9 +1489,18 @@ nodeApi.post("/job/complete", async (c) => {
   );
 
   if (targets.length > 0) {
+    const statusDot =
+      body.status === "done"
+        ? "● Complete"
+        : body.status === "aborted"
+          ? "◐ Aborted"
+          : "○ Failed";
     const finalCard = [
-      `<b>Sync ${body.status === "done" ? "Complete" : body.status === "aborted" ? "Aborted" : "Failed"} · Job #${body.job_id}</b>`,
-      `<code>${esc(body.elapsed_label ?? "0s")}</code> · <code>${body.summary.cached}</code> cached · <code>${body.summary.uploaded}</code> uploaded · <code>${body.summary.removed}</code> removed · <code>${body.summary.failed}</code> failed`,
+      `<b>Melora › Ingest · Job #${body.job_id}</b>`,
+      `<code>${statusDot} · ${esc(body.elapsed_label ?? "0s")}</code>`,
+      "",
+      `<b>Delta</b> · <code>${body.summary.cached} cached · ${body.summary.uploaded} uploaded · ${body.summary.removed} removed · ${body.summary.failed} failed</code>`,
+      `<b>Finished</b> · ${formatLiveRelativeTime(now)}`,
     ].join("\n");
     await Promise.all(
       targets.map((t) =>
@@ -1142,16 +1536,43 @@ nodeApi.post("/job/complete", async (c) => {
           });
       }
     }
-    if (settings.changelogOutput === "both" && cfg.frontendChatId) {
-      for (const chunk of chunks) {
-        await bot.api
-          .sendMessage(cfg.frontendChatId, chunk, { parse_mode: "HTML" })
-          .catch((err: unknown) => {
-            logWarn("changelog_send_failed", {
-              target: "frontend",
-              error: String(err).slice(0, 140),
+    if (
+      settings.changelogOutput === "both" &&
+      cfg.frontendChatId &&
+      body.status === "done" &&
+      Array.isArray(body.frontend_report) &&
+      body.frontend_report.length > 0
+    ) {
+      const plRows = (
+        await c.env.DB.prepare(
+          "SELECT slug, frontend_thread_id FROM playlists WHERE frontend_thread_id IS NOT NULL"
+        ).all<{ slug: string; frontend_thread_id: number }>()
+      ).results;
+      const threadMap = new Map<string, number>();
+      for (const r of plRows) threadMap.set(r.slug.toLowerCase(), r.frontend_thread_id);
+
+      const feHtml = renderFrontendReleaseHtml(
+        cfg.frontendChatId,
+        body.frontend_report,
+        threadMap,
+        now
+      );
+      if (feHtml) {
+        const feChunks = splitHtmlSafely(feHtml, 3900);
+        for (const chunk of feChunks) {
+          await bot.api
+            .sendMessage(cfg.frontendChatId, chunk, {
+              parse_mode: "HTML",
+              disable_notification: true,
+              link_preview_options: { is_disabled: true },
+            })
+            .catch((err: unknown) => {
+              logWarn("changelog_send_failed", {
+                target: "frontend",
+                error: String(err).slice(0, 140),
+              });
             });
-          });
+        }
       }
     }
   }
@@ -1171,32 +1592,34 @@ export function splitHtmlSafely(html: string, maxLen: number): string[] {
       rawChunks.push(text);
       return;
     }
-    // Split oversized single section on line boundaries while keeping <blockquote expandable> balanced
-    const openBq = text.includes("<blockquote expandable>");
     const lines = text.split("\n");
+    const limit = Math.max(64, maxLen - 38);
     let part = "";
-    for (const line of lines) {
+    let inBq = false;
+
+    const updateBqState = (line: string, prev: boolean): boolean => {
+      const lastOpen = line.lastIndexOf("<blockquote");
+      const lastClose = line.lastIndexOf("</blockquote>");
+      if (lastOpen === -1 && lastClose === -1) return prev;
+      return lastOpen > lastClose;
+    };
+
+    for (const rawLine of lines) {
+      const line =
+        rawLine.length > limit
+          ? `${rawLine.slice(0, limit - 1).replace(/&[a-z#0-9]*$/i, "")}…`
+          : rawLine;
       const candidate = part ? `${part}\n${line}` : line;
-      if (candidate.length > maxLen - 24 && part) {
-        const balanced =
-          openBq && part.includes("<blockquote") && !part.includes("</blockquote>")
-            ? `${part}</blockquote>`
-            : part;
-        rawChunks.push(balanced);
-        part =
-          openBq && !line.includes("<blockquote")
-            ? `<blockquote expandable>${line}`
-            : line;
+      if (candidate.length > limit && part) {
+        rawChunks.push(inBq ? `${part}</blockquote>` : part);
+        part = inBq && !line.includes("<blockquote") ? `<blockquote expandable>${line}` : line;
       } else {
         part = candidate;
       }
+      inBq = updateBqState(line, inBq);
     }
     if (part) {
-      const balanced =
-        openBq && part.includes("<blockquote") && !part.includes("</blockquote>")
-          ? `${part}</blockquote>`
-          : part;
-      rawChunks.push(balanced);
+      rawChunks.push(inBq ? `${part}</blockquote>` : part);
     }
   };
 

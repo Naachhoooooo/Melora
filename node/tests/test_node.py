@@ -942,6 +942,7 @@ async def test_runner_autopause_and_retry_same_track_on_bot_check(
         *,
         cookies_browser: str | None = None,
         cookies_file: str | None = None,
+        **kwargs: Any,
     ) -> PreparedMedia:
         dl_calls.append(cookies_browser)
         if len(dl_calls) == 1:
@@ -963,6 +964,7 @@ async def test_runner_autopause_and_retry_same_track_on_bot_check(
     monkeypatch.setattr(worker, "commit_tracks", lambda items: _async_val(None))
     monkeypatch.setattr(worker, "commit_playlist", lambda pl: _async_val(committed_playlists.append(pl)))
     monkeypatch.setattr(worker, "report_dead_letter", lambda dl: _async_val(dead_letters.append(dl) or 1))
+    monkeypatch.setattr(worker, "send_alert", lambda **k: _async_val(None))
 
     try:
         await runner._sync_single_playlist(
@@ -1798,4 +1800,191 @@ async def test_parallel_rename_detection_fetches_missing_states_concurrently(
     finally:
         await runner.tg.aclose()
         await worker.aclose()
+
+
+def test_updater_semver_sha256_and_safe_archive_extraction(tmp_path: Path) -> None:
+    import hashlib
+    import tarfile
+    import zipfile
+    from melora_node.updater import (
+        compute_file_sha256,
+        is_newer_version,
+        parse_sha256sums,
+        parse_version,
+        safe_extract_archive,
+        validate_github_repo,
+        verify_file_sha256,
+    )
+
+    assert parse_version("v2.2.0") == (2, 2, 0, "")
+    assert is_newer_version("2.2.0", "2.1.0") is True
+    assert is_newer_version("2.2.0", "2.2.0-rc.1") is True
+    assert is_newer_version("2.2.0-rc.1", "2.2.0") is False
+    assert is_newer_version("2.2.0", "2.2.0") is False
+
+    assert validate_github_repo("owner/melora") == "owner/melora"
+    with pytest.raises(ValueError):
+        validate_github_repo("https://evil.example/owner/repo")
+
+    payload = tmp_path / "MeloraNode-windows-x64.zip"
+    with zipfile.ZipFile(payload, "w") as zf:
+        zf.writestr("MeloraNode/MeloraNode.exe", b"binary-bytes")
+    digest = compute_file_sha256(payload)
+    assert digest == hashlib.sha256(payload.read_bytes()).hexdigest()
+    sums = parse_sha256sums(f"{digest}  MeloraNode-windows-x64.zip\n")
+    assert sums["MeloraNode-windows-x64.zip"] == digest
+    assert verify_file_sha256(payload, digest) is True
+    assert verify_file_sha256(payload, "0" * 64) is False
+
+    # Valid extraction succeeds cleanly
+    ok_dir = tmp_path / "extract_ok"
+    safe_extract_archive(payload, ok_dir)
+    assert (ok_dir / "MeloraNode" / "MeloraNode.exe").read_bytes() == b"binary-bytes"
+
+    # Zip-slip traversal MUST be rejected
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", b"pwn")
+    with pytest.raises(ValueError):
+        safe_extract_archive(evil_zip, tmp_path / "extract_evil_zip")
+
+    # Tar symlink MUST be rejected
+    evil_tar = tmp_path / "evil.tar.gz"
+    with tarfile.open(evil_tar, "w:gz") as tf:
+        ti = tarfile.TarInfo("link_out")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc/passwd"
+        tf.addfile(ti)
+    with pytest.raises(ValueError):
+        safe_extract_archive(evil_tar, tmp_path / "extract_evil_tar")
+
+
+def test_surgical_in_place_bundle_plan_bypasses_47h_rotation() -> None:
+    now = 1_800_000_000
+    old_ts = now - (100 * 3600)  # Older than 47h delete window!
+    existing = [
+        ExistingTrackRef(position=i, spotify_uri=f"uri:{i}", frontend_msg_id=100 + i, bundle_index=0, posted_at=old_ts)
+        for i in range(5)
+    ]
+    targets = [
+        TargetTrackRef(position=i, spotify_uri=f"uri:{i}", backend_file_id=f"f:{i}", file_size_bytes=1000)
+        for i in range(5)
+    ]
+    targets[2] = TargetTrackRef(position=2, spotify_uri="uri:new2", backend_file_id="f:new2", file_size_bytes=1500)
+
+    # Without allow_in_place_edit, >47h forces topic rotation
+    legacy = plan_bundle_update(existing, targets, now_sec=now, allow_in_place_edit=False)
+    assert legacy.needs_topic_rotation is True
+
+    # With allow_in_place_edit=True, single swap edits in-place without rotation!
+    surgical = plan_bundle_update(existing, targets, now_sec=now, allow_in_place_edit=True)
+    assert surgical.needs_topic_rotation is False
+    assert surgical.republish_count == 0
+    assert len(surgical.in_place_edits) == 1
+    old_ref, new_ref = surgical.in_place_edits[0]
+    assert old_ref.position == 2
+    assert old_ref.frontend_msg_id == 102
+    assert new_ref.spotify_uri == "uri:new2"
+
+
+def test_local_library_quality_upgrade_manifest_and_m3u8(tmp_path: Path) -> None:
+    from melora_node.engine.local_lib import (
+        LocalTrackEntry,
+        is_higher_quality_than_cached,
+        remove_local_playlist,
+        sync_local_playlist,
+    )
+
+    dummy_flac = tmp_path / "hq.flac"
+    dummy_flac.write_bytes(b"flac-data")
+    lossless_entry = LocalTrackEntry(
+        path=dummy_flac,
+        spotify_uri="spotify:track:hq1",
+        isrc="USHQ1",
+        title_raw="HQ Song",
+        title_folded="hq song",
+        artists_folded="artist",
+        duration_sec=200,
+        is_lossless=True,
+        bitrate_kbps=950,
+    )
+    assert is_higher_quality_than_cached(
+        lossless_entry,
+        {"match_source": "isrc", "file_size_bytes": 4_000_000},
+        200_000,
+    ) is True
+    assert is_higher_quality_than_cached(
+        lossless_entry,
+        {"match_source": "local", "file_size_bytes": 20_000_000},
+        200_000,
+    ) is False
+
+    root = tmp_path / "Library"
+    tr = CsvTrack(0, "spotify:track:hq1", "HQ Song", "Artist", "Alb", "2025", "", 200_000, "USHQ1")
+    pl_dir, m3u_path = sync_local_playlist(
+        root,
+        "Focus",
+        [(tr, dummy_flac)],
+        layout="playlist",
+        playlist_slug="focus.csv",
+        write_m3u8=True,
+    )
+    assert pl_dir == root / "Focus"
+    assert (pl_dir / "001 - Artist - HQ Song.flac").is_file()
+    assert m3u_path is not None and m3u_path.is_file()
+    assert (root / "melora.json").is_file()
+
+    remove_local_playlist(root, "Focus", layout="playlist")
+    assert not m3u_path.exists()
+    assert not (pl_dir / "001 - Artist - HQ Song.flac").exists()
+
+
+def test_media_cookie_validator_ssrf_guard_and_external_provider_loader(tmp_path: Path) -> None:
+    from melora_node.engine.media import _validate_public_http_url, validate_cookies_file
+    from melora_node.engine.providers.base import load_external_providers
+    from melora_node.engine.tg_upload import TelegramUploader
+
+    # Cookies validation
+    missing_ok, _ = validate_cookies_file(tmp_path / "missing.txt")
+    assert missing_ok is False
+
+    valid_cookies = tmp_path / "cookies.txt"
+    future_ts = int(time.time()) + 86400 * 30
+    valid_cookies.write_text(
+        f"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t{future_ts}\tSAPISID\tabc123\n",
+        encoding="utf-8",
+    )
+    ok, msg = validate_cookies_file(valid_cookies)
+    assert ok is True, msg
+
+    # SSRF guard blocks loopback and non-http schemes
+    with pytest.raises(ValueError):
+        _validate_public_http_url("http://127.0.0.1/secret.mp3")
+    with pytest.raises(ValueError):
+        _validate_public_http_url("file:///etc/passwd")
+
+    # External provider loader loads valid plugin & safely skips broken one
+    plug_dir = tmp_path / "providers"
+    plug_dir.mkdir()
+    (plug_dir / "good_provider.py").write_text(
+        "class GoodProvider:\n"
+        "    name = 'good'\n"
+        "    def fetch(self, job_id, track, on_progress=None):\n"
+        "        return None\n"
+        "def create_provider(cfg):\n"
+        "    return GoodProvider()\n",
+        encoding="utf-8",
+    )
+    (plug_dir / "broken_provider.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    dummy_cfg = NodeConfig(worker_url="https://worker.example", key_id="ed25519_plug", hostname="pc")
+    loaded = load_external_providers(dummy_cfg, plugins_dir=plug_dir)
+    assert [p.name for p in loaded] == ["good"]
+
+    # Frontend pacing 20/64.0s and Backend 19/60.5s
+    up = TelegramUploader("123:tok")
+    assert up._fe_limiter.max_calls == 20
+    assert up._fe_limiter.window_sec == 64.0
+    assert up._be_limiter.max_calls == 19
+    assert up._be_limiter.window_sec == 60.5
+
 

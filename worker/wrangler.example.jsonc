@@ -30,6 +30,13 @@
       "0 3 * * *"
     ]
   },
+  "workflows": [
+    {
+      "name": "melora-soft-rebuild",
+      "binding": "SOFT_REBUILD_WORKFLOW",
+      "class_name": "SoftRebuildWorkflow"
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
