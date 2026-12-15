@@ -43,16 +43,24 @@ def load_external_providers(
     plugins_dir: Path | None = None,
 ) -> list[AudioProvider]:
     """
-    Discover optional user-provided AudioProvider plugins under `~/.melora/plugins/*.py`.
+    Load the optional configured External CLI provider plus user AudioProvider plugins
+    under `~/.melora/plugins/*.py`.
 
     Each plugin file may expose a `create_provider(cfg: NodeConfig) -> AudioProvider | None`
     factory. Invalid or failing plugins are skipped safely so core Melora sync never crashes.
     """
+    loaded: list[AudioProvider] = []
+    ext_cmd = str(getattr(cfg, "external_cli_command", "") or "").strip()
+    if ext_cmd:
+        from .cli_provider import ExternalCliProvider
+
+        timeout_s = int(getattr(cfg, "external_cli_timeout_sec", 120) or 120)
+        loaded.append(ExternalCliProvider(ext_cmd, timeout_sec=timeout_s))
+
     root = plugins_dir if plugins_dir is not None else PLUGINS_DIR
     if not root.is_dir():
-        return []
+        return loaded
 
-    loaded: list[AudioProvider] = []
     for py_file in sorted(root.glob("*.py")):
         if py_file.name.startswith("_"):
             continue

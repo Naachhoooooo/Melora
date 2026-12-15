@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "melora-node"
-version = "2.3.1"
+version = "2.3.2"
 description = "Zero-trust manual local media node for Melora v2.3 with Tkinter desktop app, verified auto-updater, persistent local cache, and CLI"
 requires-python = ">=3.12"
 dependencies = [

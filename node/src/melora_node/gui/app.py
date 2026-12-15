@@ -534,7 +534,7 @@ class MeloraDesktopApp(tk.Tk):
         if self.cfg is None:
             self._open_setup()
             return
-        PublicKeyDialog(self, self.cfg, self.fonts)
+        PublicKeyDialog(self, self.cfg, self.fonts, on_rotated=self._on_config_saved)
 
     def _on_config_saved(self, cfg: NodeConfig) -> None:
         self._apply_cfg_ui(cfg)

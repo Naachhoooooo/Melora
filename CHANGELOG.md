@@ -4,6 +4,24 @@ All notable changes to Melora are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-12-15
+
+### Added
+- **Shell-Safe Custom External CLI Audio Provider (`node/src/melora_node/engine/providers/cli_provider.py`, `base.py`, `config.py`, `cli.py`)**:
+  - Added `ExternalCliProvider` executing user-configured CLI commands strictly with `shell=False` and post-split per-argument placeholder substitution (`{spotify_url}`, `{uri}`, `{track_id}`, `{isrc}`, `{title}`, `{artist}`, `{album}`, `{out_dir}`), preventing command injection from special characters in track metadata.
+  - Selects the best produced audio file inside `{out_dir}` (preferring lossless FLAC/WAV/ALAC/AIFF), packages it via Melora's 16-bit ALAC / 48 MB pipeline, and falls back cleanly to YouTube Music and Tier 2.8 `yt-dlp` on non-zero exit, timeout, or miss.
+  - Added an inline **Test** button in the desktop **Settings** dialog (`validate_cli_command`) checking command quoting syntax, verifying executable resolution on `PATH` or disk, and displaying a safe dry-run argument preview, plus `melora-node config --provider-cmd` and `--provider-timeout` (`30–600s`).
+- **Read-Only Priority-0 Lossless Watch Folder (`node/src/melora_node/engine/local_lib.py`, `runner.py`, `config.py`, `cli.py`, `gui/dialogs.py`)**:
+  - Added `lossless_watch_dir` (and `melora-node config --watch-dir`) so any external folder populated with FLAC/WAV/ALAC/AIFF masters is indexed at Priority 0 alongside `~/.melora/cache` without modifying the watch folder.
+- **Desktop Plugins Management UI & Sample Plugin Generator (`node/src/melora_node/gui/dialogs.py`, `cli_provider.py`)**:
+  - Added an **Audio Plugins** row inside **Settings** showing active `~/.melora/plugins/*.py` count, **Open Plugins Folder**, and **Write Sample Plugin** (writes an inactive `_sample_provider.py.example` template ready to customize).
+- **In-App Ed25519 Key Rotation (`node/src/melora_node/gui/dialogs.py`, `gui/app.py`)**:
+  - Added a **Generate New Key** button directly inside the **Public Key** dialog (with confirmation prompt) to rotate the OS-Keyring Ed25519 keypair and update `~/.melora/config.json` without leaving the desktop app.
+
+### Fixed
+- **HiDPI Dialog Clipping on Windows/Linux Scaling (`node/src/melora_node/gui/dialogs.py`)**:
+  - Replaced fixed pixel heights and non-resizable dialog locks with content-driven auto-sizing (`winfo_reqwidth()` / `winfo_reqheight()` clamped to the active monitor work area + `resizable(True, True)`) across `SetupDialog`, `SettingsDialog`, `PublicKeyDialog`, and `UpdateDialog` so bottom action buttons such as **Generate Ed25519 Key & Save** and **Save Settings** are never clipped at 125%–200% DPI scaling.
+
 ## [2.3.1] - 2026-12-14
 
 ### Changed

@@ -404,21 +404,35 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         status = "done"
 
         try:
+            cache_root: Path | None = None
             if self.worker.cfg.local_library_dir:
                 cache_root = Path(self.worker.cfg.local_library_dir).expanduser()
                 cache_root.mkdir(parents=True, exist_ok=True)
+            extra_scan_dirs: list[Path] = []
+            watch_cfg = getattr(self.worker.cfg, "lossless_watch_dir", None)
+            if watch_cfg:
+                watch_path = Path(watch_cfg).expanduser()
+                if watch_path.is_dir():
+                    extra_scan_dirs.append(watch_path)
+            if cache_root is not None or extra_scan_dirs:
                 loop = asyncio.get_running_loop()
                 self.local_index = await loop.run_in_executor(
                     self.executor,
                     lambda: LocalLibraryIndex.scan(
                         cache_root,
+                        extra_dirs=extra_scan_dirs,
                         previous=self.local_index,
                     ),
                 )
                 if self.local_index.entries:
+                    src_note = (
+                        " (cache + watch folder)"
+                        if (cache_root is not None and extra_scan_dirs)
+                        else (" (watch folder)" if extra_scan_dirs else "")
+                    )
                     self.emit(
                         "INFO",
-                        f"Indexed {len(self.local_index.entries)} cached local audio files (Priority 0)",
+                        f"Indexed {len(self.local_index.entries)} local audio files{src_note} (Priority 0)",
                     )
             if job_type == "sync":
                 changelog_sections, unchanged_count = await self._run_sync_job(job, boot)

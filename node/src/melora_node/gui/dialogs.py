@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import subprocess
+import sys
 import tkinter as tk
+from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
@@ -11,8 +15,11 @@ from typing import Callable
 from ..auth import Ed25519KeyStore
 from ..config import (
     DEFAULT_PREFETCH_DEPTH,
+    DEFAULT_PROVIDER_TIMEOUT_SEC,
     MAX_PREFETCH_DEPTH,
+    MAX_PROVIDER_TIMEOUT_SEC,
     MIN_PREFETCH_DEPTH,
+    MIN_PROVIDER_TIMEOUT_SEC,
     VALID_LIBRARY_LAYOUTS,
     NodeConfig,
     _normalize_github_repo,
@@ -20,6 +27,12 @@ from ..config import (
     default_cache_dir,
 )
 from ..engine.media import detect_js_runtimes, validate_cookies_file
+from ..engine.providers import (
+    PLUGINS_DIR,
+    list_plugin_files,
+    validate_cli_command,
+    write_sample_plugin,
+)
 from ..updater import ApplyResult, UpdateInfo, is_frozen_binary
 from .bridge import NodeController
 from .theme import COLORS
@@ -27,14 +40,37 @@ from .theme import COLORS
 COOKIE_BROWSERS = ("None", "chrome", "firefox", "edge", "brave", "safari")
 
 
-def _center_dialog(dialog: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
+def _open_folder_in_os(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(str(folder))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(folder)])
+    else:
+        subprocess.Popen(["xdg-open", str(folder)])
+
+
+def _center_dialog(dialog: tk.Toplevel, parent: tk.Misc, min_width: int, min_height: int) -> None:
+    """Auto-size dialog to its actual requested content size (DPI-safe) and center on parent."""
     dialog.update_idletasks()
+    screen_w = max(640, dialog.winfo_screenwidth())
+    screen_h = max(480, dialog.winfo_screenheight())
+    max_w = max(480, screen_w - 80)
+    max_h = max(360, screen_h - 100)
+
+    req_w = dialog.winfo_reqwidth() + 24
+    req_h = dialog.winfo_reqheight() + 24
+    width = min(max_w, max(min_width, req_w))
+    height = min(max_h, max(min_height, req_h))
+
     px = parent.winfo_rootx()
     py = parent.winfo_rooty()
     pw = parent.winfo_width()
     ph = parent.winfo_height()
-    x = max(40, px + (pw - width) // 2)
-    y = max(40, py + (ph - height) // 2)
+    x = max(24, min(screen_w - width - 24, px + (pw - width) // 2))
+    y = max(24, min(screen_h - height - 48, py + (ph - height) // 2))
+
+    dialog.minsize(min(min_width, width), min(min_height, height))
     dialog.geometry(f"{width}x{height}+{x}+{y}")
 
 
@@ -54,7 +90,7 @@ class SetupDialog(tk.Toplevel):
         self.configure(background=COLORS["bg"])
         self.transient(parent)
         self.grab_set()
-        self.resizable(False, False)
+        self.resizable(True, True)
 
         self._controller = controller
         self._fonts = fonts
@@ -168,7 +204,7 @@ class SetupDialog(tk.Toplevel):
             command=self.destroy,
         ).pack(side="right")
 
-        _center_dialog(self, parent, 580, 415)
+        _center_dialog(self, parent, 600, 420)
 
     def _test_connection(self) -> None:
         raw_url = self.var_url.get().strip()
@@ -246,7 +282,7 @@ class SettingsDialog(tk.Toplevel):
         self.configure(background=COLORS["bg"])
         self.transient(parent)
         self.grab_set()
-        self.resizable(False, False)
+        self.resizable(True, True)
 
         self._cfg = cfg
         self._controller = controller
@@ -258,11 +294,16 @@ class SettingsDialog(tk.Toplevel):
         self.var_cookies_file = tk.StringVar(value=cfg.cookies_file or "")
         self.var_cookies_browser = tk.StringVar(value=cfg.cookies_browser or "None")
         self.var_lib_dir = tk.StringVar(value=cfg.local_library_dir or "")
+        self.var_watch_dir = tk.StringVar(value=cfg.lossless_watch_dir or "")
         self.var_mirror = tk.BooleanVar(value=cfg.mirror_local_library)
         self.var_layout = tk.StringVar(value=cfg.local_library_layout)
         self.var_auto_upgrade = tk.BooleanVar(value=cfg.auto_upgrade_local_lossless)
         self.var_sync_pl = tk.BooleanVar(value=cfg.sync_local_playlists)
         self.var_m3u8 = tk.BooleanVar(value=cfg.write_m3u8)
+        self.var_ext_cmd = tk.StringVar(value=cfg.external_cli_command)
+        self.var_ext_timeout = tk.IntVar(value=cfg.external_cli_timeout_sec)
+        self.var_ext_status = tk.StringVar(value="")
+        self.var_plugins_info = tk.StringVar(value=self._plugins_summary())
         self.var_mb = tk.BooleanVar(value=cfg.enable_musicbrainz_enrichment)
         self.var_prefetch = tk.IntVar(value=cfg.prefetch_depth)
         self.var_github_repo = tk.StringVar(value=cfg.github_repo)
@@ -369,12 +410,32 @@ class SettingsDialog(tk.Toplevel):
             command=lambda: self.var_lib_dir.set(""),
         ).grid(row=0, column=3)
 
-        # Row 6: Library Layout + Mirror
-        ttk.Label(card, text="Cache Layout", style="FieldKey.TLabel").grid(
+        # Row 6: Optional Read-Only Lossless Watch Folder (Priority 0)
+        ttk.Label(card, text="Lossless Watch Dir", style="FieldKey.TLabel").grid(
             row=6, column=0, sticky="w", pady=4, padx=(0, 12)
         )
+        wd_row = ttk.Frame(card, style="Surface.TFrame")
+        wd_row.grid(row=6, column=1, sticky="ew", pady=4)
+        wd_row.columnconfigure(0, weight=1)
+        ttk.Entry(wd_row, textvariable=self.var_watch_dir).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6)
+        )
+        ttk.Button(
+            wd_row, text="Browse", style="Secondary.TButton", command=self._browse_watch_dir
+        ).grid(row=0, column=1, padx=(0, 4))
+        ttk.Button(
+            wd_row,
+            text="Clear",
+            style="Secondary.TButton",
+            command=lambda: self.var_watch_dir.set(""),
+        ).grid(row=0, column=2)
+
+        # Row 7: Library Layout + Mirror
+        ttk.Label(card, text="Cache Layout", style="FieldKey.TLabel").grid(
+            row=7, column=0, sticky="w", pady=4, padx=(0, 12)
+        )
         lay_row = ttk.Frame(card, style="Surface.TFrame")
-        lay_row.grid(row=6, column=1, sticky="ew", pady=4)
+        lay_row.grid(row=7, column=1, sticky="ew", pady=4)
         ttk.Combobox(
             lay_row,
             textvariable=self.var_layout,
@@ -389,12 +450,12 @@ class SettingsDialog(tk.Toplevel):
             style="Surface.TCheckbutton",
         ).pack(side="left")
 
-        # Row 7: Local Cache Sync & Auto-Upgrade options
+        # Row 8: Local Cache Sync & Auto-Upgrade options
         ttk.Label(card, text="Cache Options", style="FieldKey.TLabel").grid(
-            row=7, column=0, sticky="w", pady=4, padx=(0, 12)
+            row=8, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         lib_opts = ttk.Frame(card, style="Surface.TFrame")
-        lib_opts.grid(row=7, column=1, sticky="w", pady=4)
+        lib_opts.grid(row=8, column=1, sticky="w", pady=4)
         ttk.Checkbutton(
             lib_opts,
             text="Auto-replace on higher quality",
@@ -414,12 +475,79 @@ class SettingsDialog(tk.Toplevel):
             style="Surface.TCheckbutton",
         ).pack(side="left")
 
-        # Row 8: Prefetch Depth
+        # Row 9: Custom External CLI Audio Provider
+        ttk.Label(card, text="External CLI Cmd", style="FieldKey.TLabel").grid(
+            row=9, column=0, sticky="w", pady=4, padx=(0, 12)
+        )
+        cli_row = ttk.Frame(card, style="Surface.TFrame")
+        cli_row.grid(row=9, column=1, sticky="ew", pady=4)
+        cli_row.columnconfigure(0, weight=1)
+        ttk.Entry(cli_row, textvariable=self.var_ext_cmd, font=fonts["mono"]).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6)
+        )
+        ttk.Button(
+            cli_row, text="Test", style="Secondary.TButton", command=self._test_cli_provider
+        ).grid(row=0, column=1, padx=(0, 4))
+        ttk.Button(
+            cli_row,
+            text="Clear",
+            style="Secondary.TButton",
+            command=self._clear_cli_provider,
+        ).grid(row=0, column=2)
+
+        # Row 10: CLI Timeout + Placeholder hint & test output
+        ttk.Label(card, text="CLI Timeout / Vars", style="FieldKey.TLabel").grid(
+            row=10, column=0, sticky="w", pady=2, padx=(0, 12)
+        )
+        cli_meta = ttk.Frame(card, style="Surface.TFrame")
+        cli_meta.grid(row=10, column=1, sticky="ew", pady=2)
+        ttk.Spinbox(
+            cli_meta,
+            from_=MIN_PROVIDER_TIMEOUT_SEC,
+            to=MAX_PROVIDER_TIMEOUT_SEC,
+            increment=10,
+            textvariable=self.var_ext_timeout,
+            width=6,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Label(
+            cli_meta,
+            text="sec  ·  Placeholders: {spotify_url} {isrc} {title} {artist} {out_dir}",
+            style="SurfaceMuted.TLabel",
+        ).pack(side="left")
+
+        self.lbl_ext_status = ttk.Label(
+            card, textvariable=self.var_ext_status, style="SurfaceMuted.TLabel", wraplength=520
+        )
+        self.lbl_ext_status.grid(row=11, column=1, sticky="w", pady=(0, 4))
+
+        # Row 12: Python Plugins Manager
+        ttk.Label(card, text="Audio Plugins", style="FieldKey.TLabel").grid(
+            row=12, column=0, sticky="w", pady=4, padx=(0, 12)
+        )
+        plug_row = ttk.Frame(card, style="Surface.TFrame")
+        plug_row.grid(row=12, column=1, sticky="ew", pady=4)
+        ttk.Label(plug_row, textvariable=self.var_plugins_info, style="MonoVal.TLabel").pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Button(
+            plug_row,
+            text="Open Plugins Folder",
+            style="Secondary.TButton",
+            command=self._open_plugins_dir,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            plug_row,
+            text="Write Sample Plugin",
+            style="Secondary.TButton",
+            command=self._create_sample_plugin,
+        ).pack(side="left")
+
+        # Row 13: Prefetch Depth
         ttk.Label(card, text="Lookahead Prefetch", style="FieldKey.TLabel").grid(
-            row=8, column=0, sticky="w", pady=4, padx=(0, 12)
+            row=13, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         pf_row = ttk.Frame(card, style="Surface.TFrame")
-        pf_row.grid(row=8, column=1, sticky="w", pady=4)
+        pf_row.grid(row=13, column=1, sticky="w", pady=4)
         ttk.Spinbox(
             pf_row,
             from_=MIN_PREFETCH_DEPTH,
@@ -433,23 +561,23 @@ class SettingsDialog(tk.Toplevel):
             style="SurfaceMuted.TLabel",
         ).pack(side="left")
 
-        # Row 9: MusicBrainz
+        # Row 14: MusicBrainz
         ttk.Label(card, text="Metadata Enrichment", style="FieldKey.TLabel").grid(
-            row=9, column=0, sticky="w", pady=4, padx=(0, 12)
+            row=14, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         ttk.Checkbutton(
             card,
             text="Enable Tier 2.5 MusicBrainz ISRC alias fallback",
             variable=self.var_mb,
             style="Surface.TCheckbutton",
-        ).grid(row=9, column=1, sticky="w", pady=4)
+        ).grid(row=14, column=1, sticky="w", pady=4)
 
-        # Row 10: GitHub Auto-Updater Repository
+        # Row 15: GitHub Auto-Updater Repository
         ttk.Label(card, text="Updates Repo", style="FieldKey.TLabel").grid(
-            row=10, column=0, sticky="w", pady=4, padx=(0, 12)
+            row=15, column=0, sticky="w", pady=4, padx=(0, 12)
         )
         upd_row = ttk.Frame(card, style="Surface.TFrame")
-        upd_row.grid(row=10, column=1, sticky="ew", pady=4)
+        upd_row.grid(row=15, column=1, sticky="ew", pady=4)
         upd_row.columnconfigure(0, weight=1)
         ttk.Entry(upd_row, textvariable=self.var_github_repo).grid(
             row=0, column=0, sticky="ew", padx=(0, 10)
@@ -461,13 +589,13 @@ class SettingsDialog(tk.Toplevel):
             style="Surface.TCheckbutton",
         ).grid(row=0, column=1)
 
-        # Row 11: Diagnostics
+        # Row 16: Diagnostics
         runtimes = ", ".join(detect_js_runtimes().keys()) or "none (install deno or node)"
         ttk.Label(card, text="JS Runtime", style="FieldKey.TLabel").grid(
-            row=11, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
+            row=16, column=0, sticky="w", pady=(8, 2), padx=(0, 12)
         )
         ttk.Label(card, text=runtimes, style="MonoVal.TLabel").grid(
-            row=11, column=1, sticky="w", pady=(8, 2)
+            row=16, column=1, sticky="w", pady=(8, 2)
         )
 
         actions = ttk.Frame(outer, style="App.TFrame")
@@ -479,7 +607,7 @@ class SettingsDialog(tk.Toplevel):
             actions, text="Cancel", style="Secondary.TButton", command=self.destroy
         ).pack(side="right")
 
-        _center_dialog(self, parent, 660, 560)
+        _center_dialog(self, parent, 720, 620)
 
     def _test_url(self) -> None:
         self.btn_test.configure(state="disabled")
@@ -510,13 +638,55 @@ class SettingsDialog(tk.Toplevel):
             self.var_health.set(f"Cookies: {msg}")
             self.lbl_health.configure(foreground=COLORS["ok"] if ok else COLORS["warn"])
 
+    def _plugins_summary(self) -> str:
+        found = list_plugin_files()
+        if not found:
+            return "0 active (~/.melora/plugins)"
+        names = ", ".join(p.name for p in found[:2])
+        suffix = f" +{len(found) - 2}" if len(found) > 2 else ""
+        return f"{len(found)} active ({names}{suffix})"
+
     def _browse_library(self) -> None:
         picked = filedialog.askdirectory(
             parent=self,
-            title="Select Local Music Library Folder",
+            title="Select Local Cache / Music Library Folder",
         )
         if picked:
             self.var_lib_dir.set(picked)
+
+    def _browse_watch_dir(self) -> None:
+        picked = filedialog.askdirectory(
+            parent=self,
+            title="Select Read-Only Lossless Watch Folder",
+        )
+        if picked:
+            self.var_watch_dir.set(picked)
+
+    def _test_cli_provider(self) -> None:
+        ok, msg = validate_cli_command(self.var_ext_cmd.get())
+        self.var_ext_status.set(msg)
+        self.lbl_ext_status.configure(foreground=COLORS["ok"] if ok else COLORS["error"])
+
+    def _clear_cli_provider(self) -> None:
+        self.var_ext_cmd.set("")
+        self.var_ext_status.set("External CLI provider cleared.")
+        self.lbl_ext_status.configure(foreground=COLORS["muted"])
+
+    def _open_plugins_dir(self) -> None:
+        try:
+            _open_folder_in_os(PLUGINS_DIR)
+            self.var_plugins_info.set(self._plugins_summary())
+        except Exception as exc:
+            messagebox.showerror("Open Folder Failed", str(exc), parent=self)
+
+    def _create_sample_plugin(self) -> None:
+        try:
+            sample_path = write_sample_plugin()
+            self.var_plugins_info.set(self._plugins_summary())
+            self.var_ext_status.set(f"Sample template written to {sample_path}")
+            self.lbl_ext_status.configure(foreground=COLORS["ok"])
+        except Exception as exc:
+            messagebox.showerror("Sample Plugin Failed", str(exc), parent=self)
 
     def _save(self) -> None:
         try:
@@ -545,6 +715,21 @@ class SettingsDialog(tk.Toplevel):
         lib_dir_raw = self.var_lib_dir.get().strip()
         lib_dir = str(Path(lib_dir_raw).expanduser()) if lib_dir_raw else None
 
+        watch_dir_raw = self.var_watch_dir.get().strip()
+        watch_dir = str(Path(watch_dir_raw).expanduser()) if watch_dir_raw else None
+
+        ext_cmd = self.var_ext_cmd.get().strip()
+        if ext_cmd:
+            ok_cmd, msg_cmd = validate_cli_command(ext_cmd)
+            if not ok_cmd and "Invalid command syntax" in msg_cmd:
+                messagebox.showerror("Invalid External CLI Command", msg_cmd, parent=self)
+                return
+
+        try:
+            ext_timeout = int(self.var_ext_timeout.get())
+        except (ValueError, tk.TclError):
+            ext_timeout = DEFAULT_PROVIDER_TIMEOUT_SEC
+
         raw_repo = self.var_github_repo.get().strip()
         github_repo = ""
         if raw_repo:
@@ -569,6 +754,7 @@ class SettingsDialog(tk.Toplevel):
             cookies_browser=cookies_browser,
             cookies_file=cookies_file,
             local_library_dir=lib_dir,
+            lossless_watch_dir=watch_dir,
             mirror_local_library=bool(self.var_mirror.get()),
             local_library_layout=self.var_layout.get().strip().lower(),
             enable_musicbrainz_enrichment=bool(self.var_mb.get()),
@@ -576,6 +762,8 @@ class SettingsDialog(tk.Toplevel):
             auto_upgrade_local_lossless=bool(self.var_auto_upgrade.get()),
             sync_local_playlists=bool(self.var_sync_pl.get()),
             write_m3u8=bool(self.var_m3u8.get()),
+            external_cli_command=ext_cmd,
+            external_cli_timeout_sec=ext_timeout,
             github_repo=github_repo,
             auto_check_updates=bool(self.var_auto_update.get()),
         )
@@ -585,15 +773,25 @@ class SettingsDialog(tk.Toplevel):
 
 
 class PublicKeyDialog(tk.Toplevel):
-    """Display the node's Ed25519 public key registration string for Telegram /server."""
+    """Display the node's Ed25519 public key registration string and support one-click key rotation."""
 
-    def __init__(self, parent: tk.Tk, cfg: NodeConfig, fonts: dict[str, tuple]) -> None:
+    def __init__(
+        self,
+        parent: tk.Tk,
+        cfg: NodeConfig,
+        fonts: dict[str, tuple],
+        *,
+        on_rotated: Callable[[NodeConfig], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.title("Node Public Key")
         self.configure(background=COLORS["bg"])
         self.transient(parent)
         self.grab_set()
-        self.resizable(False, False)
+        self.resizable(True, True)
+
+        self._cfg = cfg
+        self._on_rotated = on_rotated
 
         outer = ttk.Frame(self, style="App.TFrame", padding=18)
         outer.pack(fill="both", expand=True)
@@ -612,40 +810,93 @@ class PublicKeyDialog(tk.Toplevel):
                 "and paste the line below:"
             ),
             style="Muted.TLabel",
-            wraplength=500,
+            wraplength=540,
         ).pack(anchor="w", pady=(4, 12))
 
-        try:
-            pub_b64 = Ed25519KeyStore(cfg.key_id).public_key_b64()
-            reg_str = f"{cfg.key_id} {pub_b64} {cfg.hostname}"
-        except Exception as exc:
-            reg_str = f"Error reading key from OS Keyring: {exc}"
+        self.var_key_id = tk.StringVar(value=f"Active Key ID: {cfg.key_id}")
+        ttk.Label(outer, textvariable=self.var_key_id, style="MonoVal.TLabel").pack(
+            anchor="w", pady=(0, 6)
+        )
 
-        self._reg_str = reg_str
+        self._reg_str = self._read_registration_string(cfg)
         card = ttk.Frame(outer, style="Card.TFrame", padding=12)
         card.pack(fill="x")
         card.columnconfigure(0, weight=1)
 
-        var = tk.StringVar(value=reg_str)
-        ttk.Entry(card, textvariable=var, state="readonly", font=fonts["mono"]).grid(
+        self.var_reg = tk.StringVar(value=self._reg_str)
+        ttk.Entry(card, textvariable=self.var_reg, state="readonly", font=fonts["mono"]).grid(
             row=0, column=0, sticky="ew", padx=(0, 8)
         )
         self.btn_copy = ttk.Button(
-            card, text="Copy", style="Primary.TButton", command=self._copy
+            card, text="Copy Key", style="Primary.TButton", command=self._copy
         )
         self.btn_copy.grid(row=0, column=1)
 
-        ttk.Button(
-            outer, text="Close", style="Secondary.TButton", command=self.destroy
-        ).pack(anchor="e", pady=(14, 0))
+        self.var_status = tk.StringVar(value="")
+        self.lbl_status = ttk.Label(
+            outer, textvariable=self.var_status, style="Muted.TLabel", wraplength=540
+        )
+        self.lbl_status.pack(anchor="w", pady=(8, 0))
 
-        _center_dialog(self, parent, 560, 210)
+        actions = ttk.Frame(outer, style="App.TFrame")
+        actions.pack(fill="x", pady=(14, 0))
+        self.btn_rotate = ttk.Button(
+            actions,
+            text="Generate New Key",
+            style="Secondary.TButton",
+            command=self._rotate_key,
+        )
+        self.btn_rotate.pack(side="left")
+        ttk.Button(
+            actions, text="Close", style="Secondary.TButton", command=self.destroy
+        ).pack(side="right")
+
+        _center_dialog(self, parent, 600, 260)
+
+    def _read_registration_string(self, cfg: NodeConfig) -> str:
+        try:
+            pub_b64 = Ed25519KeyStore(cfg.key_id).public_key_b64()
+            return f"{cfg.key_id} {pub_b64} {cfg.hostname}"
+        except Exception as exc:
+            return f"Error reading key from OS Keyring: {exc}"
 
     def _copy(self) -> None:
         self.clipboard_clear()
         self.clipboard_append(self._reg_str)
         self.btn_copy.configure(text="Copied")
-        self.after(1500, lambda: self.winfo_exists() and self.btn_copy.configure(text="Copy"))
+        self.after(
+            1500, lambda: self.winfo_exists() and self.btn_copy.configure(text="Copy Key")
+        )
+
+    def _rotate_key(self) -> None:
+        confirmed = messagebox.askyesno(
+            "Generate New Ed25519 Key",
+            (
+                "Generate a brand-new Ed25519 keypair in your OS Keyring and update ~/.melora/config.json?\n\n"
+                "You will need to paste the new public key into Telegram -> /server -> Manage Public Keys."
+            ),
+            parent=self,
+        )
+        if not confirmed:
+            return
+        try:
+            key_id, pub_b64 = Ed25519KeyStore.generate_and_store()
+            updated = replace(self._cfg, key_id=key_id)
+            updated.save()
+        except Exception as exc:
+            messagebox.showerror("Key Generation Failed", str(exc), parent=self)
+            return
+
+        self._cfg = updated
+        self._reg_str = f"{key_id} {pub_b64} {updated.hostname}"
+        self.var_key_id.set(f"Active Key ID: {key_id}")
+        self.var_reg.set(self._reg_str)
+        self.var_status.set(
+            "New key generated and saved. Copy and register it in Telegram /server before connecting."
+        )
+        self.lbl_status.configure(foreground=COLORS["ok"])
+        if self._on_rotated is not None:
+            self._on_rotated(updated)
 
 
 class UpdateDialog(tk.Toplevel):
@@ -665,7 +916,7 @@ class UpdateDialog(tk.Toplevel):
         self.configure(background=COLORS["bg"])
         self.transient(parent)
         self.grab_set()
-        self.resizable(False, False)
+        self.resizable(True, True)
 
         self._info = info
         self._controller = controller

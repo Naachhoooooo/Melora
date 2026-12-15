@@ -332,12 +332,27 @@ class LocalLibraryIndex:
         cls,
         root_dir: str | Path | None,
         *,
+        extra_dirs: list[str | Path] | None = None,
         previous: LocalLibraryIndex | None = None,
     ) -> LocalLibraryIndex:
-        if not root_dir:
-            return cls([])
-        base = Path(root_dir).expanduser()
-        if not base.is_dir():
+        roots: list[tuple[Path, bool]] = []
+        seen_roots: set[Path] = set()
+        if root_dir:
+            base = Path(root_dir).expanduser()
+            if base.is_dir():
+                resolved_base = base.resolve()
+                seen_roots.add(resolved_base)
+                roots.append((base, False))
+        for raw_extra in extra_dirs or ():
+            if not raw_extra:
+                continue
+            extra = Path(raw_extra).expanduser()
+            if extra.is_dir():
+                resolved_extra = extra.resolve()
+                if resolved_extra not in seen_roots:
+                    seen_roots.add(resolved_extra)
+                    roots.append((extra, True))
+        if not roots:
             return cls([])
 
         prev_by_path: dict[Path, LocalTrackEntry] = {}
@@ -345,49 +360,53 @@ class LocalLibraryIndex:
             with previous._lock:
                 prev_by_path = dict(previous._by_path)
 
-        cache_root = (base / CACHE_DIR_NAME).resolve()
-        vault_root = (base / "Vault").resolve()
-        playlists_root = (base / "Playlists").resolve()
         discovered: list[tuple[int, Path, os.stat_result]] = []
-        stack: list[Path] = [base]
-        while stack:
-            cur_dir = stack.pop()
-            try:
-                with os.scandir(cur_dir) as it:
-                    for dirent in it:
-                        try:
-                            if dirent.is_dir(follow_symlinks=False):
-                                stack.append(Path(dirent.path))
+        for scan_root, is_watch_dir in roots:
+            cache_root = (scan_root / CACHE_DIR_NAME).resolve()
+            vault_root = (scan_root / "Vault").resolve()
+            playlists_root = (scan_root / "Playlists").resolve()
+            stack: list[Path] = [scan_root]
+            while stack:
+                cur_dir = stack.pop()
+                try:
+                    with os.scandir(cur_dir) as it:
+                        for dirent in it:
+                            try:
+                                if dirent.is_dir(follow_symlinks=False):
+                                    stack.append(Path(dirent.path))
+                                    continue
+                                if not dirent.is_file(follow_symlinks=False):
+                                    continue
+                            except OSError:
                                 continue
-                            if not dirent.is_file(follow_symlinks=False):
+                            fname = dirent.name
+                            if fname.endswith(".tmp") or fname.startswith("."):
                                 continue
-                        except OSError:
-                            continue
-                        fname = dirent.name
-                        if fname.endswith(".tmp") or fname.startswith("."):
-                            continue
-                        p = Path(dirent.path)
-                        if p.suffix.lower() not in AUDIO_EXTENSIONS:
-                            continue
-                        try:
-                            st = dirent.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        try:
-                            resolved_p = p.resolve()
-                            if resolved_p.is_relative_to(cache_root) or resolved_p.is_relative_to(vault_root):
+                            p = Path(dirent.path)
+                            if p.suffix.lower() not in AUDIO_EXTENSIONS:
+                                continue
+                            try:
+                                st = dirent.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if is_watch_dir:
                                 prio = 0
-                            elif resolved_p.is_relative_to(playlists_root):
-                                prio = 2
                             else:
-                                prio = 1
-                        except Exception:
-                            prio = 1
-                        discovered.append((prio, p, st))
-            except OSError:
-                continue
+                                try:
+                                    resolved_p = p.resolve()
+                                    if resolved_p.is_relative_to(cache_root) or resolved_p.is_relative_to(vault_root):
+                                        prio = 0
+                                    elif resolved_p.is_relative_to(playlists_root):
+                                        prio = 2
+                                    else:
+                                        prio = 1
+                                except Exception:
+                                    prio = 1
+                            discovered.append((prio, p, st))
+                except OSError:
+                    continue
 
-        # Sort so .cache/ & Vault/ canonical masters (priority 0) claim shared hardlink inodes first
+        # Sort so watch-folder masters, .cache/, & Vault/ (priority 0) claim shared hardlink inodes first
         discovered.sort(key=lambda item: item[0])
         seen_inodes: set[tuple[int, int]] = set()
         entries: list[LocalTrackEntry] = []

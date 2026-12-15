@@ -14,13 +14,16 @@ from .api_client import WorkerClient
 from .auth import Ed25519KeyStore, SessionVault
 from .config import (
     MAX_PREFETCH_DEPTH,
+    MAX_PROVIDER_TIMEOUT_SEC,
     MIN_PREFETCH_DEPTH,
+    MIN_PROVIDER_TIMEOUT_SEC,
     VALID_LIBRARY_LAYOUTS,
     NodeConfig,
     _normalize_github_repo,
     default_cache_dir,
 )
 from .engine.media import detect_js_runtimes, purge_all_staging, validate_cookies_file
+from .engine.providers import list_plugin_files, validate_cli_command
 from .engine.runner import NodeRunner, RunEvent
 from .updater import (
     apply_staged_update,
@@ -125,6 +128,11 @@ def cmd_config(
         "--library-dir",
         help="Persistent local cache & playlist folder root (defaults to ~/.melora/cache)",
     ),
+    watch_dir: str | None = typer.Option(
+        None,
+        "--watch-dir",
+        help="Optional read-only Lossless Watch Folder scanned at Priority 0 (pass '' to clear)",
+    ),
     library_layout: str | None = typer.Option(
         None,
         "--library-layout",
@@ -144,6 +152,16 @@ def cmd_config(
         None,
         "--m3u8/--no-m3u8",
         help="Generate portable .m3u8 playlist files alongside local folders",
+    ),
+    provider_cmd: str | None = typer.Option(
+        None,
+        "--provider-cmd",
+        help="Custom external CLI audio provider template using {spotify_url}/{isrc}/{title}/{artist}/{out_dir} (pass '' to clear)",
+    ),
+    provider_timeout: int | None = typer.Option(
+        None,
+        "--provider-timeout",
+        help=f"External CLI provider timeout in seconds ({MIN_PROVIDER_TIMEOUT_SEC}-{MAX_PROVIDER_TIMEOUT_SEC})",
     ),
     musicbrainz: bool | None = typer.Option(
         None,
@@ -192,6 +210,10 @@ def cmd_config(
         cleaned_dir = library_dir.strip()
         cfg.local_library_dir = str(Path(cleaned_dir).expanduser()) if cleaned_dir else None
         changed = True
+    if watch_dir is not None:
+        cleaned_watch = watch_dir.strip()
+        cfg.lossless_watch_dir = str(Path(cleaned_watch).expanduser()) if cleaned_watch else None
+        changed = True
     if library_layout is not None:
         norm_layout = library_layout.strip().lower()
         if norm_layout not in VALID_LIBRARY_LAYOUTS:
@@ -210,6 +232,25 @@ def cmd_config(
         changed = True
     if m3u8 is not None:
         cfg.write_m3u8 = m3u8
+        changed = True
+    if provider_cmd is not None:
+        cleaned_cmd = provider_cmd.strip()
+        if cleaned_cmd:
+            ok_cmd, msg_cmd = validate_cli_command(cleaned_cmd)
+            if not ok_cmd:
+                typer.echo(f"Warning: {msg_cmd}", err=True)
+                if "Invalid command syntax" in msg_cmd:
+                    raise typer.Exit(code=1)
+        cfg.external_cli_command = cleaned_cmd
+        changed = True
+    if provider_timeout is not None:
+        if not (MIN_PROVIDER_TIMEOUT_SEC <= provider_timeout <= MAX_PROVIDER_TIMEOUT_SEC):
+            typer.echo(
+                f"Error: --provider-timeout must be between {MIN_PROVIDER_TIMEOUT_SEC} and {MAX_PROVIDER_TIMEOUT_SEC}.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        cfg.external_cli_timeout_sec = provider_timeout
         changed = True
     if musicbrainz is not None:
         cfg.enable_musicbrainz_enrichment = musicbrainz
@@ -246,6 +287,7 @@ def cmd_config(
         cfg.save()
 
     runtimes = ", ".join(detect_js_runtimes().keys()) or "none detected (install deno or node)"
+    plugins = list_plugin_files()
     typer.echo(f"Worker URL    {cfg.worker_url}")
     typer.echo(f"Key ID        {cfg.key_id}")
     typer.echo(f"Hostname      {cfg.hostname}")
@@ -253,8 +295,14 @@ def cmd_config(
     typer.echo(f"Cookies File  {cfg.cookies_file or 'none'}")
     typer.echo(f"Cookies Brws  {cfg.cookies_browser or 'none'}")
     typer.echo(f"Cache Dir     {cfg.local_library_dir or 'disabled'} ({cfg.local_library_layout})")
+    typer.echo(f"Watch Dir     {cfg.lossless_watch_dir or 'none'}")
     typer.echo(f"Auto Upgrade  {'enabled' if cfg.auto_upgrade_local_lossless else 'disabled'}")
     typer.echo(f"Sync Folders  {'enabled' if cfg.sync_local_playlists else 'disabled'} (m3u8: {'on' if cfg.write_m3u8 else 'off'})")
+    typer.echo(
+        f"Provider CLI  {cfg.external_cli_command or 'none'} "
+        f"(timeout: {cfg.external_cli_timeout_sec}s)"
+    )
+    typer.echo(f"Plugins       {len(plugins)} active (~/.melora/plugins)")
     typer.echo(f"MusicBrainz   {'enabled' if cfg.enable_musicbrainz_enrichment else 'disabled'}")
     typer.echo(f"Prefetch      {cfg.prefetch_depth} track(s)")
     typer.echo(f"GitHub Repo   {cfg.github_repo or 'not configured'}")

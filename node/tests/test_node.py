@@ -2280,19 +2280,19 @@ def test_v230_persistent_cache_quality_upgrade_and_root_manifest(
     assert cache_files[0].read_bytes() == b"high-320k-audio-bigger-payload"
 
 
-def test_v231_config_defaults_and_semver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_v232_config_defaults_and_semver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from melora_node import __version__, config as cfg_mod
     from melora_node.updater import is_newer_version, parse_version
 
-    assert __version__ == "2.3.1"
-    assert parse_version("v2.3.1") == (2, 3, 1, "")
-    assert is_newer_version("2.3.1", "2.3.0") is True
+    assert __version__ == "2.3.2"
+    assert parse_version("v2.3.2") == (2, 3, 2, "")
+    assert is_newer_version("2.3.2", "2.3.1") is True
 
     cfg_dir = tmp_path / ".melora"
     cfg_dir.mkdir(parents=True)
     cfg_file = cfg_dir / "config.json"
     cfg_file.write_text(
-        '{"worker_url":"https://worker.example","key_id":"ed25519_v231","hostname":"pc"}',
+        '{"worker_url":"https://worker.example","key_id":"ed25519_v232","hostname":"pc"}',
         encoding="utf-8",
     )
     monkeypatch.setattr(cfg_mod, "CONFIG_DIR", cfg_dir)
@@ -2302,15 +2302,187 @@ def test_v231_config_defaults_and_semver(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert loaded.local_library_dir == str(cfg_dir / "cache")
     assert loaded.local_library_layout == "playlist"
     assert loaded.auto_upgrade_local_lossless is True
+    assert loaded.lossless_watch_dir is None
+    assert loaded.external_cli_command == ""
+    assert loaded.external_cli_timeout_sec == 120
 
-    # Explicitly disabling local cache persists across reload
+    # Explicitly disabling local cache + configuring watch dir & external CLI persists and clamps timeout
+    watch_dir = tmp_path / "lossless_drop"
     loaded.local_library_dir = None
+    loaded.lossless_watch_dir = str(watch_dir)
+    loaded.external_cli_command = 'mytool --url {spotify_url} -o {out_dir}'
+    loaded.external_cli_timeout_sec = 9999
     loaded.save()
     reloaded = NodeConfig.load()
     assert reloaded.local_library_dir is None
+    assert reloaded.lossless_watch_dir == str(watch_dir)
+    assert reloaded.external_cli_command == 'mytool --url {spotify_url} -o {out_dir}'
+    assert reloaded.external_cli_timeout_sec == 600
 
 
+def test_v232_external_cli_provider_plugins_and_watch_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    from melora_node.engine import local_lib as ll_mod
+    from melora_node.engine.local_lib import LocalLibraryIndex, LocalTrackEntry
+    from melora_node.engine.media import PreparedMedia
+    from melora_node.engine.providers import (
+        SAMPLE_PLUGIN_FILENAME,
+        ExternalCliProvider,
+        build_cli_argv,
+        list_plugin_files,
+        load_external_providers,
+        validate_cli_command,
+        write_sample_plugin,
+    )
+    from melora_node.engine.providers import cli_provider as cli_mod
 
+    tr = CsvTrack(
+        0,
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+        'Song "; rm -rf / && $(whoami)',
+        "Artist & Friends",
+        "Album (Deluxe)",
+        "2025",
+        "",
+        200000,
+        "USRC12500001",
+    )
 
+    # 1. Shell-safe per-argument placeholder substitution preserves malicious title as one literal argv token
+    out_dir = tmp_path / "out"
+    argv = build_cli_argv(
+        'tool --url {spotify_url} --id {track_id} --isrc {isrc} --title {title} --artist {artist} --out {out_dir}',
+        tr,
+        out_dir,
+    )
+    assert argv[0] == "tool"
+    assert "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT" in argv
+    assert "4cOdK2wGLETKBW3PvgPWqT" in argv
+    assert "USRC12500001" in argv
+    assert 'Song "; rm -rf / && $(whoami)' in argv
+    assert str(out_dir) in argv
 
+    # 2. Inline validation rejects bad quoting & missing executable, accepts sys.executable
+    ok_bad_quote, _ = validate_cli_command('tool --title "unterminated')
+    assert ok_bad_quote is False
+    ok_missing, _ = validate_cli_command("nonexistent_melora_binary_xyz123 {spotify_url}")
+    assert ok_missing is False
+    ok_py, msg_py = validate_cli_command(f'"{sys.executable}" -c "pass" {{out_dir}}')
+    assert ok_py is True
+    assert "Executable OK" in msg_py
 
+    # 3. ExternalCliProvider runs with shell=False, prefers lossless .flac over .mp3, and falls back cleanly on error
+    monkeypatch.setattr(cli_mod, "STAGING_ROOT", tmp_path / "staging")
+    seen_sources: list[tuple[str, bool]] = []
+
+    def _fake_prepare(
+        job_id: int,
+        track: CsvTrack,
+        source_path: Path,
+        on_progress: Any = None,
+        *,
+        is_lossless: bool = False,
+        rich_metadata: bool = True,
+    ) -> PreparedMedia:
+        seen_sources.append((source_path.name, is_lossless))
+        staged_out = tmp_path / "prepared.m4a"
+        staged_out.write_bytes(b"alac-m4a")
+        return PreparedMedia(
+            audio_path=staged_out,
+            thumb_path=None,
+            duration_sec=200,
+            file_size_bytes=8,
+            work_dir=tmp_path / "unused_work",
+            codec_label="ALAC 16-bit" if is_lossless else "AAC 320k",
+        )
+
+    monkeypatch.setattr(cli_mod, "prepare_local_media", _fake_prepare)
+    script = tmp_path / "fake_fetcher.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "d = pathlib.Path(sys.argv[1])\n"
+        "(d / 'lossy.mp3').write_bytes(b'x' * 5000)\n"
+        "(d / 'master.flac').write_bytes(b'f' * 1000)\n",
+        encoding="utf-8",
+    )
+    provider = ExternalCliProvider(f'"{sys.executable}" "{script}" {{out_dir}}', timeout_sec=30)
+    hit = provider.fetch(7, tr)
+    assert hit is not None
+    assert hit.match.source == "external_cli"
+    assert hit.media.codec_label == "ALAC 16-bit"
+    assert seen_sources == [("master.flac", True)]
+
+    fail_script = tmp_path / "fail_fetcher.py"
+    fail_script.write_text(
+        "import pathlib, sys\n"
+        "(pathlib.Path(sys.argv[1]) / 'partial.flac').write_bytes(b'partial')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    assert ExternalCliProvider(f'"{sys.executable}" "{fail_script}" {{out_dir}}', timeout_sec=30).fetch(8, tr) is None
+
+    # 4. Sample plugin helper writes inactive .example file; real .py plugins + external-cli load cleanly
+    plugins_dir = tmp_path / "plugins"
+    sample_path = write_sample_plugin(plugins_dir)
+    assert sample_path.name == SAMPLE_PLUGIN_FILENAME
+    assert sample_path.is_file()
+    assert list_plugin_files(plugins_dir) == []
+
+    real_plugin = plugins_dir / "custom_local.py"
+    real_plugin.write_text(
+        "class Dummy:\n"
+        "    name = 'dummy-plugin'\n"
+        "    def fetch(self, job_id, track, on_progress=None):\n"
+        "        return None\n"
+        "def create_provider(cfg):\n"
+        "    return Dummy()\n",
+        encoding="utf-8",
+    )
+    assert [p.name for p in list_plugin_files(plugins_dir)] == ["custom_local.py"]
+    cfg = NodeConfig(
+        worker_url="https://worker.example",
+        key_id="ed25519_prov",
+        hostname="pc",
+        external_cli_command=f'"{sys.executable}" "{script}" {{out_dir}}',
+    )
+    loaded_providers = load_external_providers(cfg, plugins_dir=plugins_dir)
+    assert [p.name for p in loaded_providers] == ["external-cli", "dummy-plugin"]
+
+    # 5. Read-only watch directory is indexed at Priority 0 alongside local cache root
+    cache_dir = tmp_path / "cache"
+    watch_dir = tmp_path / "watch"
+    cache_dir.mkdir()
+    watch_dir.mkdir()
+    f_cache = cache_dir / "cached.m4a"
+    f_cache.write_bytes(b"aac")
+    f_watch = watch_dir / "master.flac"
+    f_watch.write_bytes(b"flac")
+
+    def _fake_inspect_dual(p: Path, stat_res: Any = None) -> LocalTrackEntry | None:
+        is_ll = p.suffix.lower() == ".flac"
+        return LocalTrackEntry(
+            path=p,
+            spotify_uri="spotify:track:watch1" if is_ll else "spotify:track:cache1",
+            isrc="USWATCH0001" if is_ll else "USCACHE0001",
+            title_raw="Watch Track" if is_ll else "Cache Track",
+            title_folded="watch track" if is_ll else "cache track",
+            artists_folded="artist",
+            duration_sec=200,
+            is_lossless=is_ll,
+            file_size=p.stat().st_size,
+            bitrate_kbps=1000 if is_ll else 256,
+        )
+
+    monkeypatch.setattr(ll_mod, "_inspect_audio_file", _fake_inspect_dual)
+    idx = LocalLibraryIndex.scan(cache_dir, extra_dirs=[watch_dir])
+    assert len(idx.entries) == 2
+    hit_watch = idx.find(
+        CsvTrack(0, "spotify:track:watch1", "Watch Track", "Artist", "", "", "", 200000, "USWATCH0001")
+    )
+    hit_cache = idx.find(
+        CsvTrack(1, "spotify:track:cache1", "Cache Track", "Artist", "", "", "", 200000, "USCACHE0001")
+    )
+    assert hit_watch is not None and hit_watch.path == f_watch
+    assert hit_cache is not None and hit_cache.path == f_cache

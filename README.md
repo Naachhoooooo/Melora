@@ -4,7 +4,7 @@
 
 **Split-plane Spotify-to-Telegram music archiver and playlist synchronizer.**
 
-[![Version](https://img.shields.io/badge/version-v2.3.1-0F172A?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.3.2-0F172A?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-15803D?style=flat-square)](LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-Free%20Tier-F38020?style=flat-square&logo=cloudflare&logoColor=white)](worker/)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-1D4ED8?style=flat-square&logo=python&logoColor=white)](node/)
@@ -48,9 +48,9 @@ For deep design details, signing specs, and module diagrams, see **[ARCHITECTURE
 | --- | --- |
 | **Serverless Control Plane** | Cloudflare Workers Free Tier + D1 SQLite (FTS5 track search, zero-decompression Exportify ZIP central-directory reader, 3-tier D1 quota circuit breaker, serverless Cloud Soft Rebuild Workflow, daily cleanup cron) |
 | **Zero-Trust Security** | Ed25519 private keys stored strictly in OS Keyring, per-request replay nonces, 1-tap Telegram approval, SSRF-checked direct URL overrides, and a RAM-only `SessionVault` zeroed on disconnect |
-| **Desktop App & Auto-Updater** | Zero-extra-dependency standard-library `tkinter` + `ttk` desktop product packaged for Windows and Linux, plus headless `--cli` mode and startup GitHub Releases update checking with strict `SHA256SUMS.txt` verification |
-| **Persistent Local Cache** | Cross-run local cache (`~/.melora/cache` by default) storing deduplicated canonical audio in `.cache/`, ordered hardlinked `<Playlist Name>/` folders, a unified root `melora.json` manifest, and automatic replacement whenever higher-quality audio is found |
-| **Audiophile Packaging & Multi-Tier Fallback** | High-fidelity `.m4a` packaging up to **48 MB** (`< 50 MB` Telegram `sendAudio` bot upload limit): preserves full-length **16-bit ALAC** (up to ~7.5 min / 48 MB) with adaptive `320k -> 128k` AAC fallback; Tier 1 ISRC → plugins → Tier 2 YTMusic → Tier 2.5 MusicBrainz → Tier 2.8 `yt-dlp` YouTube search & download-time fallback → Tier 3 `#dead-letter` override |
+| **Desktop App & Auto-Updater** | Zero-extra-dependency standard-library `tkinter` + `ttk` desktop product packaged for Windows and Linux with HiDPI auto-fitting dialogs, in-app Ed25519 key rotation, Plugins folder UI, headless `--cli` mode, and startup GitHub Releases update checking with strict `SHA256SUMS.txt` verification |
+| **Persistent Local Cache & Watch Folder** | Cross-run local cache (`~/.melora/cache` by default) storing deduplicated canonical audio in `.cache/`, ordered hardlinked `<Playlist Name>/` folders, a unified root `melora.json` manifest, an optional read-only Priority-0 **Lossless Watch Folder**, and automatic replacement whenever higher-quality audio is found |
+| **Audiophile Packaging & External Providers** | High-fidelity `.m4a` packaging up to **48 MB** (`< 50 MB` Telegram `sendAudio` bot upload limit): preserves full-length **16-bit ALAC** (up to ~7.5 min / 48 MB) with adaptive `320k -> 128k` AAC fallback; Priority-0 local/watch folders → shell-safe **Custom External CLI Provider** (`shell=False`) & `~/.melora/plugins/*.py` → Tier 1 ISRC → Tier 2 YTMusic → Tier 2.5 MusicBrainz → Tier 2.8 `yt-dlp` YouTube search & download-time fallback → Tier 3 `#dead-letter` override |
 | **Exact Playlist Fidelity** | 10-track Telegram audio bundles, surgical in-place `editMessageMedia` swaps (<=10 tracks), pinned Message #1 playlist header cards, Frontend Lobby index, Safety Fuse + Reorder Guard, and Zero-Downtime Topic Rotation |
 | **Discovery & Minimal UI** | Emoji-free minimal UI across every button, header, menu, and desktop screen, paired with `/random` discovery weighted by native Telegram message reactions |
 
@@ -213,8 +213,8 @@ On startup (or whenever you click **Updates** or run `melora-node update`), Melo
 Push a SemVer git tag (or trigger **Actions → Release Melora Node Desktop → Run workflow** in GitHub):
 
 ```bash
-git tag v2.3.1
-git push origin v2.3.1
+git tag v2.3.2
+git push origin v2.3.2
 ```
 
 `.github/workflows/release.yml` automatically builds standalone PyInstaller bundles for Windows (`x64`) and Linux (`x64`) with pip caching and fast multithreaded archiving, generates `SHA256SUMS.txt`, and publishes `Melora Node <tag>` to GitHub Releases.
@@ -294,10 +294,13 @@ melora-node config \
 | `--cookies-browser` | `chrome`, `firefox`, `edge`, `brave`, `safari` | Read cookies directly from a local browser profile |
 | `--clear-cookies` | Flag | Remove stored cookie configuration |
 | `--library-dir` | Directory | Persistent local cache root (defaults to `~/.melora/cache`, scanned at Priority 0 before YouTube) |
+| `--watch-dir` | Directory | Optional read-only lossless watch folder scanned at Priority 0 alongside your local cache (pass `""` to clear) |
 | `--library-layout` | `playlist`, `flat`, `artist`, `artist_album`, `vault` | Cache folder structure (`playlist` default; stores canonical audio in `.cache/` + hardlinked playlist folders) |
 | `--auto-upgrade` / `--no-auto-upgrade` | Toggle | Auto-replace cached local & `#backend` tracks whenever higher-quality audio is found (enabled by default) |
 | `--sync-playlists` / `--no-sync-playlists` | Toggle | Maintain ordered hardlinked `<Playlist Name>/` folders + root `melora.json` manifest (enabled by default) |
 | `--m3u8` / `--no-m3u8` | Toggle | Generate portable `.m3u8` files alongside local playlist folders |
+| `--provider-cmd` | Command template | Optional shell-safe (`shell=False`) external CLI audio provider supporting `{spotify_url}`, `{uri}`, `{track_id}`, `{isrc}`, `{title}`, `{artist}`, `{album}`, `{out_dir}` (pass `""` to clear) |
+| `--provider-timeout` | `30`–`600` (default `120`) | Per-track timeout in seconds for the external CLI audio provider |
 | `--prefetch-depth` | `1`–`4` (default `2`) | Concurrent tracks matched & prepared ahead of Telegram upload |
 | `--musicbrainz` / `--no-musicbrainz` | Toggle | Enable Tier 2.5 MusicBrainz ISRC alias fallback |
 | `--github-repo` | `owner/repo` | GitHub repository used for verified release update checks |
