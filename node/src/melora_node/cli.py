@@ -1,4 +1,4 @@
-"""CLI and Desktop launcher entrypoint for melora-node."""
+"""Clean-slate Melora Node v3.0 headless CLI and sidecar launcher."""
 
 from __future__ import annotations
 
@@ -11,63 +11,28 @@ import typer
 
 from . import __version__
 from .api_client import WorkerClient
-from .auth import Ed25519KeyStore, SessionVault
+from .auth import Ed25519KeyStore, ProviderCredentialStore, SessionVault
+from .cache import default_cache_db
 from .config import (
     MAX_PREFETCH_DEPTH,
-    MAX_PROVIDER_TIMEOUT_SEC,
     MIN_PREFETCH_DEPTH,
-    MIN_PROVIDER_TIMEOUT_SEC,
-    VALID_LIBRARY_LAYOUTS,
     NodeConfig,
-    _normalize_github_repo,
-    default_cache_dir,
+    default_vault_dir,
+    normalize_github_repo,
+    validate_manifest_url,
+    validate_worker_url,
 )
+from .engine.local_lib import LocalLibraryIndex
+from .engine.lossless.mirrors import MirrorPool
 from .engine.media import detect_js_runtimes, purge_all_staging, validate_cookies_file
-from .engine.providers import list_plugin_files, validate_cli_command
 from .engine.runner import NodeRunner, RunEvent
-from .updater import (
-    apply_staged_update,
-    check_for_update,
-    download_and_stage_update,
-    is_frozen_binary,
-)
+from .sidecar import run_sidecar
 
 app = typer.Typer(
     name="melora-node",
-    help=f"Melora v{__version__} Manual Local Media Node (Zero-Trust Ed25519 + Tkinter Desktop App & CLI)",
+    help=f"Melora Node v{__version__} · Hybrid Lossless Audio Engine (Headless CLI & Tauri Sidecar)",
     no_args_is_help=False,
 )
-
-
-def _start_desktop_gui(*, watch: bool) -> None:
-    try:
-        from .gui.app import launch_gui
-    except ModuleNotFoundError as exc:
-        typer.echo(
-            f"Tkinter desktop UI is unavailable ({exc}). "
-            "Install Python Tk support (e.g. python3-tk) or run headless with `melora-node --cli`.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from exc
-
-    try:
-        launch_gui(watch_mode=watch)
-    except Exception as exc:
-        if "no display" in str(exc).lower() or "couldn't connect to display" in str(exc).lower():
-            typer.echo(
-                "No graphical display detected. Run headless with `melora-node --cli`.",
-                err=True,
-            )
-            raise typer.Exit(code=1) from exc
-        raise
-
-
-@app.command("gui")
-def cmd_gui(
-    watch: bool = typer.Option(False, "--watch", "-w", help="Start desktop app with Watch Mode enabled"),
-) -> None:
-    """Launch the Melora Node Tkinter desktop application."""
-    _start_desktop_gui(watch=watch)
 
 
 @app.command("init")
@@ -76,115 +41,105 @@ def cmd_init(
         ...,
         prompt="Cloudflare Worker URL (https://... or http://127.0.0.1:8787)",
     ),
-    label: str = typer.Option(socket.gethostname(), prompt="Node label"),
+    device_name: str = typer.Option(socket.gethostname(), prompt="Device name"),
 ) -> None:
-    """Generate an Ed25519 keypair in your OS Keyring and print the public key for /server."""
+    """Generate an Ed25519 keypair in your OS Keyring and print the public key for Telegram /server."""
+    try:
+        clean_url = validate_worker_url(worker_url)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     key_id, pub_b64 = Ed25519KeyStore.generate_and_store()
     cfg = NodeConfig(
-        worker_url=worker_url.strip().rstrip("/"),
+        worker_url=clean_url,
         key_id=key_id,
-        hostname=label.strip() or socket.gethostname(),
-        local_library_dir=str(default_cache_dir()),
+        device_name=device_name.strip() or socket.gethostname(),
+        vault_dir=str(default_vault_dir()),
     )
     cfg.save()
 
-    runtimes = list(detect_js_runtimes().keys()) or ["none detected (install deno or node)"]
+    runtimes = list(detect_js_runtimes().keys()) or ["none detected"]
     typer.echo("")
-    typer.echo(f"MELORA NODE v{__version__} · Initialized")
+    typer.echo(f"MELORA NODE v{__version__} · Paired")
     typer.echo("──────────────────────────────────────────────────────────")
     typer.echo(f"Worker URL   {cfg.worker_url}")
-    typer.echo(f"Local Cache  {cfg.local_library_dir} ({cfg.local_library_layout})")
+    typer.echo(f"FLAC Vault   {cfg.vault_dir}")
+    typer.echo(f"Lossless     enabled ({' -> '.join(cfg.source_priority)})")
     typer.echo(f"JS Runtime   {', '.join(runtimes)}")
-    typer.echo("Private Key  Stored securely in OS Keyring")
+    typer.echo("Private Key  Stored in OS Keyring")
     typer.echo("")
     typer.echo(
         "Paste this line into Telegram -> /server -> Manage Public Keys -> Register Public Key:"
     )
-    typer.echo(f"{key_id} {pub_b64} {cfg.hostname}")
+    typer.echo(f"{key_id} {pub_b64} {cfg.device_name}")
     typer.echo("")
 
 
 @app.command("key")
 def cmd_key() -> None:
-    """Display the registered public key string for /server."""
+    """Print the registered public key string for Telegram /server."""
     cfg = NodeConfig.load()
     pub_b64 = Ed25519KeyStore(cfg.key_id).public_key_b64()
-    typer.echo(f"{cfg.key_id} {pub_b64} {cfg.hostname}")
+    typer.echo(f"{cfg.key_id} {pub_b64} {cfg.device_name}")
 
 
 @app.command("config")
 def cmd_config(
-    cookies_file: str | None = typer.Option(
-        None, "--cookies-file", help="Path to Netscape cookies.txt for YouTube auth"
-    ),
-    cookies_browser: str | None = typer.Option(
-        None, "--cookies-browser", help="Browser name for cookies (e.g. firefox, chrome, edge)"
-    ),
-    clear_cookies: bool = typer.Option(
-        False, "--clear-cookies", help="Clear stored cookies_file and cookies_browser"
-    ),
-    library_dir: str | None = typer.Option(
+    vault_dir: str | None = typer.Option(
         None,
-        "--library-dir",
-        help="Persistent local cache & playlist folder root (defaults to ~/.melora/cache)",
+        "--vault-dir",
+        help="Canonical local FLAC vault directory (defaults to ~/.melora/v3/vault)",
     ),
-    watch_dir: str | None = typer.Option(
+    lossless: bool | None = typer.Option(
         None,
-        "--watch-dir",
-        help="Optional read-only Lossless Watch Folder scanned at Priority 0 (pass '' to clear)",
+        "--lossless/--no-lossless",
+        help="Enable automatic hybrid lossless FLAC sourcing before YouTube fallback",
     ),
-    library_layout: str | None = typer.Option(
+    manifest_url: str | None = typer.Option(
         None,
-        "--library-layout",
-        help=f"Cache folder layout (default playlist): {', '.join(VALID_LIBRARY_LAYOUTS)}",
+        "--manifest-url",
+        help="Optional HTTPS JSON mirror manifest URL (pass '' to use built-in pool only)",
     ),
     auto_upgrade: bool | None = typer.Option(
         None,
         "--auto-upgrade/--no-auto-upgrade",
-        help="Automatically replace cached tracks when higher-quality audio is found",
+        help="Replace lower-quality vault tracks when verified FLAC becomes available",
     ),
-    sync_playlists: bool | None = typer.Option(
+    mirror_playlists: bool | None = typer.Option(
         None,
-        "--sync-playlists/--no-sync-playlists",
-        help="Maintain ordered hardlinked local playlist folders + root melora.json manifest",
+        "--mirror-playlists/--no-mirror-playlists",
+        help="Maintain ordered hardlinked playlist folders inside the vault",
     ),
     m3u8: bool | None = typer.Option(
         None,
         "--m3u8/--no-m3u8",
-        help="Generate portable .m3u8 playlist files alongside local folders",
-    ),
-    provider_cmd: str | None = typer.Option(
-        None,
-        "--provider-cmd",
-        help="Custom external CLI audio provider template using {spotify_url}/{isrc}/{title}/{artist}/{out_dir} (pass '' to clear)",
-    ),
-    provider_timeout: int | None = typer.Option(
-        None,
-        "--provider-timeout",
-        help=f"External CLI provider timeout in seconds ({MIN_PROVIDER_TIMEOUT_SEC}-{MAX_PROVIDER_TIMEOUT_SEC})",
+        help="Generate portable .m3u8 playlist files alongside mirrored folders",
     ),
     musicbrainz: bool | None = typer.Option(
         None,
         "--musicbrainz/--no-musicbrainz",
-        help="Enable Tier 2.5 MusicBrainz ISRC alias fallback",
+        help="Enable MusicBrainz ISRC enrichment fallback for YouTube matching",
     ),
     prefetch_depth: int | None = typer.Option(
         None,
         "--prefetch-depth",
         help=f"Lookahead track prefetch concurrency ({MIN_PREFETCH_DEPTH}-{MAX_PREFETCH_DEPTH})",
     ),
-    github_repo: str | None = typer.Option(
-        None,
-        "--github-repo",
-        help="GitHub repository ('owner/repo') for checking official releases",
+    cookies_file: str | None = typer.Option(
+        None, "--cookies-file", help="Optional Netscape cookies.txt for YouTube fallback"
     ),
-    auto_update: bool | None = typer.Option(
-        None,
-        "--auto-update/--no-auto-update",
-        help="Check GitHub Releases on startup and prompt before installing",
+    cookies_browser: str | None = typer.Option(
+        None, "--cookies-browser", help="Optional browser name for YouTube fallback cookies"
+    ),
+    clear_cookies: bool = typer.Option(
+        False, "--clear-cookies", help="Clear stored cookies_file and cookies_browser"
+    ),
+    github_repo: str | None = typer.Option(
+        None, "--github-repo", help="GitHub repository ('owner/repo') for release checks"
     ),
 ) -> None:
-    """View or update local node settings in ~/.melora/config.json safely."""
+    """Inspect or update Melora Node v3.0 configuration (~/.melora/v3/config.json)."""
     cfg = NodeConfig.load()
     changed = False
 
@@ -206,54 +161,31 @@ def cmd_config(
         cfg.cookies_browser = cookies_browser.strip() or None
         cfg.cookies_file = None
         changed = True
-    if library_dir is not None:
-        cleaned_dir = library_dir.strip()
-        cfg.local_library_dir = str(Path(cleaned_dir).expanduser()) if cleaned_dir else None
+    if vault_dir is not None:
+        cleaned_dir = vault_dir.strip()
+        cfg.vault_dir = str(Path(cleaned_dir).expanduser()) if cleaned_dir else str(default_vault_dir())
         changed = True
-    if watch_dir is not None:
-        cleaned_watch = watch_dir.strip()
-        cfg.lossless_watch_dir = str(Path(cleaned_watch).expanduser()) if cleaned_watch else None
+    if lossless is not None:
+        cfg.lossless_enabled = lossless
         changed = True
-    if library_layout is not None:
-        norm_layout = library_layout.strip().lower()
-        if norm_layout not in VALID_LIBRARY_LAYOUTS:
-            typer.echo(
-                f"Error: invalid layout '{library_layout}'. Choose from: {', '.join(VALID_LIBRARY_LAYOUTS)}",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        cfg.local_library_layout = norm_layout
+    if manifest_url is not None:
+        try:
+            cfg.mirror_manifest_url = validate_manifest_url(manifest_url)
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
         changed = True
     if auto_upgrade is not None:
-        cfg.auto_upgrade_local_lossless = auto_upgrade
+        cfg.auto_upgrade_lossless = auto_upgrade
         changed = True
-    if sync_playlists is not None:
-        cfg.sync_local_playlists = sync_playlists
+    if mirror_playlists is not None:
+        cfg.mirror_playlists = mirror_playlists
         changed = True
     if m3u8 is not None:
         cfg.write_m3u8 = m3u8
         changed = True
-    if provider_cmd is not None:
-        cleaned_cmd = provider_cmd.strip()
-        if cleaned_cmd:
-            ok_cmd, msg_cmd = validate_cli_command(cleaned_cmd)
-            if not ok_cmd:
-                typer.echo(f"Warning: {msg_cmd}", err=True)
-                if "Invalid command syntax" in msg_cmd:
-                    raise typer.Exit(code=1)
-        cfg.external_cli_command = cleaned_cmd
-        changed = True
-    if provider_timeout is not None:
-        if not (MIN_PROVIDER_TIMEOUT_SEC <= provider_timeout <= MAX_PROVIDER_TIMEOUT_SEC):
-            typer.echo(
-                f"Error: --provider-timeout must be between {MIN_PROVIDER_TIMEOUT_SEC} and {MAX_PROVIDER_TIMEOUT_SEC}.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        cfg.external_cli_timeout_sec = provider_timeout
-        changed = True
     if musicbrainz is not None:
-        cfg.enable_musicbrainz_enrichment = musicbrainz
+        cfg.enable_musicbrainz = musicbrainz
         changed = True
     if prefetch_depth is not None:
         if not (MIN_PREFETCH_DEPTH <= prefetch_depth <= MAX_PREFETCH_DEPTH):
@@ -270,129 +202,110 @@ def cmd_config(
             cfg.github_repo = ""
             changed = True
         else:
-            norm_repo = _normalize_github_repo(cleaned_repo)
-            if not norm_repo:
-                typer.echo(
-                    f"Error: invalid GitHub repo '{github_repo}'. Use 'owner/repo'.",
-                    err=True,
-                )
+            norm = normalize_github_repo(cleaned_repo)
+            if not norm:
+                typer.echo(f"Error: invalid GitHub repo '{github_repo}'. Use 'owner/repo'.", err=True)
                 raise typer.Exit(code=1)
-            cfg.github_repo = norm_repo
+            cfg.github_repo = norm
             changed = True
-    if auto_update is not None:
-        cfg.auto_check_updates = auto_update
-        changed = True
 
     if changed:
         cfg.save()
 
-    runtimes = ", ".join(detect_js_runtimes().keys()) or "none detected (install deno or node)"
-    plugins = list_plugin_files()
-    typer.echo(f"Worker URL    {cfg.worker_url}")
-    typer.echo(f"Key ID        {cfg.key_id}")
-    typer.echo(f"Hostname      {cfg.hostname}")
-    typer.echo(f"JS Runtime    {runtimes}")
-    typer.echo(f"Cookies File  {cfg.cookies_file or 'none'}")
-    typer.echo(f"Cookies Brws  {cfg.cookies_browser or 'none'}")
-    typer.echo(f"Cache Dir     {cfg.local_library_dir or 'disabled'} ({cfg.local_library_layout})")
-    typer.echo(f"Watch Dir     {cfg.lossless_watch_dir or 'none'}")
-    typer.echo(f"Auto Upgrade  {'enabled' if cfg.auto_upgrade_local_lossless else 'disabled'}")
-    typer.echo(f"Sync Folders  {'enabled' if cfg.sync_local_playlists else 'disabled'} (m3u8: {'on' if cfg.write_m3u8 else 'off'})")
-    typer.echo(
-        f"Provider CLI  {cfg.external_cli_command or 'none'} "
-        f"(timeout: {cfg.external_cli_timeout_sec}s)"
-    )
-    typer.echo(f"Plugins       {len(plugins)} active (~/.melora/plugins)")
-    typer.echo(f"MusicBrainz   {'enabled' if cfg.enable_musicbrainz_enrichment else 'disabled'}")
-    typer.echo(f"Prefetch      {cfg.prefetch_depth} track(s)")
-    typer.echo(f"GitHub Repo   {cfg.github_repo or 'not configured'}")
-    typer.echo(f"Auto Update   {'enabled' if cfg.auto_check_updates else 'disabled'}")
+    accounts = ProviderCredentialStore().status_summary()
+    connected_accounts = [k for k, v in accounts.items() if v.get("connected")]
+    runtimes = ", ".join(detect_js_runtimes().keys()) or "none detected"
+
+    typer.echo(f"Worker URL       {cfg.worker_url}")
+    typer.echo(f"Device Name      {cfg.device_name} ({cfg.key_id})")
+    typer.echo(f"FLAC Vault       {cfg.vault_dir}")
+    typer.echo(f"Lossless Engine  {'enabled' if cfg.lossless_enabled else 'disabled'} ({' -> '.join(cfg.source_priority)})")
+    typer.echo(f"Mirror Manifest  {cfg.mirror_manifest_url or 'built-in pool'}")
+    typer.echo(f"Official Accts   {', '.join(connected_accounts) if connected_accounts else 'none'}")
+    typer.echo(f"Auto Upgrade     {'enabled' if cfg.auto_upgrade_lossless else 'disabled'}")
+    typer.echo(f"Mirror Folders   {'enabled' if cfg.mirror_playlists else 'disabled'} (m3u8: {'on' if cfg.write_m3u8 else 'off'})")
+    typer.echo(f"MusicBrainz      {'enabled' if cfg.enable_musicbrainz else 'disabled'}")
+    typer.echo(f"Prefetch Depth   {cfg.prefetch_depth}")
+    typer.echo(f"YouTube Cookies  {cfg.cookies_file or cfg.cookies_browser or 'none'}")
+    typer.echo(f"JS Runtime       {runtimes}")
 
 
-@app.command("update")
-def cmd_update(
-    check_only: bool = typer.Option(
-        False, "--check", help="Only check for a newer GitHub Release without installing"
+@app.command("sources")
+def cmd_sources(
+    probe: bool = typer.Option(False, "--probe", help="Actively probe all configured lossless mirrors"),
+) -> None:
+    """Inspect lossless mirror pool health and connected official accounts."""
+    cache = default_cache_db()
+    manifest_url = ""
+    if NodeConfig.exists():
+        try:
+            manifest_url = NodeConfig.load().mirror_manifest_url
+        except Exception:
+            manifest_url = ""
+
+    pool = MirrorPool(cache, manifest_url=manifest_url)
+    try:
+        rows = pool.probe_all() if probe else pool.get_status_snapshot()
+    finally:
+        pool.close()
+        cache.close()
+
+    typer.echo("Lossless Mirrors")
+    typer.echo("──────────────────────────────────────────────────────────")
+    for r in rows:
+        lat = f"{r['latency_ms']} ms" if r["latency_ms"] > 0 else "-"
+        typer.echo(f"{r['name']:<24} {r['provider']:<7} {r['status']:<10} {lat:>8}")
+
+    accounts = ProviderCredentialStore().status_summary()
+    typer.echo("")
+    typer.echo("Optional Official Accounts (OS Keyring)")
+    typer.echo("──────────────────────────────────────────────────────────")
+    for prov, info in accounts.items():
+        st = f"Connected ({info['label']})" if info["connected"] else "Not connected"
+        typer.echo(f"{prov.title():<12} {st}")
+
+
+@app.command("vault")
+def cmd_vault(
+    rescan: bool = typer.Option(False, "--rescan", help="Rescan the local FLAC vault and refresh SQLite index"),
+) -> None:
+    """Inspect or rescan the local FLAC vault."""
+    cfg = NodeConfig.load()
+    cache = default_cache_db()
+    try:
+        if rescan:
+            root = Path(cfg.vault_dir).expanduser()
+            root.mkdir(parents=True, exist_ok=True)
+            index = LocalLibraryIndex.scan(root)
+            rows = index.export_index_rows(root)
+            cache.replace_vault_tracks(rows)
+            typer.echo(f"Rescanned {len(rows)} tracks in {root}")
+        stats = cache.vault_stats()
+        size_mb = stats["total_bytes"] / (1024 * 1024)
+        typer.echo(
+            f"Vault: {stats['total_tracks']} tracks · "
+            f"{stats['lossless_tracks']} FLAC · {stats['lossy_tracks']} M4A · "
+            f"{size_mb:.1f} MB ({cfg.vault_dir})"
+        )
+    finally:
+        cache.close()
+
+
+@app.command("sidecar")
+def cmd_sidecar(
+    port: int = typer.Option(0, "--port", help="Loopback TCP port (0 = ephemeral)"),
+    token_stdin: bool = typer.Option(
+        False, "--token-stdin", help="Read per-launch Bearer token from stdin (TOKEN=<hex>)"
     ),
-    repo: str | None = typer.Option(
-        None, "--repo", help="GitHub repository ('owner/repo'); defaults to configured github_repo"
-    ),
-    yes: bool = typer.Option(
-        False, "--yes", "-y", help="Skip interactive confirmation prompt before installing"
+    emit_token: bool = typer.Option(
+        False, "--emit-token", help="Include generated token in stdout JSON handshake (dev only)"
     ),
 ) -> None:
-    """Check GitHub Releases for a newer version of Melora Node and install with SHA-256 verification."""
-    target_repo = (repo or "").strip()
-    if not target_repo and NodeConfig.exists():
-        try:
-            target_repo = NodeConfig.load().github_repo
-        except Exception:
-            target_repo = ""
-
-    if not target_repo:
-        typer.echo(
-            "No GitHub repository configured. Set one with `melora-node config --github-repo owner/repo` "
-            "or pass `--repo owner/repo`.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
-    try:
-        info = check_for_update(target_repo, current_version=__version__)
-    except Exception as exc:
-        typer.echo(f"Update check failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    typer.echo(f"Repository       {info.repo}")
-    typer.echo(f"Current Version  v{info.current_version}")
-    typer.echo(f"Latest Release   v{info.latest_version} ({info.tag_name})")
-
-    if not info.is_update_available:
-        typer.echo("You are already running the latest version.")
-        raise typer.Exit(code=0)
-
-    typer.echo(f"Release Page     {info.html_url}")
-    if info.asset_name:
-        mb = info.asset_size / (1024 * 1024) if info.asset_size > 0 else 0.0
-        typer.echo(f"Platform Asset   {info.asset_name} ({mb:.1f} MB)")
-    else:
-        typer.echo("Platform Asset   none published for this OS/architecture")
-
-    if check_only:
-        raise typer.Exit(code=0)
-
-    if not is_frozen_binary():
-        typer.echo("")
-        typer.echo(
-            "Running from a Python source/editable install. Update with:\n"
-            "  git pull && pip install -e ./node"
-        )
-        raise typer.Exit(code=0)
-
-    if not yes:
-        confirmed = typer.confirm(
-            f"Download, verify SHA-256, and install v{info.latest_version}?",
-            default=True,
-        )
-        if not confirmed:
-            typer.echo("Update cancelled.")
-            raise typer.Exit(code=0)
-
-    def _on_prog(done: int, total: int) -> None:
-        if total > 0 and done == total:
-            typer.echo(f"Downloaded {done / (1024 * 1024):.1f} MB — verifying SHA-256...")
-
-    try:
-        staged = download_and_stage_update(info, on_progress=_on_prog)
-        typer.echo(f"SHA-256 verified ({staged.sha256[:16]}...)")
-        result = apply_staged_update(staged)
-        typer.echo(result.message)
-    except Exception as exc:
-        typer.echo(f"Update installation failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    """Run the authenticated localhost HTTP + SSE sidecar server for the Tauri v2 desktop app."""
+    asyncio.run(run_sidecar(port=port, token_stdin=token_stdin, emit_token=emit_token))
 
 
-async def _run_plain(cfg: NodeConfig, watch: bool) -> list[str]:
+async def _run_headless(cfg: NodeConfig, watch: bool) -> list[str]:
     keystore = Ed25519KeyStore(cfg.key_id)
     vault = SessionVault()
     worker = WorkerClient(cfg, keystore, vault)
@@ -440,15 +353,9 @@ async def _run_plain(cfg: NodeConfig, watch: bool) -> list[str]:
 def main(
     ctx: typer.Context,
     watch: bool = typer.Option(False, "--watch", "-w", help="Stay connected after draining queue"),
-    cli_mode: bool = typer.Option(
-        False,
-        "--cli",
-        "--plain",
-        help="Run headless monochrome CLI mode instead of the Tkinter desktop app",
-    ),
     version: bool = typer.Option(False, "--version", "-V", help="Print melora-node version and exit"),
 ) -> None:
-    """Start Melora Local Media Node (launches Tkinter desktop app by default; use --cli for headless)."""
+    """Run Melora Node v3.0 in headless CLI mode (use the Tauri desktop app for the graphical UI)."""
     if version:
         typer.echo(f"melora-node {__version__}")
         raise typer.Exit(code=0)
@@ -456,16 +363,12 @@ def main(
     if ctx.invoked_subcommand is not None:
         return
 
-    if not cli_mode:
-        _start_desktop_gui(watch=watch)
-        return
-
     cfg = NodeConfig.load()
     started = time.monotonic()
     lines: list[str] = []
 
     try:
-        lines = asyncio.run(_run_plain(cfg, watch=watch))
+        lines = asyncio.run(_run_headless(cfg, watch=watch))
     except KeyboardInterrupt:
         lines = ["Interrupted by user"]
     except typer.Exit:

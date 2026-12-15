@@ -47,7 +47,6 @@ _WINDOWS_RESERVED_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re
 MAX_SAFE_PATH_CHARS = 240
 
 MELORA_MANIFEST_FILE = "melora.json"
-LEGACY_PLAYLIST_MANIFEST_FILE = ".melora-manifest.json"
 CACHE_DIR_NAME = ".cache"
 HQ_LOSSY_KBPS = 240
 
@@ -65,6 +64,11 @@ class LocalTrackEntry:
     mtime_ns: int = 0
     file_size: int = 0
     bitrate_kbps: int = 0
+    artists_raw: str = ""
+    album_raw: str = ""
+    codec: str = ""
+    bits_per_sample: int = 0
+    sample_rate: int = 0
 
     @property
     def quality_tier(self) -> int:
@@ -86,7 +90,7 @@ def estimate_cached_quality(cached: dict[str, Any], duration_ms: int) -> tuple[i
     audio_bytes = max(size_bytes // 2, size_bytes - (220 * 1024 if size_bytes > 500 * 1024 else 0))
     kbps = max(64, round((audio_bytes * 8) / (dur_sec * 1000)))
     src = str(cached.get("match_source") or "").lower()
-    if src == "local" and kbps >= 450:
+    if src in ("local", "lossless", "mirror", "account") and kbps >= 450:
         return (3, kbps)
     if kbps >= 220:
         return (2, kbps)
@@ -177,8 +181,10 @@ def archive_filename(
     *,
     disambiguate: str | None = None,
     max_stem_len: int = 150,
+    ext: str = ".m4a",
 ) -> str:
-    """Build a clean, OS-safe '<Primary Artist> - <Title>.m4a' archive filename."""
+    """Build a clean, OS-safe '<Primary Artist> - <Title>.<ext>' archive filename."""
+    clean_ext = ext if ext.startswith(".") else f".{ext}"
     primary_artist = _SPLIT_ARTIST_RE.split(track.artists or "")[0].strip()
     artist_part = _sanitize_filename_part(primary_artist, "Unknown Artist", max_len=60)
     clean_title = normalize_title(track.title or "") or (track.title or "")
@@ -198,7 +204,7 @@ def archive_filename(
             avail_artist = max(8, max_stem_len - len(title_part) - len(suffix_tag) - 3)
             artist_part = artist_part[:avail_artist].rstrip(" .") or "Artist"
             stem = f"{artist_part} - {title_part}{suffix_tag}"
-    return f"{stem}.m4a"
+    return f"{stem}{clean_ext.lower()}"
 
 
 def _inspect_audio_file(path: Path, stat_res: os.stat_result | None = None) -> LocalTrackEntry | None:
@@ -215,12 +221,17 @@ def _inspect_audio_file(path: Path, stat_res: os.stat_result | None = None) -> L
 
     dur: int | None = None
     bitrate_kbps = 0
+    bits_per_sample = 0
+    sample_rate = 0
+    codec = suffix.lstrip(".").upper()
     if getattr(mf, "info", None):
         if getattr(mf.info, "length", None):
             dur = max(1, round(float(mf.info.length)))
         raw_br = getattr(mf.info, "bitrate", None)
         if raw_br:
             bitrate_kbps = max(0, round(float(raw_br) / 1000.0))
+        bits_per_sample = int(getattr(mf.info, "bits_per_sample", 0) or 0)
+        sample_rate = int(getattr(mf.info, "sample_rate", 0) or 0)
 
     is_lossless = suffix in LOSSLESS_EXTENSIONS
     spotify_uri = _read_tag_str(mf.tags, "spotify_uri")
@@ -231,8 +242,15 @@ def _inspect_audio_file(path: Path, stat_res: os.stat_result | None = None) -> L
             mp4 = MP4(str(path))
             if getattr(mp4.info, "codec", "") == "alac":
                 is_lossless = True
+                codec = "ALAC"
+            else:
+                codec = "AAC"
             if not bitrate_kbps and getattr(mp4.info, "bitrate", None):
                 bitrate_kbps = max(0, round(float(mp4.info.bitrate) / 1000.0))
+            if not bits_per_sample:
+                bits_per_sample = int(getattr(mp4.info, "bits_per_sample", 0) or 0)
+            if not sample_rate:
+                sample_rate = int(getattr(mp4.info, "sample_rate", 0) or 0)
             if not isrc_raw:
                 isrc_raw = _read_mp4_freeform(mp4.tags, "----:com.apple.iTunes:ISRC")
             if not spotify_uri:
@@ -244,6 +262,7 @@ def _inspect_audio_file(path: Path, stat_res: os.stat_result | None = None) -> L
 
     title_raw = _read_tag_str(mf.tags, "title", "\xa9nam")
     artist_raw = _read_tag_str(mf.tags, "artist", "albumartist", "\xa9ART")
+    album_raw = _read_tag_str(mf.tags, "album", "\xa9alb")
 
     if not title_raw and not artist_raw and " - " in path.stem:
         left, right = path.stem.split(" - ", 1)
@@ -264,6 +283,11 @@ def _inspect_audio_file(path: Path, stat_res: os.stat_result | None = None) -> L
         mtime_ns=st.st_mtime_ns,
         file_size=st.st_size,
         bitrate_kbps=bitrate_kbps,
+        artists_raw=artist_raw,
+        album_raw=album_raw,
+        codec=codec,
+        bits_per_sample=bits_per_sample,
+        sample_rate=sample_rate,
     )
 
 
@@ -636,6 +660,10 @@ class LocalLibraryIndex:
             and is_higher_quality_entry(cand_entry, existing)
         )
 
+        src_ext = (src_path.suffix.lower() if src_path is not None and src_path.suffix else ".m4a")
+        if src_ext not in AUDIO_EXTENSIONS:
+            src_ext = ".m4a"
+        superseded_path: Path | None = None
         reserved_dest: Path | None = None
         try:
             with self._lock:
@@ -644,10 +672,15 @@ class LocalLibraryIndex:
                         return existing.path
                     if not overwrite and not is_upgrade:
                         return existing.path
-                    dest = existing.path
+                    if existing.path.suffix.lower() != src_ext:
+                        max_stem = max(32, MAX_SAFE_PATH_CHARS - len(str(target_dir)) - 12)
+                        dest = target_dir / archive_filename(track, max_stem_len=max_stem, ext=src_ext)
+                        superseded_path = existing.path
+                    else:
+                        dest = existing.path
                 else:
                     max_stem = max(32, MAX_SAFE_PATH_CHARS - len(str(target_dir)) - 12)
-                    dest = target_dir / archive_filename(track, max_stem_len=max_stem)
+                    dest = target_dir / archive_filename(track, max_stem_len=max_stem, ext=src_ext)
                     if dest.exists() or dest in self._inflight_dests:
                         inspected = _inspect_audio_file(dest) if dest.exists() else None
                         same_track = bool(
@@ -673,7 +706,7 @@ class LocalLibraryIndex:
                                 or hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:8]
                             )
                             dest = target_dir / archive_filename(
-                                track, disambiguate=suffix_tag, max_stem_len=max_stem
+                                track, disambiguate=suffix_tag, max_stem_len=max_stem, ext=src_ext
                             )
                 self._inflight_dests.add(dest)
                 reserved_dest = dest
@@ -686,6 +719,8 @@ class LocalLibraryIndex:
                     tmp_path.write_bytes(raw_bytes)
                 _fsync_file(tmp_path)
                 tmp_path.replace(dest)
+                if superseded_path is not None and superseded_path != dest:
+                    superseded_path.unlink(missing_ok=True)
             except Exception:
                 tmp_path.unlink(missing_ok=True)
                 raise
@@ -700,6 +735,9 @@ class LocalLibraryIndex:
                 duration_sec=max(1, round(track.duration_ms / 1000)),
                 is_lossless=bool(cand_entry and cand_entry.is_lossless),
                 bitrate_kbps=cand_entry.bitrate_kbps if cand_entry else 0,
+                artists_raw=track.artists,
+                album_raw=track.album,
+                codec=src_ext.lstrip(".").upper(),
             )
             with self._lock:
                 self._upsert_entry_unlocked(entry)
@@ -708,6 +746,42 @@ class LocalLibraryIndex:
             if reserved_dest is not None:
                 with self._lock:
                     self._inflight_dests.discard(reserved_dest)
+
+    def export_index_rows(self, vault_root: str | Path | None = None) -> list[dict[str, Any]]:
+        """Serialize indexed local vault entries for persistence into ~/.melora/v3/cache.db."""
+        base = Path(vault_root).expanduser().resolve() if vault_root else None
+        rows: list[dict[str, Any]] = []
+        with self._lock:
+            snapshot_entries = list(self.entries)
+        for e in snapshot_entries:
+            playlist_hint = ""
+            if base is not None:
+                try:
+                    rel = e.path.resolve().relative_to(base)
+                    if len(rel.parts) >= 2 and rel.parts[0] != CACHE_DIR_NAME:
+                        playlist_hint = rel.parts[0]
+                except Exception:
+                    pass
+            rows.append(
+                {
+                    "path": str(e.path),
+                    "spotify_uri": e.spotify_uri or "",
+                    "isrc": e.isrc or "",
+                    "title": e.title_raw,
+                    "artists": e.artists_raw or e.artists_folded,
+                    "album": e.album_raw,
+                    "duration_sec": int(e.duration_sec or 0),
+                    "codec": e.codec or e.path.suffix.lstrip(".").upper(),
+                    "bits_per_sample": int(e.bits_per_sample or 0),
+                    "sample_rate": int(e.sample_rate or 0),
+                    "bitrate_kbps": int(e.bitrate_kbps or 0),
+                    "is_lossless": bool(e.is_lossless),
+                    "file_size": int(e.file_size or 0),
+                    "mtime_ns": int(e.mtime_ns or 0),
+                    "playlist_hint": playlist_hint,
+                }
+            )
+        return rows
 
     def promote_to_vault(
         self,
@@ -935,16 +1009,6 @@ def sync_local_playlist(
         except OSError:
             pass
 
-    legacy_path = pl_dir / LEGACY_PLAYLIST_MANIFEST_FILE
-    if legacy_path.is_file():
-        try:
-            raw_leg = json.loads(legacy_path.read_text(encoding="utf-8"))
-            if isinstance(raw_leg, list):
-                prev_managed.update(str(x) for x in raw_leg)
-        except Exception:
-            pass
-        legacy_path.unlink(missing_ok=True)
-
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     pad = 4 if len(ordered_tracks) >= 1000 else 3
     active_managed: set[str] = set()
@@ -998,7 +1062,7 @@ def sync_local_playlist(
     for stale_name in prev_managed - active_managed:
         (pl_dir / stale_name).unlink(missing_ok=True)
 
-    manifest["schema_version"] = 2
+    manifest["schema_version"] = 3
     manifest["layout"] = layout
     manifest["cache_dir"] = CACHE_DIR_NAME
     manifest["updated_at"] = now_iso
@@ -1039,15 +1103,6 @@ def remove_local_playlist(
         managed_files.update(str(x) for x in entry["files"])
 
     if pl_dir.is_dir():
-        legacy_path = pl_dir / LEGACY_PLAYLIST_MANIFEST_FILE
-        if legacy_path.is_file():
-            try:
-                raw_leg = json.loads(legacy_path.read_text(encoding="utf-8"))
-                if isinstance(raw_leg, list):
-                    managed_files.update(str(x) for x in raw_leg)
-            except Exception:
-                pass
-            legacy_path.unlink(missing_ok=True)
         for fn in managed_files:
             (pl_dir / fn).unlink(missing_ok=True)
         try:

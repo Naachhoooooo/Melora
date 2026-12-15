@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..api_client import D1QuotaExceededError, WorkerClient
-from ..auth import SessionVault
+from ..auth import ProviderCredentialStore, SessionVault
+from ..cache import LocalCacheDB, default_cache_db
 from .job_handlers import JobHandlersMixin
 from .local_lib import LocalLibraryIndex
+from .lossless import HybridLosslessEngine
 from .matcher import TrackMatcher
 from .media import (
     PreparedMedia,
@@ -20,6 +22,7 @@ from .media import (
     close_media_resources,
     download_and_prepare,
     prepare_local_media,
+    prepare_lossless_dual_output,
     purge_all_staging,
 )
 from .models import (
@@ -33,7 +36,6 @@ from .models import (
     format_backend_caption,
 )
 from .parser import CsvTrack
-from .providers import AudioProvider, load_external_providers
 from .sync_pipeline import SyncPipelineMixin
 from .tg_upload import TelegramMediaClient
 
@@ -49,12 +51,13 @@ __all__ = [
     "extract_yt_video_id",
     "format_backend_caption",
     "prepare_local_media",
+    "prepare_lossless_dual_output",
     "purge_all_staging",
 ]
 
 
 class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
-    """Coordinates Worker job leasing, adaptive heartbeats, quota back-off, remote commands, and clean shutdown."""
+    """Coordinates Worker job leasing, adaptive heartbeats, hybrid lossless acquisition, and clean shutdown."""
 
     def __init__(
         self,
@@ -62,16 +65,27 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         vault: SessionVault,
         *,
         watch_mode: bool = False,
+        cache_db: LocalCacheDB | None = None,
+        cred_store: ProviderCredentialStore | None = None,
         on_event: Callable[[RunEvent], None] | None = None,
         on_snapshot: Callable[[LiveSnapshot], None] | None = None,
     ) -> None:
         self.worker = worker
         self.vault = vault
+        self._owns_cache_db = cache_db is None
+        self.cache_db = cache_db or default_cache_db()
+        self.cred_store = cred_store or ProviderCredentialStore()
         self.tg = TelegramMediaClient(vault)
         self.matcher = TrackMatcher(
-            enable_musicbrainz=getattr(worker.cfg, "enable_musicbrainz_enrichment", False)
+            enable_musicbrainz=bool(worker.cfg.enable_musicbrainz)
         )
-        self.external_providers: list[AudioProvider] = load_external_providers(worker.cfg)
+        self.lossless_engine = HybridLosslessEngine(
+            cache_db=self.cache_db,
+            cred_store=self.cred_store,
+            manifest_url=worker.cfg.mirror_manifest_url,
+            source_priority=worker.cfg.source_priority,
+            enabled=worker.cfg.lossless_enabled,
+        )
         self.local_index = LocalLibraryIndex([])
         self.executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="melora-media")
         self.snapshot = LiveSnapshot(watch_mode=watch_mode)
@@ -201,7 +215,10 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
     async def close(self) -> None:
         self._stop_event.set()
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self.lossless_engine.close()
         self.matcher.close()
+        if self._owns_cache_db:
+            self.cache_db.close()
         close_media_resources()
         await self.tg.aclose()
         await self.worker.end_session()
@@ -315,9 +332,11 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
             "INFO",
             f"Connected · Frontend={self.snapshot.frontend_title} · Backend={self.snapshot.backend_title}",
         )
-        if self.external_providers:
-            names = ", ".join(getattr(p, "name", "plugin") for p in self.external_providers)
-            self.emit("INFO", f"Loaded external provider plugins: {names}")
+        if self.lossless_engine.enabled:
+            self.emit(
+                "INFO",
+                f"Hybrid Lossless Engine active ({' -> '.join(self.lossless_engine.source_priority)})",
+            )
         self.push_snapshot()
 
         hb_task = asyncio.create_task(self._heartbeat_loop())
@@ -390,6 +409,8 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         self.snapshot.job_type = job_type
         self.snapshot.cached = 0
         self.snapshot.uploaded = 0
+        self.snapshot.lossless_count = 0
+        self.snapshot.fallback_count = 0
         self.snapshot.removed = 0
         self.snapshot.failed = 0
         self.snapshot.done = 0
@@ -404,36 +425,24 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         status = "done"
 
         try:
-            cache_root: Path | None = None
-            if self.worker.cfg.local_library_dir:
-                cache_root = Path(self.worker.cfg.local_library_dir).expanduser()
-                cache_root.mkdir(parents=True, exist_ok=True)
-            extra_scan_dirs: list[Path] = []
-            watch_cfg = getattr(self.worker.cfg, "lossless_watch_dir", None)
-            if watch_cfg:
-                watch_path = Path(watch_cfg).expanduser()
-                if watch_path.is_dir():
-                    extra_scan_dirs.append(watch_path)
-            if cache_root is not None or extra_scan_dirs:
-                loop = asyncio.get_running_loop()
-                self.local_index = await loop.run_in_executor(
-                    self.executor,
-                    lambda: LocalLibraryIndex.scan(
-                        cache_root,
-                        extra_dirs=extra_scan_dirs,
-                        previous=self.local_index,
-                    ),
+            vault_root = Path(self.worker.cfg.vault_dir).expanduser()
+            vault_root.mkdir(parents=True, exist_ok=True)
+            loop = asyncio.get_running_loop()
+            self.local_index = await loop.run_in_executor(
+                self.executor,
+                lambda: LocalLibraryIndex.scan(
+                    vault_root,
+                    previous=self.local_index,
+                ),
+            )
+            if self.local_index.entries:
+                self.cache_db.replace_vault_tracks(
+                    self.local_index.export_index_rows(vault_root)
                 )
-                if self.local_index.entries:
-                    src_note = (
-                        " (cache + watch folder)"
-                        if (cache_root is not None and extra_scan_dirs)
-                        else (" (watch folder)" if extra_scan_dirs else "")
-                    )
-                    self.emit(
-                        "INFO",
-                        f"Indexed {len(self.local_index.entries)} local audio files{src_note} (Priority 0)",
-                    )
+                self.emit(
+                    "INFO",
+                    f"Indexed {len(self.local_index.entries)} local vault tracks (Priority 0)",
+                )
             if job_type == "sync":
                 changelog_sections, unchanged_count = await self._run_sync_job(job, boot)
             elif job_type in ("soft_rebuild", "hard_rebuild"):

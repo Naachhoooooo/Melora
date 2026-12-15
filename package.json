@@ -1,12 +1,13 @@
 {
   "name": "melora-monorepo",
-  "version": "2.3.2",
+  "version": "3.0.0",
   "private": true,
   "scripts": {
-    "postinstall": "npm --prefix worker install",
-    "dev": "exec ./worker/node_modules/.bin/wrangler dev --cwd worker --ip 0.0.0.0 --port 3000 --show-interactive-dev-session=false --inspector-port 0",
-    "build": "npm --prefix worker run typecheck",
-    "lint": "npm --prefix worker run typecheck",
+    "postinstall": "npm --prefix worker install && npm --prefix desktop install",
+    "dev": "npm --prefix desktop run dev",
+    "dev:worker": "exec ./worker/node_modules/.bin/wrangler dev --cwd worker --ip 0.0.0.0 --port 3000 --show-interactive-dev-session=false --inspector-port 0",
+    "build": "npm --prefix worker run typecheck && npm --prefix desktop run build",
+    "lint": "npm --prefix worker run typecheck && npm --prefix desktop run typecheck",
     "test": "npm --prefix worker run test",
     "db:migrate:local": "npm --prefix worker run db:migrate:local"
   }

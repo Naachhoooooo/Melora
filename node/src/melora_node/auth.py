@@ -1,13 +1,15 @@
-"""Zero-Trust Ed25519 Keyring Signer + RAM-Only Credential Vault."""
+"""Zero-Trust Ed25519 Keyring Signer, OS-Keyring Provider Credentials, and RAM-Only SessionVault."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import secrets
 import threading
 import time
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlparse
 
 import keyring
@@ -23,6 +25,8 @@ from cryptography.hazmat.primitives.serialization import (
 )
 
 KEYRING_SERVICE = "melora-node-ed25519"
+PROVIDERS_KEYRING_SERVICE = "melora-node-v3-providers"
+SUPPORTED_ACCOUNT_PROVIDERS = ("tidal", "qobuz", "deezer")
 
 
 def _b64_std(raw: bytes) -> str:
@@ -65,7 +69,7 @@ class Ed25519KeyStore:
             stored = keyring.get_password(KEYRING_SERVICE, self.key_id)
             if not stored:
                 raise RuntimeError(
-                    f"Private key '{self.key_id}' not found in OS keyring. Re-run `melora-node init`."
+                    f"Private key '{self.key_id}' not found in OS keyring. Re-pair this device."
                 )
             self._cached_priv = Ed25519PrivateKey.from_private_bytes(_b64_decode(stored))
             return self._cached_priv
@@ -94,6 +98,63 @@ class Ed25519KeyStore:
             "X-Node-Nonce": nonce,
             "X-Node-Signature": _b64_std(sig),
         }
+
+
+class ProviderCredentialStore:
+    """Stores optional official streaming credentials (Tidal/Qobuz/Deezer) strictly in OS Keyring."""
+
+    def __init__(self, service_name: str = PROVIDERS_KEYRING_SERVICE) -> None:
+        self._service = service_name
+
+    def _validate_provider(self, provider: str) -> str:
+        clean = (provider or "").strip().lower()
+        if clean not in SUPPORTED_ACCOUNT_PROVIDERS:
+            raise ValueError(f"Unsupported provider '{provider}'.")
+        return clean
+
+    def save_credentials(self, provider: str, data: dict[str, Any]) -> None:
+        key = self._validate_provider(provider)
+        serialized = json.dumps(data, separators=(",", ":"))
+        keyring.set_password(self._service, key, serialized)
+
+    def load_credentials(self, provider: str) -> dict[str, Any] | None:
+        key = self._validate_provider(provider)
+        raw = keyring.get_password(self._service, key)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
+
+    def delete_credentials(self, provider: str) -> None:
+        key = self._validate_provider(provider)
+        try:
+            keyring.delete_password(self._service, key)
+        except Exception:
+            pass
+
+    def status_summary(self) -> dict[str, dict[str, Any]]:
+        """Return safe non-secret connection status for each optional official provider."""
+        summary: dict[str, dict[str, Any]] = {}
+        for provider in SUPPORTED_ACCOUNT_PROVIDERS:
+            creds = self.load_credentials(provider)
+            if creds:
+                summary[provider] = {
+                    "connected": True,
+                    "label": str(creds.get("account_label") or "Connected"),
+                    "quality": str(creds.get("quality") or "FLAC 16-bit"),
+                    "connected_at": int(creds.get("connected_at") or 0),
+                }
+            else:
+                summary[provider] = {
+                    "connected": False,
+                    "label": "",
+                    "quality": "",
+                    "connected_at": 0,
+                }
+        return summary
 
 
 @dataclass

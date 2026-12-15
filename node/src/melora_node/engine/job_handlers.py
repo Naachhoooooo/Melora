@@ -117,9 +117,9 @@ class JobHandlersMixin:
         if policy not in ("archive", "delete") or not missing_active:
             return sections
 
-        lib_dir = self.worker.cfg.local_library_dir
-        lib_layout = getattr(self.worker.cfg, "local_library_layout", "playlist")
-        sync_local_pl = bool(lib_dir and getattr(self.worker.cfg, "sync_local_playlists", True))
+        lib_dir = self.worker.cfg.vault_dir
+        lib_layout = "playlist"
+        sync_local_pl = bool(lib_dir and self.worker.cfg.mirror_playlists)
 
         for m_slug, m_pl in missing_active.items():
             if self._abort_job or self._stop_event.is_set():
@@ -235,12 +235,12 @@ class JobHandlersMixin:
             }
         missing_states: dict[str, dict[str, Any]] = {}
 
-        lib_dir = self.worker.cfg.local_library_dir
-        lib_layout = getattr(self.worker.cfg, "local_library_layout", "playlist")
-        sync_local_pl = bool(lib_dir and getattr(self.worker.cfg, "sync_local_playlists", True))
+        lib_dir = self.worker.cfg.vault_dir
+        lib_layout = "playlist"
+        sync_local_pl = bool(lib_dir and self.worker.cfg.mirror_playlists)
         auto_upgrade = bool(
             lib_dir
-            and getattr(self.worker.cfg, "auto_upgrade_local_lossless", True)
+            and self.worker.cfg.auto_upgrade_lossless
             and self.local_index.entries
         )
         newest_local_sec = (
@@ -488,8 +488,8 @@ class JobHandlersMixin:
         overwrite: bool = False,
         playlist_name: str | None = None,
     ) -> Path | None:
-        lib_dir = self.worker.cfg.local_library_dir
-        if not (lib_dir and self.worker.cfg.mirror_local_library):
+        lib_dir = self.worker.cfg.vault_dir
+        if not (lib_dir and self.worker.cfg.mirror_playlists):
             return None
         try:
             return self.local_index.archive_file(
@@ -498,7 +498,7 @@ class JobHandlersMixin:
                 src_path=src_path,
                 raw_bytes=raw_bytes,
                 overwrite=overwrite,
-                layout=getattr(self.worker.cfg, "local_library_layout", "playlist"),
+                layout="playlist",
                 playlist_name=playlist_name,
             )
         except Exception as exc:

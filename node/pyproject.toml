@@ -4,9 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "melora-node"
-version = "2.3.2"
-description = "Zero-trust manual local media node for Melora v2.3 with Tkinter desktop app, verified auto-updater, persistent local cache, and CLI"
-requires-python = ">=3.12"
+version = "3.0.0"
+description = "Clean-slate Melora Node v3.0 lossless audio engine and authenticated sidecar for the Tauri desktop app"
+requires-python = ">=3.11"
 dependencies = [
   "yt-dlp[default]>=2026.1.1",
   "ytmusicapi>=1.11.0",
@@ -24,15 +24,10 @@ dev = [
   "pytest>=8.0.0",
   "pytest-asyncio>=0.25.0",
 ]
-packaging = [
-  "pyinstaller>=6.11.0",
-]
 
 [project.scripts]
 melora-node = "melora_node.cli:app"
-
-[project.gui-scripts]
-melora-node-gui = "melora_node.gui.app:launch_gui"
+melora-sidecar = "melora_node.sidecar:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/melora_node"]

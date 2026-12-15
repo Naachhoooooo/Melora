@@ -33,6 +33,9 @@ class LiveSnapshot:
     track_label: str = "-"
     track_meta: str = ""
     track_isrc: str = "-"
+    track_cover_url: str = ""
+    source_provider: str = ""
+    audio_spec: str = ""
     track_size_label: str = "-"
     eta_label: str = "-"
     file_phase: str = "-"
@@ -45,6 +48,8 @@ class LiveSnapshot:
     prefix_note: str = "-"
     cached: int = 0
     uploaded: int = 0
+    lossless_count: int = 0
+    fallback_count: int = 0
     removed: int = 0
     failed: int = 0
     paused: bool = False
@@ -52,6 +57,48 @@ class LiveSnapshot:
     watch_mode: bool = False
     last_hb_age: int = 0
     completed_jobs: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "frontend_title": self.frontend_title,
+            "backend_title": self.backend_title,
+            "frontend_rpm": self.frontend_rpm,
+            "backend_rpm": self.backend_rpm,
+            "job_id": self.job_id,
+            "job_type": self.job_type,
+            "playlist_name": self.playlist_name,
+            "playlist_idx": self.playlist_idx,
+            "playlist_total": self.playlist_total,
+            "queued_playlists": self.queued_playlists,
+            "stage": self.stage,
+            "track_label": self.track_label,
+            "track_meta": self.track_meta,
+            "track_isrc": self.track_isrc,
+            "track_cover_url": self.track_cover_url,
+            "source_provider": self.source_provider,
+            "audio_spec": self.audio_spec,
+            "track_size_label": self.track_size_label,
+            "eta_label": self.eta_label,
+            "file_phase": self.file_phase,
+            "file_done_bytes": self.file_done_bytes,
+            "file_total_bytes": self.file_total_bytes,
+            "file_speed_label": self.file_speed_label,
+            "file_eta_label": self.file_eta_label,
+            "done": self.done,
+            "total": self.total,
+            "prefix_note": self.prefix_note,
+            "cached": self.cached,
+            "uploaded": self.uploaded,
+            "lossless_count": self.lossless_count,
+            "fallback_count": self.fallback_count,
+            "removed": self.removed,
+            "failed": self.failed,
+            "paused": self.paused,
+            "pause_reason": self.pause_reason,
+            "watch_mode": self.watch_mode,
+            "last_hb_age": self.last_hb_age,
+            "completed_jobs": list(self.completed_jobs),
+        }
 
 
 def _fmt_bytes_short(size_bytes: int) -> str:
@@ -192,6 +239,13 @@ def format_backend_caption(
         badge = "ISRC"
     elif match_source == "override":
         badge = "OVERRIDE"
+    elif match_source in ("lossless", "mirror", "account"):
+        if codec_label and codec_label.startswith("ALAC"):
+            badge = "FLAC -> ALAC 16-BIT"
+        elif codec_label:
+            badge = f"LOSSLESS {codec_label.upper()}"
+        else:
+            badge = "LOSSLESS"
     elif match_source == "local":
         if codec_label and codec_label.startswith("ALAC"):
             badge = "LOCAL 16-BIT"

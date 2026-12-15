@@ -118,6 +118,8 @@ class PreparedMedia:
     work_dir: Path
     codec_label: str = "AAC"
     bitrate_kbps: int = 0
+    local_master_path: Path | None = None
+    audio_spec: str = ""
 
     def cleanup(self) -> None:
         shutil.rmtree(self.work_dir, ignore_errors=True)
@@ -457,6 +459,52 @@ def _tag_m4a(
     )
 
 
+def _tag_flac(
+    flac_path: Path,
+    track: CsvTrack,
+    cover_path: Path | None,
+    *,
+    rich_metadata: bool = True,
+) -> int:
+    """Tag a native FLAC master with Vorbis comments and embedded HD JPEG artwork."""
+    fl = FLAC(str(flac_path))
+    fl["TITLE"] = [track.title]
+    fl["ARTIST"] = [track.artists]
+    if track.album:
+        fl["ALBUM"] = [track.album]
+    if track.release_year:
+        fl["DATE"] = [track.release_year]
+    if track.isrc:
+        fl["ISRC"] = [track.isrc]
+    if track.spotify_uri:
+        fl["SPOTIFY_URI"] = [track.spotify_uri]
+    if rich_metadata:
+        rich = resolve_rich_metadata(track)
+        if "genre" in rich:
+            fl["GENRE"] = [str(rich["genre"])]
+        if "label" in rich:
+            fl["ORGANIZATION"] = [str(rich["label"])]
+            fl["LABEL"] = [str(rich["label"])]
+        if "copyright" in rich:
+            fl["COPYRIGHT"] = [str(rich["copyright"])]
+        if "bpm" in rich:
+            fl["BPM"] = [str(rich["bpm"])]
+    if cover_path and cover_path.exists():
+        pic = Picture()
+        pic.type = 3  # Cover (front)
+        pic.mime = "image/jpeg"
+        pic.desc = "Cover"
+        pic.data = cover_path.read_bytes()
+        fl.clear_pictures()
+        fl.add_picture(pic)
+    fl.save()
+    return (
+        int(round(fl.info.length))
+        if fl.info and fl.info.length
+        else max(1, round(track.duration_ms / 1000))
+    )
+
+
 def _run_ffmpeg_audio(src_path: Path, out_m4a: Path, audio_args: list[str]) -> None:
     cmd = [
         "ffmpeg",
@@ -693,6 +741,49 @@ def prepare_local_media(
         copy_if_aac=copy_if_aac,
         rich_metadata=rich_metadata,
     )
+
+
+def prepare_lossless_dual_output(
+    job_id: int,
+    track: CsvTrack,
+    source_flac: Path,
+    on_progress: Callable[[TransferProgress], None] | None = None,
+    *,
+    rich_metadata: bool = True,
+    source_spec: str = "",
+) -> PreparedMedia:
+    """Dual-artifact lossless packaging: tag untouched native .flac for local vault AND pack 16-bit ALAC .m4a for Telegram."""
+    track_hash = hashlib.sha1(track.spotify_uri.encode("utf-8")).hexdigest()[:12]
+    work_dir = STAGING_ROOT / f"job_{job_id}" / f"{track_hash}_dual"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if on_progress is not None:
+        src_sz = source_flac.stat().st_size if source_flac.exists() else 0
+        on_progress(TransferProgress(phase="process", done_bytes=src_sz, total_bytes=src_sz))
+
+    embed_cover, thumb_path = _prepare_cover_art(track.album_image_url, work_dir)
+    if embed_cover is None and thumb_path is None:
+        embedded_raw = _extract_embedded_cover_bytes(source_flac)
+        if embedded_raw:
+            embed_cover, thumb_path = _normalize_cover_bytes(embedded_raw, work_dir)
+
+    vault_flac = work_dir / "vault_master.flac"
+    shutil.copy2(source_flac, vault_flac)
+    _tag_flac(vault_flac, track, embed_cover, rich_metadata=rich_metadata)
+
+    prepared = _finalize_m4a_container(
+        vault_flac,
+        work_dir,
+        track,
+        is_lossless=True,
+        copy_if_aac=False,
+        prefetched_cover=(embed_cover, thumb_path),
+        rich_metadata=rich_metadata,
+    )
+    prepared.local_master_path = vault_flac
+    prepared.audio_spec = (
+        f"{source_spec} -> {prepared.codec_label}" if source_spec else f"FLAC -> {prepared.codec_label}"
+    )
+    return prepared
 
 
 def download_and_prepare(

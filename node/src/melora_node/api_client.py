@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from .auth import Ed25519KeyStore, SessionVault
-from .config import NodeConfig, _validate_worker_url
+from .config import NodeConfig, validate_worker_url
 
 
 class D1QuotaExceededError(RuntimeError):
@@ -28,7 +28,7 @@ def _has_h2() -> bool:
 async def check_worker_health(worker_url: str, *, timeout: float = 8.0) -> tuple[bool, str]:
     """Verify Worker URL reachability against GET /health without requiring auth."""
     try:
-        clean_url = _validate_worker_url(worker_url)
+        clean_url = validate_worker_url(worker_url)
     except ValueError as exc:
         return False, str(exc)
 

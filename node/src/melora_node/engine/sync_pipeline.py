@@ -21,7 +21,12 @@ from .bundler import (
 )
 from .local_lib import is_higher_quality_than_cached, sync_local_playlist
 from .matcher import MatchResult
-from .media import MAX_BOT_GETFILE_BYTES, BotCheckError, PreparedMedia
+from .media import (
+    MAX_BOT_GETFILE_BYTES,
+    BotCheckError,
+    PreparedMedia,
+    prepare_lossless_dual_output,
+)
 from .models import (
     _fmt_bytes_short,
     _fmt_eta_seconds,
@@ -100,17 +105,15 @@ class SyncPipelineMixin:
         track_durations: deque[float] = deque(maxlen=15)
         self.snapshot.eta_label = "Calculating..." if tracks else "-"
 
-        lib_dir = self.worker.cfg.local_library_dir
-        lib_layout = getattr(self.worker.cfg, "local_library_layout", "playlist")
+        lib_dir = self.worker.cfg.vault_dir
+        lib_layout = "playlist"
         auto_upgrade = bool(
             lib_dir
-            and getattr(self.worker.cfg, "auto_upgrade_local_lossless", True)
+            and self.worker.cfg.auto_upgrade_lossless
             and self.local_index.entries
         )
-        sync_local_pl = bool(
-            lib_dir and getattr(self.worker.cfg, "sync_local_playlists", True)
-        )
-        write_m3u8 = bool(getattr(self.worker.cfg, "write_m3u8", False))
+        sync_local_pl = bool(lib_dir and self.worker.cfg.mirror_playlists)
+        write_m3u8 = bool(self.worker.cfg.write_m3u8)
 
         async def _flush_pending_commits(*, raise_on_error: bool = False) -> None:
             nonlocal last_commit_ts
@@ -143,20 +146,33 @@ class SyncPipelineMixin:
                 avg_s = sum(track_durations) / len(track_durations)
                 self.snapshot.eta_label = _fmt_eta_seconds(avg_s * rem)
 
-        def _try_external_providers(
+        def _try_lossless_engine(
             cand: CsvTrack, progress_cb: Any
-        ) -> tuple[MatchResult, PreparedMedia] | None:
-            for provider in self.external_providers:
-                try:
-                    hit = provider.fetch(job_id, cand, progress_cb)
-                    if hit is not None:
-                        return hit.match, hit.media
-                except Exception as exc:
-                    self.emit(
-                        "WARN",
-                        f"Plugin provider '{getattr(provider, 'name', 'plugin')}' failed ({cand.title}): {exc}",
-                    )
-            return None
+        ) -> tuple[MatchResult, PreparedMedia, str] | None:
+            if not self.lossless_engine.enabled:
+                return None
+            acq = self.lossless_engine.acquire(job_id, cand, on_progress=progress_cb)
+            if acq is None:
+                return None
+            try:
+                prep = prepare_lossless_dual_output(
+                    job_id,
+                    cand,
+                    acq.flac_path,
+                    on_progress=progress_cb,
+                    rich_metadata=self._rich_metadata,
+                    source_spec=acq.info.spec_label,
+                )
+                match = MatchResult(
+                    video_id="",
+                    url="",
+                    source=acq.provider_kind,  # "account" | "mirror"
+                    score=100.0,
+                    matched_title=acq.provider_name,
+                )
+                return match, prep, acq.provider_name
+            finally:
+                acq.cleanup()
 
         async def _prepare_uncached(
             cand: CsvTrack, progress_cb: Any
@@ -189,13 +205,13 @@ class SyncPipelineMixin:
                         f"Local file prep failed ({local_hit.path.name}): {exc}; falling back to network",
                     )
 
-            if self.external_providers:
-                ext_hit = await loop.run_in_executor(
-                    self.executor, _try_external_providers, cand, progress_cb
+            if self.lossless_engine.enabled:
+                ll_hit = await loop.run_in_executor(
+                    self.executor, _try_lossless_engine, cand, progress_cb
                 )
-                if ext_hit is not None:
-                    ext_match, ext_media = ext_hit
-                    return "ok", ext_match, ext_media, None
+                if ll_hit is not None:
+                    ll_match, ll_media, _prov_name = ll_hit
+                    return "ok", ll_match, ll_media, ll_media.local_master_path
 
             match, reason = await loop.run_in_executor(self.executor, self.matcher.match, cand)
             if not match:
@@ -293,7 +309,7 @@ class SyncPipelineMixin:
         # Bounded backfill queue prevents unbounded Task RAM growth on large cached playlists
         backfill_queue: asyncio.Queue[tuple[CsvTrack, str] | None] = asyncio.Queue(maxsize=32)
         backfill_workers: list[asyncio.Task[None]] = []
-        backfill_enabled = bool(lib_dir and self.worker.cfg.mirror_local_library)
+        backfill_enabled = bool(lib_dir and self.worker.cfg.mirror_playlists)
         backfilled_paths: dict[str, Path] = {}
         backfill_skipped_oversize = 0
 
@@ -362,6 +378,9 @@ class SyncPipelineMixin:
 
                 self.snapshot.track_label = f"{track.title} — {track.artists}"
                 self.snapshot.track_isrc = track.isrc or "None"
+                self.snapshot.track_cover_url = track.album_image_url or ""
+                self.snapshot.source_provider = ""
+                self.snapshot.audio_spec = ""
                 cached = cached_map.get(track.spotify_uri)
                 upgrading_cached = False
                 upgrade_local_hit = None
@@ -554,21 +573,27 @@ class SyncPipelineMixin:
                             )
                             media = None
 
-                    if prep_kind != "ok" and self.external_providers:
-                        ext_hit = await loop.run_in_executor(
+                    if prep_kind != "ok" and self.lossless_engine.enabled:
+                        self.snapshot.stage = "Resolving Lossless FLAC"
+                        self._reset_file_transfer("DL")
+                        self.push_snapshot()
+                        ll_hit = await loop.run_in_executor(
                             self.executor,
-                            _try_external_providers,
+                            _try_lossless_engine,
                             track,
                             self._make_transfer_cb(loop),
                         )
-                        if ext_hit is not None:
-                            ext_match, media = ext_hit
+                        if ll_hit is not None:
+                            ll_match, media, prov_name = ll_hit
                             self.emit(
                                 "MATCH",
-                                f"{ext_match.source.upper()} · {track.title}",
+                                f"LOSSLESS ({prov_name}) · {track.title}",
                             )
-                            self.snapshot.track_meta = ext_match.source.upper()
-                            prep_kind, prep_info = "ok", ext_match
+                            self.snapshot.source_provider = prov_name
+                            self.snapshot.audio_spec = media.audio_spec or media.codec_label
+                            self.snapshot.track_meta = f"{prov_name} · {self.snapshot.audio_spec}"
+                            prep_kind, prep_info = "ok", ll_match
+                            local_master_path = media.local_master_path
 
                     if prep_kind != "ok":
                         match, reason = await loop.run_in_executor(
@@ -764,21 +789,16 @@ class SyncPipelineMixin:
                     # Maintain configurable lookahead while uploading current track to Telegram
                     _schedule_prefetches(idx)
 
-                    # Commit local mirror/vault copy BEFORE Telegram upload so local library is always durable
+                    # Commit local FLAC vault copy BEFORE Telegram upload so local archive is always durable
                     final_local_path: Path | None = local_master_path
                     if lib_dir:
                         if match.source == "local" and local_master_path is not None:
-                            if lib_layout == "vault":
-                                final_local_path = await loop.run_in_executor(
-                                    self.executor,
-                                    lambda tr=track, p=local_master_path: self.local_index.promote_to_vault(
-                                        lib_dir, tr, p, layout="vault"
-                                    ),
-                                )
+                            pass
                         elif backfill_enabled:
+                            archive_source = media.local_master_path or media.audio_path
                             mirrored = await loop.run_in_executor(
                                 self.executor,
-                                lambda tr=track, ap=media.audio_path: self._mirror_audio_to_local(
+                                lambda tr=track, ap=archive_source: self._mirror_audio_to_local(
                                     tr, src_path=ap, playlist_name=display_name
                                 ),
                             )
@@ -788,10 +808,25 @@ class SyncPipelineMixin:
                         if final_local_path is not None:
                             local_ordered_tracks.append((track, final_local_path))
 
+                    if match.source in ("mirror", "account") or (
+                        match.source == "local" and media.codec_label.startswith("ALAC")
+                    ):
+                        self.snapshot.lossless_count += 1
+                        if not self.snapshot.source_provider:
+                            self.snapshot.source_provider = (
+                                match.matched_title if match.source in ("mirror", "account") else "Local FLAC Vault"
+                            )
+                        if not self.snapshot.audio_spec:
+                            self.snapshot.audio_spec = media.audio_spec or media.codec_label
+                    else:
+                        self.snapshot.fallback_count += 1
+                        self.snapshot.source_provider = "YouTube Music"
+                        self.snapshot.audio_spec = media.codec_label
+
                     size_str = _fmt_bytes_short(media.file_size_bytes)
                     self.snapshot.stage = "Uploading to #backend"
                     self.snapshot.track_size_label = size_str
-                    self.snapshot.track_meta = f"{media.codec_label} · {size_str}"
+                    self.snapshot.track_meta = f"{self.snapshot.audio_spec} · {size_str}"
                     self._reset_file_transfer("UP")
                     self.snapshot.file_total_bytes = media.file_size_bytes
                     self.push_snapshot()
@@ -968,7 +1003,8 @@ class SyncPipelineMixin:
         lossless_count = sum(
             1
             for rt in resolved_targets
-            if str(cached_map.get(rt.spotify_uri, {}).get("match_source") or "").lower() == "local"
+            if str(cached_map.get(rt.spotify_uri, {}).get("match_source") or "").lower()
+            in ("local", "lossless", "mirror", "account")
             and rt.file_size_bytes >= 12 * 1024 * 1024
         )
         playlist_stats = {

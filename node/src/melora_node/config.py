@@ -1,36 +1,39 @@
-"""Non-secret local node configuration (~/.melora/config.json)."""
+"""Clean-slate Melora Node v3.0 non-secret configuration (~/.melora/v3/config.json)."""
 
 from __future__ import annotations
 
 import json
 import re
 import socket
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
-CONFIG_DIR = Path.home() / ".melora"
+SCHEMA_VERSION = 3
+CONFIG_DIR = Path.home() / ".melora" / "v3"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+CACHE_DB_FILE = CONFIG_DIR / "cache.db"
 STAGING_ROOT = CONFIG_DIR / "staging"
-VALID_LIBRARY_LAYOUTS = ("playlist", "flat", "artist", "artist_album", "vault")
-_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 MIN_PREFETCH_DEPTH = 1
 MAX_PREFETCH_DEPTH = 4
 DEFAULT_PREFETCH_DEPTH = 2
 
-MIN_PROVIDER_TIMEOUT_SEC = 30
-MAX_PROVIDER_TIMEOUT_SEC = 600
-DEFAULT_PROVIDER_TIMEOUT_SEC = 120
+VALID_THEMES = ("system", "light", "dark")
+VALID_SOURCES = ("accounts", "mirrors", "ytm")
+DEFAULT_SOURCE_PRIORITY: tuple[str, ...] = ("accounts", "mirrors", "ytm")
+
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
-def default_cache_dir() -> Path:
-    """Return the default persistent local cache root (~/.melora/cache)."""
-    return CONFIG_DIR / "cache"
+def default_vault_dir() -> Path:
+    """Return the default canonical FLAC vault directory (~/.melora/v3/vault)."""
+    return CONFIG_DIR / "vault"
 
 
-def _validate_worker_url(raw_url: str) -> str:
-    cleaned = raw_url.strip().rstrip("/")
+def validate_worker_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip().rstrip("/")
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(
@@ -39,7 +42,17 @@ def _validate_worker_url(raw_url: str) -> str:
     return cleaned
 
 
-def _normalize_github_repo(raw_repo: str | None) -> str:
+def validate_manifest_url(raw_url: str | None) -> str:
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("Mirror manifest URL must use https:// with a valid hostname.")
+    return cleaned
+
+
+def normalize_github_repo(raw_repo: str | None) -> str:
     cleaned = (raw_repo or "").strip()
     if not cleaned:
         return ""
@@ -48,126 +61,115 @@ def _normalize_github_repo(raw_repo: str | None) -> str:
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
     cleaned = cleaned.strip("/")
-    if not _GITHUB_REPO_RE.match(cleaned):
-        return ""
-    return cleaned
+    return cleaned if _GITHUB_REPO_RE.match(cleaned) else ""
+
+
+def normalize_source_priority(raw: list[str] | tuple[str, ...] | None) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in raw or DEFAULT_SOURCE_PRIORITY:
+        token = str(item).strip().lower()
+        if token in VALID_SOURCES and token not in seen:
+            seen.add(token)
+            ordered.append(token)
+    for fallback in DEFAULT_SOURCE_PRIORITY:
+        if fallback not in seen:
+            ordered.append(fallback)
+    return ordered
 
 
 @dataclass
 class NodeConfig:
+    """Melora Node v3.0 configuration (strict schema_version=3, no v2 shims)."""
+
     worker_url: str
     key_id: str
-    hostname: str
+    device_name: str
+    vault_dir: str = field(default_factory=lambda: str(default_vault_dir()))
+    mirror_playlists: bool = True
+    write_m3u8: bool = False
+    lossless_enabled: bool = True
+    mirror_manifest_url: str = ""
+    source_priority: list[str] = field(default_factory=lambda: list(DEFAULT_SOURCE_PRIORITY))
+    auto_upgrade_lossless: bool = True
+    prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
+    enable_musicbrainz: bool = False
     cookies_browser: str | None = None
     cookies_file: str | None = None
-    local_library_dir: str | None = None
-    lossless_watch_dir: str | None = None
-    mirror_local_library: bool = True
-    local_library_layout: str = "playlist"
-    enable_musicbrainz_enrichment: bool = False
-    prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
-    auto_upgrade_local_lossless: bool = True
-    sync_local_playlists: bool = True
-    write_m3u8: bool = False
-    external_cli_command: str = ""
-    external_cli_timeout_sec: int = DEFAULT_PROVIDER_TIMEOUT_SEC
+    theme: str = "system"
+    minimize_to_tray: bool = True
     github_repo: str = ""
     auto_check_updates: bool = True
+    schema_version: int = SCHEMA_VERSION
+
+    @property
+    def hostname(self) -> str:
+        """Worker protocol alias for device_name."""
+        return self.device_name
 
     def __post_init__(self) -> None:
-        self.worker_url = _validate_worker_url(self.worker_url)
-        if self.local_library_layout not in VALID_LIBRARY_LAYOUTS:
-            self.local_library_layout = "playlist"
+        self.schema_version = SCHEMA_VERSION
+        self.worker_url = validate_worker_url(self.worker_url)
+        self.key_id = str(self.key_id).strip()
+        if not self.key_id:
+            raise ValueError("key_id must not be empty.")
+        self.device_name = (self.device_name or "").strip() or socket.gethostname()
+        vault_clean = (self.vault_dir or "").strip()
+        self.vault_dir = str(Path(vault_clean).expanduser()) if vault_clean else str(default_vault_dir())
+        self.mirror_manifest_url = validate_manifest_url(self.mirror_manifest_url)
+        self.source_priority = normalize_source_priority(self.source_priority)
         try:
             depth = int(self.prefetch_depth)
         except (TypeError, ValueError):
             depth = DEFAULT_PREFETCH_DEPTH
         self.prefetch_depth = max(MIN_PREFETCH_DEPTH, min(MAX_PREFETCH_DEPTH, depth))
-        self.lossless_watch_dir = (self.lossless_watch_dir or "").strip() or None
-        self.external_cli_command = (self.external_cli_command or "").strip()
-        try:
-            timeout_s = int(self.external_cli_timeout_sec)
-        except (TypeError, ValueError):
-            timeout_s = DEFAULT_PROVIDER_TIMEOUT_SEC
-        self.external_cli_timeout_sec = max(
-            MIN_PROVIDER_TIMEOUT_SEC, min(MAX_PROVIDER_TIMEOUT_SEC, timeout_s)
-        )
-        self.github_repo = _normalize_github_repo(self.github_repo)
+        self.cookies_browser = (self.cookies_browser or "").strip() or None
+        self.cookies_file = (self.cookies_file or "").strip() or None
+        self.theme = self.theme if self.theme in VALID_THEMES else "system"
+        self.github_repo = normalize_github_repo(self.github_repo)
 
     @classmethod
     def exists(cls) -> bool:
-        return CONFIG_FILE.exists()
+        return CONFIG_FILE.is_file()
 
     @classmethod
     def load(cls) -> NodeConfig:
-        if not CONFIG_FILE.exists():
+        if not CONFIG_FILE.is_file():
             raise FileNotFoundError(
-                f"Melora node is not initialized ({CONFIG_FILE} missing). Run `melora-node init` first."
+                f"Melora Node v3 is not paired yet ({CONFIG_FILE} missing)."
             )
-        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
-        browser = str(raw.get("cookies_browser") or "").strip() or None
-        cookie_path = str(raw.get("cookies_file") or "").strip() or None
-        if "local_library_dir" in raw:
-            local_dir = str(raw.get("local_library_dir") or "").strip() or None
-        else:
-            local_dir = str(default_cache_dir())
-        watch_dir = str(raw.get("lossless_watch_dir") or "").strip() or None
-        mirror_raw = raw.get("mirror_local_library")
-        mirror = True if mirror_raw is None else bool(mirror_raw)
-        layout = str(raw.get("local_library_layout") or "playlist").strip().lower()
-        mb_enrich = bool(raw.get("enable_musicbrainz_enrichment", False))
-        prefetch_raw = raw.get("prefetch_depth", DEFAULT_PREFETCH_DEPTH)
-        auto_up_raw = raw.get("auto_upgrade_local_lossless")
-        auto_up = True if auto_up_raw is None else bool(auto_up_raw)
-        sync_pl_raw = raw.get("sync_local_playlists")
-        sync_pl = True if sync_pl_raw is None else bool(sync_pl_raw)
-        write_m3u8 = bool(raw.get("write_m3u8", False))
-        ext_cmd = str(raw.get("external_cli_command") or "").strip()
-        ext_timeout = raw.get("external_cli_timeout_sec", DEFAULT_PROVIDER_TIMEOUT_SEC)
-        github_repo = str(raw.get("github_repo") or "").strip()
-        auto_check_raw = raw.get("auto_check_updates")
-        auto_check = True if auto_check_raw is None else bool(auto_check_raw)
+        raw: dict[str, Any] = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if raw.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported config schema version {raw.get('schema_version')!r}; expected {SCHEMA_VERSION}."
+            )
         return cls(
             worker_url=str(raw["worker_url"]),
             key_id=str(raw["key_id"]),
-            hostname=str(raw.get("hostname") or socket.gethostname()),
-            cookies_browser=browser,
-            cookies_file=cookie_path,
-            local_library_dir=local_dir,
-            lossless_watch_dir=watch_dir,
-            mirror_local_library=mirror,
-            local_library_layout=layout,
-            enable_musicbrainz_enrichment=mb_enrich,
-            prefetch_depth=prefetch_raw,
-            auto_upgrade_local_lossless=auto_up,
-            sync_local_playlists=sync_pl,
-            write_m3u8=write_m3u8,
-            external_cli_command=ext_cmd,
-            external_cli_timeout_sec=ext_timeout,
-            github_repo=github_repo,
-            auto_check_updates=auto_check,
+            device_name=str(raw.get("device_name") or socket.gethostname()),
+            vault_dir=str(raw.get("vault_dir") or default_vault_dir()),
+            mirror_playlists=bool(raw.get("mirror_playlists", True)),
+            write_m3u8=bool(raw.get("write_m3u8", False)),
+            lossless_enabled=bool(raw.get("lossless_enabled", True)),
+            mirror_manifest_url=str(raw.get("mirror_manifest_url") or ""),
+            source_priority=list(raw.get("source_priority") or DEFAULT_SOURCE_PRIORITY),
+            auto_upgrade_lossless=bool(raw.get("auto_upgrade_lossless", True)),
+            prefetch_depth=int(raw.get("prefetch_depth", DEFAULT_PREFETCH_DEPTH)),
+            enable_musicbrainz=bool(raw.get("enable_musicbrainz", False)),
+            cookies_browser=raw.get("cookies_browser"),
+            cookies_file=raw.get("cookies_file"),
+            theme=str(raw.get("theme") or "system"),
+            minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
+            github_repo=str(raw.get("github_repo") or ""),
+            auto_check_updates=bool(raw.get("auto_check_updates", True)),
         )
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        defaults: dict[str, object] = {
-            "mirror_local_library": True,
-            "local_library_layout": "playlist",
-            "enable_musicbrainz_enrichment": False,
-            "prefetch_depth": DEFAULT_PREFETCH_DEPTH,
-            "auto_upgrade_local_lossless": True,
-            "sync_local_playlists": True,
-            "write_m3u8": False,
-            "external_cli_command": "",
-            "external_cli_timeout_sec": DEFAULT_PROVIDER_TIMEOUT_SEC,
-            "github_repo": "",
-            "auto_check_updates": True,
-        }
-        payload: dict[str, object] = {}
-        for k, v in asdict(self).items():
-            if k == "local_library_dir":
-                payload[k] = "" if v is None else v
-                continue
-            if v is not None and not (k in defaults and v == defaults[k]):
-                payload[k] = v
-        CONFIG_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        payload = self.to_public_dict()
+        tmp = CONFIG_FILE.with_name(f".{CONFIG_FILE.name}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(CONFIG_FILE)
