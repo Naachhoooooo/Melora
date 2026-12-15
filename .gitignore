@@ -26,6 +26,8 @@ worker/dist/
 desktop/node_modules/
 desktop/dist/
 desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/src-tauri/gen/
 
 # Python / Local Node
 melora-node.exe

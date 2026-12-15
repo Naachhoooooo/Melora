@@ -40,6 +40,7 @@ ALLOWED_ORIGINS: frozenset[str] = frozenset(
         "tauri://localhost",
         "http://tauri.localhost",
         "https://tauri.localhost",
+        "https://appassets.androidplatform.net",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:1420",
@@ -560,7 +561,7 @@ class SidecarController:
 
 
 class SidecarServer:
-    """Loopback-only authenticated HTTP + SSE server (127.0.0.1, non-wildcard Origin, Bearer token)."""
+    """Authenticated HTTP + SSE server (loopback-only by default; explicit opt-in for LAN/Termux)."""
 
     def __init__(
         self,
@@ -569,12 +570,15 @@ class SidecarServer:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
+        allow_remote: bool = False,
     ) -> None:
-        if host not in ("127.0.0.1", "localhost"):
+        clean_host = (host or "127.0.0.1").strip()
+        if not allow_remote and clean_host not in ("127.0.0.1", "localhost"):
             raise ValueError("Sidecar server must bind exclusively to loopback (127.0.0.1).")
         self.controller = controller
         self._token = token
-        self.host = "127.0.0.1"
+        self.host = "127.0.0.1" if clean_host == "localhost" else clean_host
+        self.allow_remote = allow_remote
         self.requested_port = port
         self.bound_port: int = 0
         self._server: asyncio.AbstractServer | None = None
@@ -808,6 +812,9 @@ class SidecarServer:
     ) -> tuple[int, str, dict[str, Any]]:
         ctrl = self.controller
         try:
+            if method == "GET" and path == "/api/health":
+                return 200, "OK", {"ok": True, "version": __version__, "state": ctrl.state}
+
             if method == "GET" and path == "/api/bootstrap":
                 return 200, "OK", ctrl.get_bootstrap()
 
@@ -914,25 +921,36 @@ def _read_token_from_stdin() -> str:
 
 async def run_sidecar(
     *,
+    host: str = "127.0.0.1",
     port: int = 0,
     token: str | None = None,
     token_stdin: bool = False,
     emit_token: bool = False,
+    allow_remote: bool = False,
 ) -> None:
-    resolved_token = token or ""
+    resolved_token = (token or "").strip()
     if token_stdin:
         resolved_token = _read_token_from_stdin()
     elif not resolved_token:
         resolved_token = os.environ.get("MELORA_SIDECAR_TOKEN", "").strip()
     if not resolved_token:
         resolved_token = secrets.token_hex(32)
+    elif len(resolved_token) < 16:
+        raise ValueError("Sidecar Bearer token must be at least 16 characters.")
 
     controller = SidecarController()
-    server = SidecarServer(controller, resolved_token, port=port)
+    server = SidecarServer(
+        controller,
+        resolved_token,
+        host=host,
+        port=port,
+        allow_remote=allow_remote,
+    )
     bound_port = await server.start()
 
     ready_payload: dict[str, Any] = {
         "ready": True,
+        "host": server.host,
         "port": bound_port,
         "version": __version__,
     }
@@ -959,7 +977,24 @@ async def run_sidecar(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=f"Melora Node v{__version__} local sidecar server")
-    parser.add_argument("--port", type=int, default=0, help="Loopback TCP port (0 = ephemeral)")
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Bind interface (default 127.0.0.1; pass --allow-remote to bind 0.0.0.0 for LAN/Android)",
+    )
+    parser.add_argument("--port", type=int, default=0, help="TCP port (0 = ephemeral)")
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Explicit Bearer token (>= 16 chars) for headless LAN/Termux mode",
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding to non-loopback interfaces (e.g. 0.0.0.0) for Android Companion access",
+    )
     parser.add_argument(
         "--token-stdin",
         action="store_true",
@@ -968,15 +1003,18 @@ def main() -> None:
     parser.add_argument(
         "--emit-token",
         action="store_true",
-        help="Include generated token in stdout JSON handshake (for local CLI dev only)",
+        help="Include generated token in stdout JSON handshake (for local CLI/Android pairing)",
     )
     args = parser.parse_args()
     try:
         asyncio.run(
             run_sidecar(
+                host=args.host,
                 port=args.port,
+                token=args.token,
                 token_stdin=args.token_stdin,
                 emit_token=args.emit_token,
+                allow_remote=args.allow_remote,
             )
         )
     except KeyboardInterrupt:

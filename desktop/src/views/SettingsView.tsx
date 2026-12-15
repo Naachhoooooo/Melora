@@ -11,6 +11,7 @@ interface SettingsViewProps {
   snapshot: LiveSnapshot;
   onConfigSaved: (nextConfig: NodeConfig, nextSources: SourcesPayload) => void;
   onResetPairing: () => void;
+  onDisconnectRemote?: () => void;
 }
 
 export function SettingsView({
@@ -20,6 +21,7 @@ export function SettingsView({
   snapshot,
   onConfigSaved,
   onResetPairing,
+  onDisconnectRemote,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<NodeConfig>(config);
   const [saving, setSaving] = useState(false);
@@ -124,6 +126,26 @@ export function SettingsView({
                 Cloudflare Worker control plane and Ed25519 device identity.
               </p>
             </div>
+
+            {onDisconnectRemote ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg border border-[#E5E7EB] dark:border-[#232832] bg-[#FAFAFA] dark:bg-[#0D0F12]">
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium text-[#374151] dark:text-[#D1D5DB]">
+                    Connected Remote Node
+                  </div>
+                  <div className="font-mono-num text-[12px] text-[#6B7280] dark:text-[#9CA3AF] truncate">
+                    {bridge.remoteUrl}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDisconnectRemote}
+                  className="h-8 px-3 rounded-md text-[12.5px] font-medium whitespace-nowrap border border-[#E5E7EB] dark:border-[#2A303C] bg-[#FFFFFF] dark:bg-[#14171D] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#F3F4F6] dark:hover:bg-[#1E232D] transition-colors"
+                >
+                  Switch Node
+                </button>
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>

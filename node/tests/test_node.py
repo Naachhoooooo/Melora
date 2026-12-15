@@ -503,7 +503,15 @@ async def test_sidecar_enforces_bearer_token_and_origin_allowlist(tmp_path: Path
             assert "sources" in data
             assert r_ok.headers.get("access-control-allow-origin") == "tauri://localhost"
 
-            # 4. Connect Qobuz credential -> stored safely, never leaked in response
+            # 4. Authenticated /api/health -> 200
+            r_health = await client.get(
+                f"{base_url}/api/health",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert r_health.status_code == 200
+            assert r_health.json()["ok"] is True
+
+            # 5. Connect Qobuz credential -> stored safely, never leaked in response
             r_qobuz = await client.post(
                 f"{base_url}/api/sources/accounts/qobuz",
                 headers={"Authorization": f"Bearer {token}"},
@@ -513,6 +521,10 @@ async def test_sidecar_enforces_bearer_token_and_origin_allowlist(tmp_path: Path
             body_text = r_qobuz.text
             assert "secret_tok_999" not in body_text
             assert r_qobuz.json()["accounts"]["qobuz"]["connected"] is True
+
+        # Non-loopback binding rejected unless allow_remote=True
+        with pytest.raises(ValueError):
+            SidecarServer(ctrl, token, host="0.0.0.0", port=0)
     finally:
         await server.stop()
 

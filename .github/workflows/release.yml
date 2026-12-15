@@ -1,4 +1,4 @@
-name: Release Melora Node v3.0 Desktop
+name: Release Melora Node v3.0
 
 on:
   push:
@@ -17,26 +17,26 @@ on:
 
 concurrency:
   group: release-${{ inputs.tag_name || github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build Tauri Desktop (${{ matrix.target }})
+  build-desktop:
+    name: Build Desktop + Bundled Engine (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             target: windows-x64
+            bundles: nsis
           - os: ubuntu-latest
             target: linux-x64
-          - os: macos-latest
-            target: macos-universal
+            bundles: deb,appimage
     steps:
       - uses: actions/checkout@v4
 
@@ -46,48 +46,195 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: node/pyproject.toml
+
       - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
 
       - name: Install Linux Tauri v2 system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            wget \
+            file \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
             librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            libgtk-3-dev \
             patchelf \
             ffmpeg
+
+      - name: Build bundled Python sidecar binary
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./node pyinstaller
+          python node/scripts/build_sidecar.py
+          ls -lh desktop/src-tauri/binaries
 
       - name: Install desktop frontend dependencies
         working-directory: desktop
         run: npm ci
 
-      - name: Typecheck and build desktop frontend
+      - name: Build Tauri v2 installer bundle
         working-directory: desktop
-        run: npm run build
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          npx @tauri-apps/cli@2 build \
+            --config src-tauri/tauri.desktop.conf.json \
+            --bundles ${{ matrix.bundles }}
 
-      - name: Build Tauri v2 desktop bundle
-        working-directory: desktop
-        run: npx @tauri-apps/cli@2 build
-
-      - name: Collect release installers
+      - name: Collect desktop installers
         shell: bash
         run: |
           mkdir -p release-assets
           find desktop/src-tauri/target/release/bundle -type f \
-            \( -name "*.msi" -o -name "*.exe" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.dmg" \) \
+            \( -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) \
             -exec cp {} release-assets/ \;
-          ls -la release-assets
+          ls -lh release-assets
+          test -n "$(ls -A release-assets)"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: melora-node-desktop-${{ matrix.target }}
+          name: melora-node-${{ matrix.target }}
+          path: release-assets/*
+
+  build-android:
+    name: Build Android APK (android-arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and SDK build tools
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.0.11902837" "build-tools;34.0.0" "platforms;android-34"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.0.11902837" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/27.0.11902837" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+          key: android-arm64
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Initialize Tauri v2 Android project and launcher icons
+        working-directory: desktop
+        shell: bash
+        run: |
+          npx @tauri-apps/cli@2 android init --ci
+          npx @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          if "usesCleartextTraffic" not in text:
+              text = text.replace(
+                  "<application",
+                  '<application android:usesCleartextTraffic="true"',
+                  1,
+              )
+              manifest.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Build Android arm64 APK
+        working-directory: desktop
+        run: npx @tauri-apps/cli@2 android build --apk --target aarch64
+
+      - name: Align and sign release APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p release-assets
+          RAW_APK="$(find desktop/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          if [ -z "$RAW_APK" ]; then
+            echo "Error: no APK produced by Tauri Android build"
+            exit 1
+          fi
+          echo "Found built APK: $RAW_APK"
+
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/34.0.0"
+          ALIGNED_APK="${RUNNER_TEMP}/melora-aligned.apk"
+          SIGNED_APK="release-assets/Melora-Node-android-arm64.apk"
+
+          "${BUILD_TOOLS}/zipalign" -f -v -p 4 "$RAW_APK" "$ALIGNED_APK" >/dev/null
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            KEYSTORE_PATH="${RUNNER_TEMP}/ci-release.keystore"
+            KEY_ALIAS="melora"
+            KEY_PASS="melora-ci-release-key"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$KEY_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Melora Node, OU=Release, O=Melora, C=US"
+          fi
+
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:${KEY_PASS}" \
+            --key-pass "pass:${KEY_PASS}" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "${BUILD_TOOLS}/apksigner" verify "$SIGNED_APK"
+          ls -lh release-assets
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melora-node-android-arm64
           path: release-assets/*
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-desktop, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)

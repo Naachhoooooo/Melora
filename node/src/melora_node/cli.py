@@ -293,16 +293,32 @@ def cmd_vault(
 
 @app.command("sidecar")
 def cmd_sidecar(
-    port: int = typer.Option(0, "--port", help="Loopback TCP port (0 = ephemeral)"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind interface (default 127.0.0.1)"),
+    port: int = typer.Option(0, "--port", help="TCP port (0 = ephemeral)"),
+    token: str | None = typer.Option(
+        None, "--token", help="Explicit Bearer token (>= 16 chars) for Android Companion / Termux"
+    ),
+    allow_remote: bool = typer.Option(
+        False, "--allow-remote", help="Allow binding to non-loopback interfaces (e.g. 0.0.0.0)"
+    ),
     token_stdin: bool = typer.Option(
         False, "--token-stdin", help="Read per-launch Bearer token from stdin (TOKEN=<hex>)"
     ),
     emit_token: bool = typer.Option(
-        False, "--emit-token", help="Include generated token in stdout JSON handshake (dev only)"
+        False, "--emit-token", help="Include generated token in stdout JSON handshake"
     ),
 ) -> None:
-    """Run the authenticated localhost HTTP + SSE sidecar server for the Tauri v2 desktop app."""
-    asyncio.run(run_sidecar(port=port, token_stdin=token_stdin, emit_token=emit_token))
+    """Run the authenticated HTTP + SSE sidecar server for Melora desktop and Android apps."""
+    asyncio.run(
+        run_sidecar(
+            host=host,
+            port=port,
+            token=token,
+            token_stdin=token_stdin,
+            emit_token=emit_token,
+            allow_remote=allow_remote,
+        )
+    )
 
 
 async def _run_headless(cfg: NodeConfig, watch: bool) -> list[str]:

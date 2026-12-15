@@ -30,7 +30,10 @@ type EventListener = <K extends keyof BridgeEventMap>(
 interface SidecarConn {
   url: string;
   token: string;
+  platform?: "desktop" | "android" | "ios";
 }
+
+const REMOTE_NODE_STORAGE_KEY = "melora_v3_remote_node";
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -864,13 +867,48 @@ export class NodeBridge {
   private preview: LocalPreviewDriver | null = null;
   private sseAbort: AbortController | null = null;
   private listeners = new Set<EventListener>();
-  public mode: "sidecar" | "preview" = "preview";
+  public mode: "sidecar" | "remote" | "preview" | "disconnected" = "preview";
+  public platform: "desktop" | "android" | "ios" | "browser" = "browser";
 
-  async init(): Promise<BootstrapPayload> {
+  get remoteUrl(): string {
+    return this.conn?.url ?? "";
+  }
+
+  getSavedRemoteConn(): SidecarConn | null {
+    try {
+      const raw = localStorage.getItem(REMOTE_NODE_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<SidecarConn>;
+      if (typeof parsed.url === "string" && typeof parsed.token === "string" && parsed.url && parsed.token) {
+        return { url: parsed.url, token: parsed.token };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveRemoteConn(conn: SidecarConn | null) {
+    try {
+      if (!conn) {
+        localStorage.removeItem(REMOTE_NODE_STORAGE_KEY);
+      } else {
+        localStorage.setItem(
+          REMOTE_NODE_STORAGE_KEY,
+          JSON.stringify({ url: conn.url, token: conn.token })
+        );
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  async init(): Promise<BootstrapPayload | null> {
     if (isTauriRuntime()) {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const conn = await invoke<SidecarConn>("get_sidecar_connection");
+        this.platform = conn?.platform ?? "desktop";
         if (conn && conn.url && conn.token) {
           this.conn = conn;
           this.mode = "sidecar";
@@ -878,16 +916,88 @@ export class NodeBridge {
           return this.request<BootstrapPayload>("GET", "/api/bootstrap");
         }
       } catch (err) {
-        console.warn("Tauri sidecar IPC unavailable, falling back to preview mode:", err);
+        console.warn("Tauri sidecar IPC unavailable:", err);
       }
+
+      // On Android (or desktop when local sidecar isn't running), attempt saved remote node
+      const saved = this.getSavedRemoteConn();
+      if (saved) {
+        try {
+          return await this.connectRemoteNode(saved.url, saved.token);
+        } catch {
+          // Fall through to manual RemoteConnectView
+        }
+      }
+
+      this.conn = null;
+      this.mode = "disconnected";
+      return null;
     }
 
+    this.platform = "browser";
     this.mode = "preview";
     this.preview = new LocalPreviewDriver();
     this.preview.subscribe((type, payload) => {
       for (const fn of this.listeners) fn(type, payload);
     });
     return this.preview.bootstrap();
+  }
+
+  async connectRemoteNode(rawUrl: string, rawToken: string): Promise<BootstrapPayload> {
+    const cleanUrl = rawUrl.trim().replace(/\/+$/, "");
+    const cleanToken = rawToken.trim();
+
+    let parsed: URL;
+    try {
+      parsed = new URL(cleanUrl);
+    } catch {
+      throw new Error("Enter a valid Node URL (e.g. http://192.168.1.25:8765)");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Node URL must start with http:// or https://");
+    }
+    if (cleanToken.length < 16) {
+      throw new Error("Bearer token must be at least 16 characters.");
+    }
+
+    let healthResp: Response;
+    try {
+      healthResp = await fetch(`${cleanUrl}/api/health`, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+        },
+      });
+    } catch {
+      throw new Error(`Could not reach Melora Node at ${cleanUrl}. Check that the sidecar is running.`);
+    }
+
+    if (healthResp.status === 401) {
+      throw new Error("Invalid Bearer token. Copy the exact token printed by melora-node sidecar.");
+    }
+    if (healthResp.status === 403) {
+      throw new Error("Node rejected this app origin. Upgrade the remote melora-node to v3.0+.");
+    }
+    if (!healthResp.ok) {
+      throw new Error(`Node health check failed with HTTP ${healthResp.status}.`);
+    }
+
+    this.conn = { url: cleanUrl, token: cleanToken, platform: this.platform === "browser" ? undefined : this.platform };
+    this.preview = null;
+    this.mode = "remote";
+    this.saveRemoteConn(this.conn);
+    this.startAuthenticatedSse();
+    return this.request<BootstrapPayload>("GET", "/api/bootstrap");
+  }
+
+  disconnectRemoteNode() {
+    if (this.sseAbort) {
+      this.sseAbort.abort();
+      this.sseAbort = null;
+    }
+    this.conn = null;
+    this.mode = "disconnected";
+    this.saveRemoteConn(null);
   }
 
   subscribe(fn: EventListener): () => void {

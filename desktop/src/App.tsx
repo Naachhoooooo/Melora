@@ -15,6 +15,7 @@ import type {
 } from "./types/node";
 import { LibraryView } from "./views/LibraryView";
 import { OnboardingView } from "./views/OnboardingView";
+import { RemoteConnectView } from "./views/RemoteConnectView";
 import { SettingsView } from "./views/SettingsView";
 import { SourcesView } from "./views/SourcesView";
 import { SyncView } from "./views/SyncView";
@@ -29,6 +30,7 @@ export function App() {
   const bridge = useMemo(() => new NodeBridge(), []);
   const [boot, setBoot] = useState<BootstrapPayload | null>(null);
   const [bootError, setBootError] = useState("");
+  const [needsRemoteConnect, setNeedsRemoteConnect] = useState(false);
   const [nav, setNav] = useState<NavSection>("sync");
 
   const [paired, setPaired] = useState(false);
@@ -86,22 +88,31 @@ export function App() {
       }
     });
 
+    const hydrateBootstrap = (data: BootstrapPayload) => {
+      setNeedsRemoteConnect(false);
+      setBoot(data);
+      setPaired(data.paired);
+      setConfig(data.config);
+      setRegistrationString(data.registration_string || "");
+      setState(data.state);
+      setHandshake(data.handshake);
+      setSnapshot(data.snapshot);
+      setEvents(data.events || []);
+      setLastSummary(data.last_summary);
+      setSources(data.sources);
+      if (data.config?.theme) {
+        setThemePref(data.config.theme);
+      }
+    };
+
     bridge
       .init()
       .then((data) => {
-        setBoot(data);
-        setPaired(data.paired);
-        setConfig(data.config);
-        setRegistrationString(data.registration_string || "");
-        setState(data.state);
-        setHandshake(data.handshake);
-        setSnapshot(data.snapshot);
-        setEvents(data.events || []);
-        setLastSummary(data.last_summary);
-        setSources(data.sources);
-        if (data.config?.theme) {
-          setThemePref(data.config.theme);
+        if (!data) {
+          setNeedsRemoteConnect(true);
+          return;
         }
+        hydrateBootstrap(data);
       })
       .catch((err) => {
         setBootError(err instanceof Error ? err.message : "Failed to initialize Melora Node");
@@ -183,6 +194,43 @@ export function App() {
     }
   }, [bridge]);
 
+  const handleRemoteConnected = useCallback((data: BootstrapPayload) => {
+    setNeedsRemoteConnect(false);
+    setBootError("");
+    setBoot(data);
+    setPaired(data.paired);
+    setConfig(data.config);
+    setRegistrationString(data.registration_string || "");
+    setState(data.state);
+    setHandshake(data.handshake);
+    setSnapshot(data.snapshot);
+    setEvents(data.events || []);
+    setLastSummary(data.last_summary);
+    setSources(data.sources);
+    if (data.config?.theme) {
+      setThemePref(data.config.theme);
+    }
+  }, []);
+
+  const handleDisconnectRemote = useCallback(() => {
+    bridge.disconnectRemoteNode();
+    setBoot(null);
+    setConfig(null);
+    setSnapshot(null);
+    setSources(null);
+    setNeedsRemoteConnect(true);
+  }, [bridge]);
+
+  if (needsRemoteConnect) {
+    return (
+      <RemoteConnectView
+        bridge={bridge}
+        platform={bridge.platform}
+        onConnected={handleRemoteConnected}
+      />
+    );
+  }
+
   if (bootError) {
     return (
       <div className="h-full flex items-center justify-center p-8 bg-[#FAFAFA] dark:bg-[#0D0F12]">
@@ -222,7 +270,7 @@ export function App() {
   }
 
   return (
-    <div className="h-full w-full flex overflow-hidden bg-[#FAFAFA] dark:bg-[#0D0F12]">
+    <div className="h-full w-full flex flex-col-reverse md:flex-row overflow-hidden bg-[#FAFAFA] dark:bg-[#0D0F12]">
       <Sidebar
         active={nav}
         onSelect={setNav}
@@ -232,7 +280,7 @@ export function App() {
         onToggleTheme={handleToggleThemeQuick}
       />
 
-      <main className="flex-1 min-w-0 h-full overflow-hidden">
+      <main className="flex-1 min-w-0 min-h-0 h-full overflow-hidden">
         {nav === "sync" ? (
           <SyncView
             config={config}
@@ -272,6 +320,7 @@ export function App() {
               setThemePref(nextConfig.theme);
             }}
             onResetPairing={handleResetPairing}
+            onDisconnectRemote={bridge.mode === "remote" ? handleDisconnectRemote : undefined}
           />
         )}
       </main>
