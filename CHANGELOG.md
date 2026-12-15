@@ -4,6 +4,24 @@ All notable changes to Melora are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-15
+
+### Added
+- **Hybrid Lossless Audio Engine (`node/src/melora_node/engine/lossless/`)**:
+  - Automatic cross-platform ID resolution (`CrossPlatformResolver`) via Songlink/Odesli + Deezer ISRC fallback cached in `~/.melora/v3/cache.db`.
+  - Zero-config lossless mirror pool (`MirrorPool`) with latency sorting, adaptive exponential circuit breaker, optional HTTPS JSON manifest, and SSRF validation.
+  - Optional first-party official accounts (`OfficialAccountPool`) supporting Tidal OAuth Device Code, Qobuz tokens, and Deezer ARL stored strictly in OS Keyring.
+  - True lossless integrity verification (`verify_lossless_flac`) enforcing `fLaC` magic header, `>= 16-bit / 44.1 kHz`, duration tolerance, and `ffmpeg` decode checks.
+- **Dual FLAC / ALAC Output Pipeline (`node/src/melora_node/engine/media.py`, `local_lib.py`, `sync_pipeline.py`)**:
+  - Archives verified, richly tagged native `.flac` masters locally in `~/.melora/v3/vault` while encoding **16-bit / 44.1 kHz ALAC `.m4a`** (`<= 48 MB`, stepping down to AAC only for oversized tracks) for Telegram upload.
+- **Tauri v2 + React + Tailwind CSS v4 Desktop App (`desktop/`) & Authenticated Sidecar (`node/src/melora_node/sidecar.py`)**:
+  - Clean-slate Swiss-minimal desktop UI with 4 focused screens (**Sync**, **Sources**, **Library**, **Settings**), Light/Dark themes, inline Telegram handshake banner, live SSE progress, collapsible activity drawer, searchable FLAC vault explorer, and native system tray.
+  - Loopback-only (`127.0.0.1`) HTTP + SSE Python sidecar authenticated with per-launch 256-bit Bearer tokens passed via stdin and strict non-wildcard origin allowlists.
+
+### Removed
+- **Clean-Slate v3.0 Break (Zero v2 Node Backward Compatibility)**:
+  - Removed legacy Tkinter GUI (`gui/`), legacy external CLI provider / plugin loader (`engine/providers/`), PyInstaller Tkinter updater (`updater.py`, `node/packaging/`), and v2 config migration shims while keeping Cloudflare Worker (`worker/`) 100% wire-compatible.
+
 ## [2.3.2] - 2026-12-15
 
 ### Added

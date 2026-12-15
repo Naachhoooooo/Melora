@@ -22,7 +22,7 @@ from melora_node.auth import Ed25519KeyStore, ProviderCredentialStore, SessionVa
 from melora_node.cache import LocalCacheDB
 from melora_node.config import SCHEMA_VERSION, NodeConfig, validate_manifest_url
 from melora_node.engine.bundler import ExistingTrackRef, TargetTrackRef, plan_bundle_update
-from melora_node.engine.local_lib import LocalLibraryIndex, archive_file
+from melora_node.engine.local_lib import LocalLibraryIndex
 from melora_node.engine.lossless.mirrors import MirrorPool, _extract_stream_url_from_json
 from melora_node.engine.lossless.resolver import CrossPlatformResolver, ResolvedTrackIds
 from melora_node.engine.lossless.verifier import verify_lossless_flac
@@ -344,10 +344,11 @@ def test_flac_verifier_and_dual_flac_alac_output(
     # 1. Fake text file must fail FLAC magic header verification
     fake = tmp_path / "fake.flac"
     fake.write_bytes(b"NOT_A_FLAC_FILE_AT_ALL" * 100)
-    bad = verify_lossless_flac(fake, expected_duration_ms=2000)
-    assert not bad.ok
+    bad_info, bad_reason = verify_lossless_flac(fake, expected_duration_ms=2000)
+    assert bad_info is None
+    assert bad_reason
 
-    # 2. Generate real 24-bit/48kHz FLAC and verify dual output (tagged FLAC + 16-bit ALAC M4A)
+    # 2. Generate real 24-bit/48kHz stereo FLAC and verify dual output (tagged FLAC + 16-bit ALAC M4A)
     src_flac = tmp_path / "master_24bit.flac"
     subprocess.run(
         [
@@ -359,6 +360,8 @@ def test_flac_verifier_and_dual_flac_alac_output(
             "lavfi",
             "-i",
             "sine=frequency=440:duration=2",
+            "-ac",
+            "2",
             "-sample_fmt",
             "s32",
             "-ar",
@@ -367,9 +370,9 @@ def test_flac_verifier_and_dual_flac_alac_output(
         ],
         check=True,
     )
-    ok_check = verify_lossless_flac(src_flac, expected_duration_ms=2000)
-    assert ok_check.ok
-    assert ok_check.sample_rate == 48000
+    ok_info, ok_reason = verify_lossless_flac(src_flac, expected_duration_ms=2000)
+    assert ok_info is not None, ok_reason
+    assert ok_info.sample_rate == 48000
 
     track = CsvTrack(
         0,
@@ -386,6 +389,7 @@ def test_flac_verifier_and_dual_flac_alac_output(
         99,
         track,
         src_flac,
+        rich_metadata=False,
         source_spec="FLAC 24-bit · 48 kHz",
     )
     try:
@@ -406,10 +410,11 @@ def test_flac_verifier_and_dual_flac_alac_output(
 
         # Verify archiving preserves .flac and LocalLibraryIndex indexes it cleanly
         vault_root = tmp_path / "vault"
-        archived = archive_file(
-            prep.local_master_path,
+        vault_index = LocalLibraryIndex([])
+        archived = vault_index.archive_file(
             vault_root,
             track,
+            src_path=prep.local_master_path,
             playlist_name="Night Drive",
             layout="flat",
         )

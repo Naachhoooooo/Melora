@@ -8,10 +8,24 @@ Backup.zip
 melora_codebase.zip
 melora_full_codebase.txt
 
+# AI Agent Rules & Workspace Attachments
+AGENTS.md
+**/AGENTS.md
+CLAUDE.md
+.aistudio/
+.cursor/
+.claude/
+public/assets/aistudio/
+
 # Cloudflare / Wrangler
 worker/.wrangler/
 worker/node_modules/
 worker/dist/
+
+# Desktop (Tauri v2 + Vite)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
 
 # Python / Local Node
 melora-node.exe

@@ -8,7 +8,7 @@ version = "3.0.0"
 description = "Clean-slate Melora Node v3.0 lossless audio engine and authenticated sidecar for the Tauri desktop app"
 requires-python = ">=3.11"
 dependencies = [
-  "yt-dlp[default]>=2026.1.1",
+  "yt-dlp[default]>=2025.1.1",
   "ytmusicapi>=1.11.0",
   "rapidfuzz>=3.12.0",
   "mutagen>=1.47.0",
