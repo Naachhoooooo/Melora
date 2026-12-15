@@ -49,6 +49,8 @@ app.onError((err, c) => {
 
 app.notFound((c) => c.json({ error: "Not found" }, 404));
 
+app.get("/", (c) => c.json({ ok: true, service: "melora-worker" }));
+
 app.get("/health", (c) => c.json({ ok: true }));
 
 // One-time owner-authenticated setup endpoint (disabled unless dedicated SETUP_SECRET is configured)
