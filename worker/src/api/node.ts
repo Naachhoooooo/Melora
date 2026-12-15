@@ -39,8 +39,56 @@ import {
   formatFileSize,
   menuHeader,
   renderProgressBar,
+  renderStageChecklist,
   resolveSyncCardTargets,
+  type StageStep,
 } from "../bot/ui";
+
+const HARD_REBUILD_STEPS: readonly StageStep[] = [
+  { key: "downloading", label: "Downloading" },
+  { key: "converting", label: "Converting" },
+  { key: "uploading", label: "Uploading" },
+  { key: "creating_topic", label: "New Topic Creation" },
+  { key: "rotating_topic", label: "Topic Rotation" },
+  { key: "deleting_old_topic", label: "Old Topic Deletion" },
+];
+
+const SOFT_REBUILD_STEPS: readonly StageStep[] = [
+  { key: "creating_topic", label: "New Topic Creation" },
+  { key: "rotating_topic", label: "Topic Rotation" },
+  { key: "deleting_old_topic", label: "Old Topic Deletion" },
+];
+
+function resolveRebuildPhase(
+  jobType: string,
+  rawPhase: string | undefined,
+  rawStage: string | undefined
+): string {
+  const validKeys = new Set(
+    (jobType === "hard_rebuild" ? HARD_REBUILD_STEPS : SOFT_REBUILD_STEPS).map((s) => s.key)
+  );
+  const explicit = (rawPhase ?? "").trim().toLowerCase();
+  if (explicit && validKeys.has(explicit)) return explicit;
+
+  const low = (rawStage ?? "").toLowerCase();
+  if (low.includes("deleting old") || low.includes("old topic deletion") || low.includes("cleanup")) {
+    return "deleting_old_topic";
+  }
+  if (low.includes("rotat") || low.includes("republish") || low.includes("publishing")) {
+    return "rotating_topic";
+  }
+  if (low.includes("new topic") || low.includes("creating topic")) {
+    return "creating_topic";
+  }
+  if (jobType === "hard_rebuild") {
+    if (low.includes("upload")) return "uploading";
+    if (low.includes("convert") || low.includes("alac") || low.includes("tag") || low.includes("encod")) {
+      return "converting";
+    }
+    return "downloading";
+  }
+  return "creating_topic";
+}
 
 const SESSION_TTL_SEC = 4 * 3600;
 const LEASE_TTL_SEC = 180;
@@ -579,6 +627,7 @@ nodeApi.post("/heartbeat", async (c) => {
       playlist_total: number;
       queued_playlists?: number;
       stage: string;
+      phase?: string;
       track?: string;
       eta_label?: string;
       done: number;
@@ -597,6 +646,7 @@ nodeApi.post("/heartbeat", async (c) => {
   const pendingCmd = auth.session.pending_cmd;
 
   let prevJob: {
+    type: string;
     status: string;
     ingest_msg_id: number | null;
     payload_json: string | null;
@@ -604,10 +654,11 @@ nodeApi.post("/heartbeat", async (c) => {
   } | null = null;
   if (typeof body.job_id === "number" && Number.isSafeInteger(body.job_id)) {
     prevJob = await c.env.DB.prepare(
-      "SELECT status, ingest_msg_id, payload_json, progress_json FROM jobs WHERE id = ?"
+      "SELECT type, status, ingest_msg_id, payload_json, progress_json FROM jobs WHERE id = ?"
     )
       .bind(body.job_id)
       .first<{
+        type: string;
         status: string;
         ingest_msg_id: number | null;
         payload_json: string | null;
@@ -671,30 +722,70 @@ nodeApi.post("/heartbeat", async (c) => {
       if (targets.length === 0) return;
 
       const isPaused = Boolean(pr.paused) || jobSnapshot.status === "paused";
-      const remainingPlaylists =
-        typeof pr.queued_playlists === "number"
-          ? Math.max(0, pr.queued_playlists)
-          : Math.max(0, (pr.playlist_total ?? 0) - (pr.playlist_idx ?? 0));
-      const runningLabel = pr.track?.trim() ? pr.track.trim() : pr.stage;
+      const stageLabel = (pr.stage ?? "").trim() || "Working";
+      const trackLabel = (pr.track ?? "").trim();
       const etaLine = pr.eta_label?.trim() ? pr.eta_label.trim() : "Calculating...";
       const pauseReason =
         typeof pr.pause_reason === "string" ? pr.pause_reason.trim().slice(0, 180) : "";
-      const cardLines = [
-        `<b>Sync ${isPaused ? "Paused" : "in Progress"} · Job #${jobId}</b>`,
-        `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
-        `<b>Queued</b> · <code>${remainingPlaylists} playlist${remainingPlaylists === 1 ? "" : "s"}</code>`,
-        `<b>Running</b> · <code>${esc(runningLabel)}</code>`,
-        `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
-        `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
-      ];
-      if (isPaused && pauseReason) {
-        cardLines.push(`<b>Notice</b> · <i>${esc(pauseReason)}</i>`);
+
+      let cardLines: string[];
+      if (jobSnapshot.type === "hard_rebuild") {
+        const activePhase = resolveRebuildPhase("hard_rebuild", pr.phase, stageLabel);
+        cardLines = [
+          `<b>Hard Rebuild${isPaused ? " Paused" : ""} · Job #${jobId}</b>`,
+          `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
+          ...renderStageChecklist(HARD_REBUILD_STEPS, activePhase),
+          "",
+          `<b>Stage</b> · <code>${esc(stageLabel)}</code>`,
+          ...(trackLabel ? [`<b>Track</b> · <code>${esc(trackLabel)}</code>`] : []),
+          `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
+          `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
+        ];
+        if (isPaused && pauseReason) {
+          cardLines.push(`<b>Notice</b> · <i>${esc(pauseReason)}</i>`);
+        }
+        cardLines.push(
+          "",
+          `<b>Uploaded</b> · <code>${pr.uploaded}</code> · <b>Failed</b> · <code>${pr.failed}</code>`
+        );
+      } else if (jobSnapshot.type === "soft_rebuild") {
+        const activePhase = resolveRebuildPhase("soft_rebuild", pr.phase, stageLabel);
+        cardLines = [
+          `<b>Soft Rebuild${isPaused ? " Paused" : ""} · Job #${jobId}</b>`,
+          `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
+          ...renderStageChecklist(SOFT_REBUILD_STEPS, activePhase),
+          "",
+          `<b>Stage</b> · <code>${esc(stageLabel)}</code>`,
+          `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
+          `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
+        ];
+        if (isPaused && pauseReason) {
+          cardLines.push(`<b>Notice</b> · <i>${esc(pauseReason)}</i>`);
+        }
+      } else {
+        const remainingPlaylists =
+          typeof pr.queued_playlists === "number"
+            ? Math.max(0, pr.queued_playlists)
+            : Math.max(0, (pr.playlist_total ?? 0) - (pr.playlist_idx ?? 0));
+        cardLines = [
+          `<b>Sync ${isPaused ? "Paused" : "in Progress"} · Job #${jobId}</b>`,
+          `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
+          `<b>Queued</b> · <code>${remainingPlaylists} playlist${remainingPlaylists === 1 ? "" : "s"}</code>`,
+          `<b>Stage</b> · <code>${esc(stageLabel)}</code>`,
+          ...(trackLabel ? [`<b>Track</b> · <code>${esc(trackLabel)}</code>`] : []),
+          `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
+          `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
+        ];
+        if (isPaused && pauseReason) {
+          cardLines.push(`<b>Notice</b> · <i>${esc(pauseReason)}</i>`);
+        }
+        cardLines.push(
+          "",
+          `<b>Cached</b> · <code>${pr.cached}</code> · <b>Uploaded</b> · <code>${pr.uploaded}</code>`,
+          `<b>Removed</b> · <code>${pr.removed}</code> · <b>Failed</b> · <code>${pr.failed}</code>`
+        );
       }
-      cardLines.push(
-        "",
-        `<b>Cached</b> · <code>${pr.cached}</code> · <b>Uploaded</b> · <code>${pr.uploaded}</code>`,
-        `<b>Removed</b> · <code>${pr.removed}</code> · <b>Failed</b> · <code>${pr.failed}</code>`
-      );
+
       const html = cardLines.join("\n");
       const kb = new InlineKeyboard()
         .text(isPaused ? "Resume" : "Pause", `job:${isPaused ? "resume" : "pause"}:${jobId}`)
@@ -922,8 +1013,17 @@ nodeApi.post("/commit/playlist", async (c) => {
   const headerMsgId =
     isNonNegSafeInt(body.header_msg_id) && body.header_msg_id > 0 ? body.header_msg_id : null;
 
+  let inheritedDesc: string | null = null;
+  let inheritedIcon: string | null = null;
   const headStmts: D1PreparedStatement[] = [];
   if (prevSlug && prevSlug !== slug) {
+    const prevMeta = await c.env.DB.prepare(
+      "SELECT description, icon_custom_emoji_id FROM playlists WHERE slug = ?"
+    )
+      .bind(prevSlug)
+      .first<{ description: string | null; icon_custom_emoji_id: string | null }>();
+    inheritedDesc = prevMeta?.description ?? null;
+    inheritedIcon = prevMeta?.icon_custom_emoji_id ?? null;
     headStmts.push(
       c.env.DB.prepare("DELETE FROM playlists WHERE slug = ?").bind(prevSlug),
       c.env.DB.prepare(
@@ -936,10 +1036,12 @@ nodeApi.post("/commit/playlist", async (c) => {
       "UPDATE playlists SET frontend_thread_id = NULL WHERE frontend_thread_id = ? AND slug != ?"
     ).bind(body.frontend_thread_id, slug),
     c.env.DB.prepare(
-      `INSERT INTO playlists (slug, display_name, frontend_thread_id, header_msg_id, status, last_csv_sha256, track_count, total_size_bytes, last_synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO playlists (slug, display_name, description, icon_custom_emoji_id, frontend_thread_id, header_msg_id, status, last_csv_sha256, track_count, total_size_bytes, last_synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(slug) DO UPDATE SET
          display_name = excluded.display_name,
+         description = COALESCE(playlists.description, excluded.description),
+         icon_custom_emoji_id = COALESCE(playlists.icon_custom_emoji_id, excluded.icon_custom_emoji_id),
          frontend_thread_id = excluded.frontend_thread_id,
          header_msg_id = CASE
            WHEN excluded.header_msg_id IS NOT NULL THEN excluded.header_msg_id
@@ -954,6 +1056,8 @@ nodeApi.post("/commit/playlist", async (c) => {
     ).bind(
       slug,
       body.display_name,
+      inheritedDesc,
+      inheritedIcon,
       body.frontend_thread_id,
       headerMsgId,
       status,
@@ -1480,9 +1584,9 @@ nodeApi.post("/job/complete", async (c) => {
 
   const [{ groups: cfg, settings }, jobRow] = await Promise.all([
     getControlSettings(c.env.DB),
-    c.env.DB.prepare("SELECT ingest_msg_id, payload_json FROM jobs WHERE id = ?")
+    c.env.DB.prepare("SELECT type, ingest_msg_id, payload_json FROM jobs WHERE id = ?")
       .bind(body.job_id)
-      .first<{ ingest_msg_id: number | null; payload_json: string | null }>(),
+      .first<{ type: string; ingest_msg_id: number | null; payload_json: string | null }>(),
   ]);
 
   const bot = createBot(c.env);
@@ -1499,9 +1603,22 @@ nodeApi.post("/job/complete", async (c) => {
         : body.status === "aborted"
           ? "◐ Aborted"
           : "○ Failed";
+    const jobTitle =
+      jobRow?.type === "hard_rebuild"
+        ? `Hard Rebuild · Job #${body.job_id}`
+        : jobRow?.type === "soft_rebuild"
+          ? `Soft Rebuild · Job #${body.job_id}`
+          : `Melora › Ingest · Job #${body.job_id}`;
+    const doneSteps =
+      body.status === "done" && jobRow?.type === "hard_rebuild"
+        ? renderStageChecklist(HARD_REBUILD_STEPS, null, { allDone: true })
+        : body.status === "done" && jobRow?.type === "soft_rebuild"
+          ? renderStageChecklist(SOFT_REBUILD_STEPS, null, { allDone: true })
+          : [];
     const finalCard = [
-      `<b>Melora › Ingest · Job #${body.job_id}</b>`,
+      `<b>${jobTitle}</b>`,
       `<code>${statusDot} · ${esc(body.elapsed_label ?? "0s")}</code>`,
+      ...doneSteps,
       "",
       `<b>Delta</b> · <code>${body.summary.cached} cached · ${body.summary.uploaded} uploaded · ${body.summary.removed} removed · ${body.summary.failed} failed</code>`,
       `<b>Finished</b> · ${formatLiveRelativeTime(now)}`,

@@ -1,12 +1,13 @@
 import { Bot, Context, InlineKeyboard } from "grammy";
 import type { MessageEntity } from "grammy/types";
-import { Env } from "../../types";
+import { Env, PlaylistRow } from "../../types";
 import { randomHex } from "../../auth/ed25519";
 import {
   createJob,
   deleteUiState,
   getGroupConfig,
   getPlaylistById,
+  getUiState,
   listPlaylists,
   nowSec,
   parsePositiveInt,
@@ -32,6 +33,109 @@ import {
 } from "../ui";
 
 const PAGE_SIZE = 6;
+const ICON_GRID_COLS = 4;
+const ICON_GRID_ROWS = 4;
+const ICON_PAGE_SIZE = ICON_GRID_COLS * ICON_GRID_ROWS;
+
+interface TopicIconOption {
+  emoji: string;
+  id: string;
+}
+
+async function fetchTopicIconOptions(bot: Bot, env: Env): Promise<TopicIconOption[]> {
+  const cacheKey = `ico_catalog_${env.OWNER_ID}`;
+  const cached = await getUiState<TopicIconOption[]>(env.DB, cacheKey);
+  if (Array.isArray(cached) && cached.length > 0) {
+    return cached;
+  }
+  try {
+    const stickers = await bot.api.getForumTopicIconStickers();
+    const seen = new Set<string>();
+    const options: TopicIconOption[] = [];
+    for (const s of stickers) {
+      const id = typeof s.custom_emoji_id === "string" ? s.custom_emoji_id.trim() : "";
+      const emoji = typeof s.emoji === "string" ? s.emoji.trim() : "";
+      if (!id || !emoji || seen.has(id)) continue;
+      seen.add(id);
+      options.push({ emoji, id });
+    }
+    if (options.length > 0) {
+      await saveUiState(env.DB, cacheKey, "icon_catalog", options, 900);
+    }
+    return options;
+  } catch {
+    return [];
+  }
+}
+
+async function renderTopicIconPicker(
+  ctx: Context,
+  bot: Bot,
+  env: Env,
+  p: PlaylistRow,
+  returnPage: number,
+  iconPage = 1
+): Promise<void> {
+  await saveUiState(
+    env.DB,
+    `prompt_${env.OWNER_ID}`,
+    "prompt",
+    {
+      kind: "set_topic_icon",
+      playlistId: p.id,
+      returnPage,
+      chatId: ctx.chat?.id,
+      msgId: ctx.callbackQuery?.message?.message_id,
+    } satisfies PromptState,
+    600
+  );
+
+  const options = await fetchTopicIconOptions(bot, env);
+  const totalPages = Math.max(1, Math.ceil(options.length / ICON_PAGE_SIZE));
+  const safePage = Math.min(Math.max(1, iconPage), totalPages);
+  const startIdx = (safePage - 1) * ICON_PAGE_SIZE;
+  const slice = options.slice(startIdx, startIdx + ICON_PAGE_SIZE);
+
+  const subtitle =
+    options.length > 0
+      ? "<i>Pick an official topic emoji below (automatically reused on Soft and Hard Rebuilds), or send an emoji directly.</i>"
+      : "<i>Could not load official topic emojis right now. Send a standard topic emoji directly, or edit the topic icon in the Frontend group (auto-captured).</i>";
+
+  const lines = [
+    ...menuHeader(["Melora Playlists", p.display_name, "Topic Icon"], subtitle),
+    `<b>Current Icon</b> · <code>${p.icon_custom_emoji_id ? "Saved" : "Auto color"}</code>`,
+  ];
+
+  const kb = new InlineKeyboard();
+  for (let i = 0; i < slice.length; i++) {
+    const opt = slice[i]!;
+    const globalIdx = startIdx + i;
+    const isSelected = Boolean(p.icon_custom_emoji_id && p.icon_custom_emoji_id === opt.id);
+    const label = isSelected ? `• ${opt.emoji}` : opt.emoji;
+    kb.text(label, `pl:ics:${p.id}:${globalIdx}:${returnPage}`);
+    if ((i + 1) % ICON_GRID_COLS === 0 || i === slice.length - 1) {
+      kb.row();
+    }
+  }
+
+  if (totalPages > 1) {
+    if (safePage > 1) {
+      kb.text("Prev", `pl:icp:${p.id}:${safePage - 1}:${returnPage}`);
+    }
+    kb.text(`${safePage} / ${totalPages}`, "noop");
+    if (safePage < totalPages) {
+      kb.text("Next", `pl:icp:${p.id}:${safePage + 1}:${returnPage}`);
+    }
+    kb.row();
+  }
+
+  if (p.icon_custom_emoji_id) {
+    kb.text("Clear Icon", `pl:icoc:${p.id}:${returnPage}`);
+  }
+  kb.text("Back", `pl:v:${p.id}:${returnPage}`);
+
+  await renderOrEdit(ctx, lines.join("\n"), kb);
+}
 
 export async function renderPlaylistsMenu(
   ctx: Context,
@@ -157,7 +261,8 @@ export async function handlePlaylistsCallback(
   }
 
   const id = parsePositiveInt(parts[2]);
-  const returnPage = parsePositiveInt(parts[3]) ?? 1;
+  const returnPage =
+    parsePositiveInt(action === "icp" || action === "ics" ? parts[4] : parts[3]) ?? 1;
   const p = id ? await getPlaylistById(env.DB, id) : null;
   if (!p) {
     await ackToast(ctx, "Playlist not found");
@@ -221,7 +326,7 @@ export async function handlePlaylistsCallback(
       ...menuHeader(
         ["Melora Playlists", p.display_name, isHard ? "Hard Rebuild" : "Soft Rebuild"],
         isHard
-          ? "<i>Invalidates cached Backend tracks for this playlist, re-downloads fresh M4A + artwork on your local node, and rotates the Frontend topic into clean 10-track bundles.</i>"
+          ? "<i>Invalidates cached Backend tracks for this playlist, re-downloads fresh audio and artwork on your local node, and rotates the Frontend topic cleanly.</i>"
           : "<i>Republishes this playlist directly in the cloud (Cloudflare Workflows) in exact CSV order using cached Backend file_ids. No laptop needed.</i>"
       ),
       ...(modeLine ? [modeLine] : []),
@@ -407,32 +512,40 @@ export async function handlePlaylistsCallback(
     return;
   }
 
-  if (action === "ico") {
-    await saveUiState(
-      env.DB,
-      `prompt_${env.OWNER_ID}`,
-      "prompt",
-      {
-        kind: "set_topic_icon",
-        playlistId: p.id,
-        returnPage,
-        chatId: ctx.chat?.id,
-        msgId: ctx.callbackQuery?.message?.message_id,
-      } satisfies PromptState,
-      600
-    );
+  if (action === "ico" || action === "icp") {
+    const iconPage = action === "icp" ? (parsePositiveInt(parts[3]) ?? 1) : 1;
     await ackSilent(ctx);
-    const html = menuHeader(
-      ["Melora Playlists", p.display_name, "Topic Icon"],
-      "<i>Send a standard Telegram topic emoji or a Premium custom emoji to save for this topic and preserve across 48h+ rotations. Editing the topic icon directly in the Frontend group is also auto-captured.</i>",
-      false
-    ).join("\n");
-    const kb = new InlineKeyboard();
-    if (p.icon_custom_emoji_id) {
-      kb.text("Clear Icon", `pl:icoc:${p.id}:${returnPage}`).row();
+    await renderTopicIconPicker(ctx, bot, env, p, returnPage, iconPage);
+    return;
+  }
+
+  if (action === "ics") {
+    const rawIdx = parts[3];
+    const idx = rawIdx !== undefined && /^\d+$/.test(rawIdx) ? Number(rawIdx) : -1;
+    const options = await fetchTopicIconOptions(bot, env);
+    const selected = idx >= 0 && idx < options.length ? options[idx] : null;
+    if (!selected) {
+      await ackToast(ctx, "Icon list refreshed");
+      await renderTopicIconPicker(ctx, bot, env, p, returnPage, 1);
+      return;
     }
-    kb.text("Cancel", `pl:v:${p.id}:${returnPage}`);
-    await renderOrEdit(ctx, html, kb);
+
+    await deleteUiState(env.DB, `prompt_${env.OWNER_ID}`);
+    await env.DB.prepare("UPDATE playlists SET icon_custom_emoji_id = ? WHERE id = ?")
+      .bind(selected.id, p.id)
+      .run();
+
+    const cfg = await getGroupConfig(env.DB);
+    if (cfg.frontendChatId && p.frontend_thread_id) {
+      await bot.api
+        .editForumTopic(cfg.frontendChatId, p.frontend_thread_id, {
+          icon_custom_emoji_id: selected.id,
+        })
+        .catch(() => {});
+    }
+
+    await ackToast(ctx, "Topic icon saved");
+    await renderPlaylistDetail(ctx, env, p.id, returnPage);
     return;
   }
 

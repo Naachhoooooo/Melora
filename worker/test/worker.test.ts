@@ -1057,7 +1057,8 @@ describe("Melora Worker Production Suite", () => {
     expect(editCall!.body).toContain("<b>Playlist</b> · <code>Alpha Frequency</code>");
     expect(editCall!.body).not.toContain("(1 of 6)");
     expect(editCall!.body).toContain("<b>Queued</b> · <code>5 playlists</code>");
-    expect(editCall!.body).toContain("<b>Running</b> · <code>Options — Hanumankind</code>");
+    expect(editCall!.body).toContain("<b>Stage</b> · <code>Uploading to #backend</code>");
+    expect(editCall!.body).toContain("<b>Track</b> · <code>Options — Hanumankind</code>");
     expect(editCall!.body).toContain("<b>ETA</b> · <code>~14m 20s</code>");
   });
 
@@ -1711,8 +1712,10 @@ describe("Melora Worker Production Suite", () => {
       });
     });
 
+    const executedSteps: string[] = [];
     const fakeStep = {
-      async do<T>(_name: string, a: unknown, b?: unknown): Promise<T> {
+      async do<T>(name: string, a: unknown, b?: unknown): Promise<T> {
+        executedSteps.push(name);
         const fn = (typeof a === "function" ? a : b) as () => Promise<T>;
         return fn();
       },
@@ -1723,10 +1726,11 @@ describe("Melora Worker Production Suite", () => {
 
     const res = await runSoftRebuildWorkflow(
       env,
-      { jobId: 77, playlistSlug: "liminal.csv", displayName: "Liminal", ingestMsgId: null },
+      { jobId: 77, playlistSlug: "liminal.csv", displayName: "Liminal", ingestMsgId: 888 },
       fakeStep
     );
     expect(res).toEqual({ status: "done", synced: 2, threadId: 999 });
+    expect(executedSteps).toContain("delete-old-topic");
 
     const createCall = wfCalls.find((c) => c.url.endsWith("/createForumTopic"));
     expect(createCall).toBeDefined();
@@ -1739,6 +1743,14 @@ describe("Melora Worker Production Suite", () => {
     expect(createPayload.name).not.toContain("(Syncing)");
     expect(createPayload.icon_color).toBe(TOPIC_COLORS.BLUE);
     expect(createPayload.icon_custom_emoji_id).toBe("5309832892262654231");
+
+    const cardEdits = wfCalls.filter(
+      (c) => c.url.endsWith("/editMessageText") && c.body.includes('"message_id":888')
+    );
+    expect(cardEdits.some((c) => c.body.includes("New Topic Creation"))).toBe(true);
+    expect(cardEdits.some((c) => c.body.includes("Topic Rotation"))).toBe(true);
+    expect(cardEdits.some((c) => c.body.includes("Old Topic Deletion"))).toBe(true);
+    expect(cardEdits.every((c) => !c.body.includes("10-track bundles"))).toBe(true);
 
     const headerSend = wfCalls.find(
       (c) => c.url.endsWith("/sendMessage") && c.body.includes('"message_thread_id":999')
@@ -2031,6 +2043,178 @@ describe("Melora Worker Production Suite", () => {
     batchSpy.mockRejectedValueOnce(new Error("transient D1 timeout"));
     await expect(ensureSchemaReady(env.DB)).rejects.toThrow("transient D1 timeout");
     await expect(ensureSchemaReady(env.DB)).resolves.toBeUndefined();
+  });
+
+  it("renders paginated 4x4 topic emoji picker, captures anonymous admin icon edits, and renders Hard Rebuild stage checklist", async () => {
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ingest', '11', ?)").bind(now),
+      env.DB.prepare("INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'hrnode', ?)").bind(keyId, pubB64, now),
+      env.DB.prepare("INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_hr', ?, 'hrnode', '1.1.1.1', 'drain', 'approved', ?, ?)").bind(keyId, now + 3600, now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'night.csv', 'Night Drive', 303, 'active', 12, 50000000)"
+      ),
+      env.DB.prepare(
+        "INSERT INTO jobs (id, type, status, ingest_msg_id, payload_json, created_at, updated_at) VALUES (91, 'hard_rebuild', 'running', 910, '{\"playlist_slug\":\"night.csv\"}', ?, ?)"
+      ).bind(now, now),
+    ]);
+
+    const stickerList = Array.from({ length: 18 }, (_, i) => ({
+      file_id: `s${i}`,
+      file_unique_id: `u${i}`,
+      type: "custom_emoji",
+      width: 512,
+      height: 512,
+      is_animated: false,
+      is_video: false,
+      emoji: String.fromCodePoint(0x1f3b5 + (i % 8)),
+      custom_emoji_id: `539000${i}`,
+    }));
+
+    const calls: { url: string; body: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      calls.push({ url, body });
+      if (url.endsWith("/getForumTopicIconStickers")) {
+        return new Response(JSON.stringify({ ok: true, result: stickerList }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 7100 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // 1. Anonymous admin forum_topic_edited in Frontend group is captured (from.id === 1087968824, sender_chat.id === -100111)
+    const anonRes = await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 501,
+        message: {
+          message_id: 4100,
+          message_thread_id: 303,
+          date: now,
+          chat: { id: -100111, type: "supergroup", title: "FE" },
+          from: { id: 1087968824, is_bot: true, first_name: "Group" },
+          sender_chat: { id: -100111, type: "supergroup", title: "FE" },
+          forum_topic_edited: { icon_custom_emoji_id: "5390001" },
+        },
+      }),
+    });
+    expect(anonRes.status).toBe(200);
+    let plRow = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 1").first<{ icon_custom_emoji_id: string | null }>();
+    expect(plRow?.icon_custom_emoji_id).toBe("5390001");
+
+    // 2. Open 4x4 topic emoji picker (pl:ico:1:1) -> verify 4 rows of 4 buttons + Next page button
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 502,
+        callback_query: {
+          id: "cb_ico_grid",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 5100, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:ico:1:1",
+        },
+      }),
+    });
+    const gridEdit = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(gridEdit).toBeDefined();
+    const gridPayload = JSON.parse(gridEdit!.body) as {
+      reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] };
+    };
+    const emojiRows = gridPayload.reply_markup.inline_keyboard.slice(0, 4);
+    expect(emojiRows).toHaveLength(4);
+    expect(emojiRows.every((r) => r.length === 4)).toBe(true);
+    expect(gridEdit!.body).toContain("pl:icp:1:2:1");
+
+    // 3. Tap emoji button #16 on page 2 (pl:ics:1:16:1) -> saves icon & calls editForumTopic
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 503,
+        callback_query: {
+          id: "cb_ics_pick",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 5100, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:ics:1:16:1",
+        },
+      }),
+    });
+    plRow = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 1").first<{ icon_custom_emoji_id: string | null }>();
+    expect(plRow?.icon_custom_emoji_id).toBe("53900016");
+    expect(
+      calls.some((c) => c.url.endsWith("/editForumTopic") && c.body.includes('"icon_custom_emoji_id":"53900016"'))
+    ).toBe(true);
+
+    // 4. Hard Rebuild heartbeat renders dedicated checklist with Downloading/Converting/Uploading + Stage + Track
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_hr");
+    const { session_jwt } = (await (
+      await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_hr", { headers: pollH })
+    ).json()) as { session_jwt: string };
+
+    calls.length = 0;
+    const hbBody = JSON.stringify({
+      job_id: 91,
+      progress: {
+        playlist: "Night Drive",
+        playlist_idx: 1,
+        playlist_total: 1,
+        queued_playlists: 0,
+        phase: "converting",
+        stage: "Converting",
+        track: "Midnight City — M83",
+        eta_label: "~3m 10s",
+        done: 4,
+        total: 12,
+        cached: 0,
+        uploaded: 4,
+        removed: 0,
+        failed: 0,
+        paused: false,
+      },
+    });
+    const hbH = await signHeaders(keyId, privateKey, "POST", "/api/node/heartbeat", hbBody);
+    const hbRes = await exports.default.fetch("https://example.com/api/node/heartbeat", {
+      method: "POST",
+      headers: { ...hbH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: hbBody,
+    });
+    expect(hbRes.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url.endsWith("/editMessageText") && c.body.includes("Hard Rebuild"))).toBe(true);
+    });
+    const hrEdit = calls.find((c) => c.url.endsWith("/editMessageText") && c.body.includes("Hard Rebuild"));
+    expect(hrEdit).toBeDefined();
+    expect(hrEdit!.body).toContain("<code>[x]</code> Downloading");
+    expect(hrEdit!.body).toContain("<code>[&gt;]</code> <b>Converting</b>");
+    expect(hrEdit!.body).toContain("<code>[ ]</code> Uploading");
+    expect(hrEdit!.body).toContain("<code>[ ]</code> New Topic Creation");
+    expect(hrEdit!.body).toContain("<code>[ ]</code> Topic Rotation");
+    expect(hrEdit!.body).toContain("<code>[ ]</code> Old Topic Deletion");
+    expect(hrEdit!.body).toContain("<b>Stage</b> · <code>Converting</code>");
+    expect(hrEdit!.body).toContain("<b>Track</b> · <code>Midnight City — M83</code>");
+    expect(hrEdit!.body).not.toContain("10-track bundles");
   });
 });
 

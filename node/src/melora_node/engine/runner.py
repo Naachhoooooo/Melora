@@ -122,6 +122,16 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
     def _apply_transfer_progress(self, info: TransferProgress) -> None:
         phase_map = {"download": "DL", "process": "PREP", "upload": "UP"}
         self.snapshot.file_phase = phase_map.get(info.phase, "-")
+        if not self.snapshot.paused:
+            if info.phase == "download":
+                self.snapshot.phase = "downloading"
+                self.snapshot.stage = "Downloading"
+            elif info.phase == "process":
+                self.snapshot.phase = "converting"
+                self.snapshot.stage = "Converting"
+            elif info.phase == "upload":
+                self.snapshot.phase = "uploading"
+                self.snapshot.stage = "Uploading"
         self.snapshot.file_done_bytes = max(0, info.done_bytes)
         self.snapshot.file_total_bytes = max(0, info.total_bytes)
         if info.total_bytes > 0 and info.phase == "download":
@@ -230,29 +240,48 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         while self.snapshot.paused and not self._stop_event.is_set() and not self._abort_job:
             await self._sleep_interruptible(0.5)
 
+    def _build_hb_progress(self) -> dict[str, Any]:
+        return {
+            "playlist": self.snapshot.playlist_name,
+            "playlist_idx": self.snapshot.playlist_idx,
+            "playlist_total": self.snapshot.playlist_total,
+            "queued_playlists": self.snapshot.queued_playlists,
+            "stage": self.snapshot.stage,
+            "phase": self.snapshot.phase,
+            "track": self.snapshot.track_label,
+            "eta_label": self.snapshot.eta_label,
+            "done": self.snapshot.done,
+            "total": self.snapshot.total,
+            "cached": self.snapshot.cached,
+            "uploaded": self.snapshot.uploaded,
+            "removed": self.snapshot.removed,
+            "failed": self.snapshot.failed,
+            "paused": self.snapshot.paused,
+            "pause_reason": self.snapshot.pause_reason,
+        }
+
+    async def _push_stage_heartbeat(self) -> None:
+        """Push an immediate best-effort heartbeat on major stage transitions so Telegram reflects them promptly."""
+        active_job_id = self.snapshot.job_id
+        if active_job_id is None:
+            return
+        candidate = self._build_hb_progress()
+        if candidate == self._last_hb_progress:
+            return
+        try:
+            await self.worker.heartbeat(active_job_id, candidate)
+            self._last_hb_progress = candidate
+            self._last_hb_ts = time.monotonic()
+        except Exception:
+            pass
+
     async def _heartbeat_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
                 active_job_id = self.snapshot.job_id
                 progress: dict[str, Any] | None = None
                 if active_job_id is not None:
-                    candidate = {
-                        "playlist": self.snapshot.playlist_name,
-                        "playlist_idx": self.snapshot.playlist_idx,
-                        "playlist_total": self.snapshot.playlist_total,
-                        "queued_playlists": self.snapshot.queued_playlists,
-                        "stage": self.snapshot.stage,
-                        "track": self.snapshot.track_label,
-                        "eta_label": self.snapshot.eta_label,
-                        "done": self.snapshot.done,
-                        "total": self.snapshot.total,
-                        "cached": self.snapshot.cached,
-                        "uploaded": self.snapshot.uploaded,
-                        "removed": self.snapshot.removed,
-                        "failed": self.snapshot.failed,
-                        "paused": self.snapshot.paused,
-                        "pause_reason": self.snapshot.pause_reason,
-                    }
+                    candidate = self._build_hb_progress()
                     if candidate != self._last_hb_progress:
                         progress = candidate
                         self._last_hb_progress = candidate
@@ -415,6 +444,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         self.snapshot.failed = 0
         self.snapshot.done = 0
         self.snapshot.total = 0
+        self.snapshot.phase = ""
         self.snapshot.pause_reason = ""
         self.emit("INFO", f"Leased Job #{job_id} ({job_type})")
         self.push_snapshot()
@@ -510,4 +540,5 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         )
         self.snapshot.completed_jobs.append(summary_line)
         self.snapshot.stage = "Idle"
+        self.snapshot.phase = ""
         self.push_snapshot()

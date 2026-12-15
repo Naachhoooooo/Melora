@@ -285,7 +285,7 @@ export async function finalizeGroupBind(
       `● <code>${esc(check.title)}</code> · <code>${chatId}</code>`,
       role === "be"
         ? "<i>Internal topics provisioned:</i> <code>#backend</code>, <code>#ingest</code>, <code>#ops-logs</code>, <code>#dead-letter</code>"
-        : "<i>Ready for 10-track playlist topic publishing.</i>",
+        : "<i>Ready for playlist topic publishing.</i>",
     ].join("\n");
     const kb = new InlineKeyboard().text("Open Configurations", "cfg:home");
     await bot.api.sendMessage(ownerId, html, { parse_mode: "HTML", reply_markup: kb });

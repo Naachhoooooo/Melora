@@ -98,6 +98,37 @@ export function createBot(env: Env): Bot {
     await next();
   });
 
+  // Auto-capture custom Telegram topic icons whenever a Frontend playlist topic icon is edited
+  // (runs before owner-only gate so Telegram "Remain Anonymous" admin edits with sender_chat === frontendChatId are captured)
+  bot.use(async (ctx, next) => {
+    const msg = ctx.message;
+    const edited = msg?.forum_topic_edited;
+    const threadId = msg?.message_thread_id;
+    if (
+      msg &&
+      edited &&
+      threadId &&
+      ctx.chat &&
+      ctx.chat.type !== "private" &&
+      typeof edited.icon_custom_emoji_id === "string"
+    ) {
+      const cfg = await getGroupConfig(env.DB);
+      if (cfg.frontendChatId !== null && ctx.chat.id === cfg.frontendChatId) {
+        const isAuthorizedEditor =
+          ctx.from?.id === ownerId || msg.sender_chat?.id === cfg.frontendChatId;
+        if (isAuthorizedEditor) {
+          const nextIcon = edited.icon_custom_emoji_id.trim() || null;
+          const updated = await setPlaylistTopicIconByThreadId(env.DB, threadId, nextIcon);
+          if (updated) {
+            logInfo("topic_icon_captured", { threadId, customIcon: Boolean(nextIcon) });
+          }
+        }
+        return;
+      }
+    }
+    await next();
+  });
+
   // Strict owner-only gate across all updates
   bot.use(async (ctx, next) => {
     if (!Number.isSafeInteger(ownerId) || ownerId <= 0) return;
@@ -165,21 +196,6 @@ export function createBot(env: Env): Bot {
 
   bot.command("random", async (ctx) => {
     await startRandomCommand(ctx, bot, env, ctx.match ?? "");
-  });
-
-  // Auto-capture custom Telegram topic icons whenever the owner edits a Frontend playlist topic
-  bot.on("message:forum_topic_edited", async (ctx) => {
-    const edited = ctx.message.forum_topic_edited;
-    const threadId = ctx.message.message_thread_id;
-    if (!threadId || ctx.chat.type === "private") return;
-    if (typeof edited.icon_custom_emoji_id !== "string") return;
-    const cfg = await getGroupConfig(env.DB);
-    if (cfg.frontendChatId === null || ctx.chat.id !== cfg.frontendChatId) return;
-    const nextIcon = edited.icon_custom_emoji_id.trim() || null;
-    const updated = await setPlaylistTopicIconByThreadId(env.DB, threadId, nextIcon);
-    if (updated) {
-      logInfo("topic_icon_captured", { threadId, customIcon: Boolean(nextIcon) });
-    }
   });
 
   // Audio reply in #backend for track replacement

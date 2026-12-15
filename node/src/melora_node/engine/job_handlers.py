@@ -412,6 +412,8 @@ class JobHandlersMixin:
         self.snapshot.playlist_total = 1
         self.snapshot.playlist_name = display_name
         self.snapshot.queued_playlists = 0
+        self.snapshot.phase = "downloading" if hard else "creating_topic"
+        self.snapshot.stage = "Downloading" if hard else "New Topic Creation"
         self.snapshot.eta_label = "Calculating..."
 
         state = await self.worker.fetch_playlist_state(slug, [], include_cached=True)

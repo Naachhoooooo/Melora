@@ -15,7 +15,13 @@ import {
   upsertFrontendLobbyCard,
 } from "../bot/headers";
 import { resolvePlaylistTopicStyle } from "../bot/topics";
-import { esc, renderProgressBar, resolveSyncCardTargets } from "../bot/ui";
+import {
+  esc,
+  renderProgressBar,
+  renderStageChecklist,
+  resolveSyncCardTargets,
+  type StageStep,
+} from "../bot/ui";
 import { logInfo, logWarn } from "../utils/log";
 
 export interface SoftRebuildParams {
@@ -51,14 +57,70 @@ interface WorkflowStepLike {
 }
 
 const LEASE_REFRESH_SEC = 300;
-const BATCH_SIZE = 20; // Two 10-track sendMediaGroup bundles per 64s window
+const BATCH_SIZE = 20; // Two 10-track sendMediaGroup calls per 64s Telegram rate window
 const DELETE_WINDOW_SEC = 47 * 3600; // 1h safety buffer below Telegram's hard 48h bot delete cutoff
+
+const ROTATION_STEPS: readonly StageStep[] = [
+  { key: "creating_topic", label: "New Topic Creation" },
+  { key: "rotating_topic", label: "Topic Rotation" },
+  { key: "deleting_old_topic", label: "Old Topic Deletion" },
+];
+
+const INPLACE_STEPS: readonly StageStep[] = [
+  { key: "clearing_messages", label: "Clearing Existing Messages" },
+  { key: "republishing", label: "Republishing Tracks" },
+  { key: "updating_header", label: "Updating Pinned Header" },
+];
 
 function fmtElapsed(sec: number): string {
   const s = Math.max(1, Math.round(sec));
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return m > 0 ? `${m}m ${String(rem).padStart(2, "0")}s` : `${rem}s`;
+}
+
+async function editRebuildCards(
+  bot: ReturnType<typeof createBot>,
+  payloadJson: string | null,
+  backendChatId: number | null,
+  ingestMsgId: number | null,
+  html: string,
+  replyMarkup?: InlineKeyboard
+): Promise<void> {
+  const targets = resolveSyncCardTargets(payloadJson, backendChatId, ingestMsgId);
+  if (targets.length === 0) return;
+  await Promise.all(
+    targets.map((t) =>
+      bot.api
+        .editMessageText(t.chatId, t.msgId, html, {
+          parse_mode: "HTML",
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        })
+        .catch(() => {})
+    )
+  );
+}
+
+function renderSoftRebuildCardHtml(opts: {
+  jobId: number;
+  displayName: string;
+  inPlace: boolean;
+  activeStageKey: string;
+  stageLabel: string;
+  done: number;
+  total: number;
+  etaLabel: string;
+}): string {
+  const steps = opts.inPlace ? INPLACE_STEPS : ROTATION_STEPS;
+  return [
+    `<b>Cloud Soft Rebuild · Job #${opts.jobId}</b>`,
+    `<b>Playlist</b> · <code>${esc(opts.displayName)}</code>`,
+    ...renderStageChecklist(steps, opts.activeStageKey),
+    "",
+    `<b>Stage</b> · <code>${esc(opts.stageLabel)}</code>`,
+    `<code>${renderProgressBar(opts.done, opts.total)}</code> · <code>${opts.done} / ${opts.total}</code>`,
+    `<b>ETA</b> · <code>${esc(opts.etaLabel)}</code>`,
+  ].join("\n");
 }
 
 async function deleteMessagesBatched(
@@ -88,7 +150,7 @@ async function createPlaylistTopic(
   feChatId: number,
   displayName: string,
   iconCustomEmojiId: string | null
-): Promise<number> {
+): Promise<{ threadId: number; iconApplied: boolean; iconFallbackNote: string | null }> {
   const topicName = displayName.slice(0, 128);
   const style = resolvePlaylistTopicStyle(displayName, false);
   const customId = iconCustomEmojiId?.trim() || null;
@@ -98,17 +160,34 @@ async function createPlaylistTopic(
         icon_color: style.iconColor,
         icon_custom_emoji_id: customId,
       });
-      return created.message_thread_id;
+      return {
+        threadId: created.message_thread_id,
+        iconApplied: true,
+        iconFallbackNote: null,
+      };
     } catch (err: unknown) {
       logWarn("cloud_soft_rebuild_custom_icon_fallback", {
         error: String(err).slice(0, 140),
       });
+      const created = await bot.api.createForumTopic(feChatId, topicName, {
+        icon_color: style.iconColor,
+      });
+      return {
+        threadId: created.message_thread_id,
+        iconApplied: false,
+        iconFallbackNote:
+          "Previous custom emoji was rejected by Telegram Bot API; created with mood color (pick an official icon via /playlists -> Set Icon).",
+      };
     }
   }
   const created = await bot.api.createForumTopic(feChatId, topicName, {
     icon_color: style.iconColor,
   });
-  return created.message_thread_id;
+  return {
+    threadId: created.message_thread_id,
+    iconApplied: false,
+    iconFallbackNote: null,
+  };
 }
 
 async function sendMediaBundle(
@@ -222,6 +301,9 @@ export async function runSoftRebuildWorkflow(
   }
 
   const feChatId = manifest.frontendChatId;
+  const totalTracks = manifest.tracks.length;
+  const totalBatches = Math.ceil(totalTracks / BATCH_SIZE);
+  const abortKb = new InlineKeyboard().text("Abort Run", `job:abort:${params.jobId}`);
 
   // Step 2: Respect Telegram's 47h delete window — rebuild in place when eligible, otherwise rotate
   // into a fresh topic with final displayName, mood color, and preserved icon_custom_emoji_id.
@@ -243,7 +325,7 @@ export async function runSoftRebuildWorkflow(
         displayName: manifest.displayName,
         description: manifest.description,
         status: "active",
-        trackCount: manifest.tracks.length,
+        trackCount: totalTracks,
         losslessCount,
         totalDurationMs,
         totalSizeBytes: totalBytes,
@@ -260,7 +342,27 @@ export async function runSoftRebuildWorkflow(
         existingMsgIds.length > 0 &&
         manifest.tracks.every((t) => t.posted_at > 0 && now - t.posted_at < DELETE_WINDOW_SEC);
 
+      const estMinutes = Math.max(1, Math.ceil((Math.max(1, totalBatches - 1) * 64) / 60));
+
       if (allWithinDeleteWindow && manifest.oldThreadId !== null) {
+        await editRebuildCards(
+          bot,
+          manifest.payloadJson,
+          manifest.backendChatId,
+          manifest.ingestMsgId,
+          renderSoftRebuildCardHtml({
+            jobId: params.jobId,
+            displayName: manifest.displayName,
+            inPlace: true,
+            activeStageKey: "clearing_messages",
+            stageLabel: "Clearing Existing Messages",
+            done: 0,
+            total: totalTracks,
+            etaLabel: `~${estMinutes}m`,
+          }),
+          abortKb
+        );
+
         const delRes = await deleteMessagesBatched(bot, feChatId, existingMsgIds);
         if (delRes.ok) {
           let headerMsgId = manifest.oldHeaderMsgId;
@@ -289,7 +391,12 @@ export async function runSoftRebuildWorkflow(
               syncingHeaderHtml
             );
           }
-          return { threadId: manifest.oldThreadId, headerMsgId, inPlace: true };
+          return {
+            threadId: manifest.oldThreadId,
+            headerMsgId,
+            inPlace: true,
+            iconFallbackNote: null as string | null,
+          };
         }
         logWarn("cloud_soft_rebuild_inplace_cutoff_fallback", {
           jobId: params.jobId,
@@ -297,24 +404,51 @@ export async function runSoftRebuildWorkflow(
         });
       }
 
-      const newTid = await createPlaylistTopic(
+      await editRebuildCards(
+        bot,
+        manifest.payloadJson,
+        manifest.backendChatId,
+        manifest.ingestMsgId,
+        renderSoftRebuildCardHtml({
+          jobId: params.jobId,
+          displayName: manifest.displayName,
+          inPlace: false,
+          activeStageKey: "creating_topic",
+          stageLabel: "New Topic Creation",
+          done: 0,
+          total: totalTracks,
+          etaLabel: `~${estMinutes}m`,
+        }),
+        abortKb
+      );
+
+      const created = await createPlaylistTopic(
         bot,
         feChatId,
         manifest.displayName,
         manifest.iconCustomEmojiId
       );
-      const headerMsgId = await createAndPinHeaderCard(bot, feChatId, newTid, syncingHeaderHtml);
-      return { threadId: newTid, headerMsgId, inPlace: false };
+      const headerMsgId = await createAndPinHeaderCard(
+        bot,
+        feChatId,
+        created.threadId,
+        syncingHeaderHtml
+      );
+      return {
+        threadId: created.threadId,
+        headerMsgId,
+        inPlace: false,
+        iconFallbackNote: created.iconFallbackNote,
+      };
     }
   );
   const newThreadId = topicSetup.threadId;
   const headerMsgId = topicSetup.headerMsgId;
   const inPlace = topicSetup.inPlace;
+  const iconFallbackNote = topicSetup.iconFallbackNote;
 
-  // Step 3: Publish in 20-track bursts (two 10-track sendMediaGroup calls) with durable 64s sleeps
+  // Step 3: Publish in 20-track bursts with durable 64s sleeps
   const publishedRows: PublishedTrackRow[] = [];
-  const totalTracks = manifest.tracks.length;
-  const totalBatches = Math.ceil(totalTracks / BATCH_SIZE);
 
   try {
     for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
@@ -360,34 +494,26 @@ export async function runSoftRebuildWorkflow(
             .bind(now + LEASE_REFRESH_SEC, now, params.jobId)
             .run();
 
-          const targets = resolveSyncCardTargets(
+          const remBatches = totalBatches - (batchIdx + 1);
+          const etaLabel =
+            remBatches > 0 ? `~${Math.max(1, Math.ceil((remBatches * 64) / 60))}m` : "Finalizing...";
+          await editRebuildCards(
+            bot,
             manifest.payloadJson,
             manifest.backendChatId,
-            manifest.ingestMsgId
+            manifest.ingestMsgId,
+            renderSoftRebuildCardHtml({
+              jobId: params.jobId,
+              displayName: manifest.displayName,
+              inPlace,
+              activeStageKey: inPlace ? "republishing" : "rotating_topic",
+              stageLabel: inPlace ? "Republishing Tracks" : "Topic Rotation",
+              done: doneCount,
+              total: totalTracks,
+              etaLabel,
+            }),
+            abortKb
           );
-          if (targets.length > 0) {
-            const remBatches = totalBatches - (batchIdx + 1);
-            const etaLabel =
-              remBatches > 0 ? `~${Math.max(1, Math.ceil((remBatches * 64) / 60))}m` : "Finalizing...";
-            const cardHtml = [
-              `<b>Cloud Soft Rebuild · Job #${params.jobId}</b>`,
-              `<b>Playlist</b> · <code>${esc(manifest.displayName)}</code>`,
-              `<b>Stage</b> · <code>${inPlace ? "In-Place Rebuild (keeping topic & icon)" : "Topic Rotation (10-track bundles)"}</code>`,
-              `<code>${renderProgressBar(doneCount, totalTracks)}</code> · <code>${doneCount} / ${totalTracks}</code>`,
-              `<b>ETA</b> · <code>${esc(etaLabel)}</code>`,
-            ].join("\n");
-            const kb = new InlineKeyboard().text("Abort Run", `job:abort:${params.jobId}`);
-            await Promise.all(
-              targets.map((t) =>
-                bot.api
-                  .editMessageText(t.chatId, t.msgId, cardHtml, {
-                    parse_mode: "HTML",
-                    reply_markup: kb,
-                  })
-                  .catch(() => {})
-              )
-            );
-          }
 
           return { aborted: false as const, rows };
         }
@@ -404,23 +530,22 @@ export async function runSoftRebuildWorkflow(
           )
             .bind(nowSec(), params.jobId)
             .run();
-          const targets = resolveSyncCardTargets(
-            manifest.payloadJson,
-            manifest.backendChatId,
-            manifest.ingestMsgId
-          );
           const abortHtml = inPlace
             ? `<b>Cloud Soft Rebuild Aborted · Job #${params.jobId}</b>\n<i>Existing topic kept intact; run Soft Rebuild again to finish republishing.</i>`
             : `<b>Cloud Soft Rebuild Aborted · Job #${params.jobId}</b>\n<i>Temporary replacement topic cleaned up.</i>`;
-          await Promise.all(
-            targets.map((t) =>
-              bot.api
-                .editMessageText(t.chatId, t.msgId, abortHtml, { parse_mode: "HTML" })
-                .catch(() => {})
-            )
+          await editRebuildCards(
+            bot,
+            manifest.payloadJson,
+            manifest.backendChatId,
+            manifest.ingestMsgId,
+            abortHtml
           );
         });
-        return { status: "aborted", synced: publishedRows.length, threadId: inPlace ? newThreadId : null };
+        return {
+          status: "aborted",
+          synced: publishedRows.length,
+          threadId: inPlace ? newThreadId : null,
+        };
       }
 
       publishedRows.push(...batchResult.rows);
@@ -440,28 +565,22 @@ export async function runSoftRebuildWorkflow(
       )
         .bind(nowSec(), params.jobId)
         .run();
-      const targets = resolveSyncCardTargets(
+      const failHtml = `<b>Cloud Soft Rebuild Failed · Job #${params.jobId}</b>\n<code>${esc(String(err).slice(0, 180))}</code>`;
+      await editRebuildCards(
+        bot,
         manifest.payloadJson,
         manifest.backendChatId,
-        manifest.ingestMsgId
-      );
-      const failHtml = `<b>Cloud Soft Rebuild Failed · Job #${params.jobId}</b>\n<code>${esc(String(err).slice(0, 180))}</code>`;
-      await Promise.all(
-        targets.map((t) =>
-          bot.api
-            .editMessageText(t.chatId, t.msgId, failHtml, { parse_mode: "HTML" })
-            .catch(() => {})
-        )
+        manifest.ingestMsgId,
+        failHtml
       );
     });
     throw err;
   }
 
-  // Step 4: Crash-safe D1 atomic commit BEFORE deleting old topic, then swap & notify
-  await step.do("commit-and-swap", async () => {
+  // Step 4: Crash-safe D1 atomic commit BEFORE deleting the old topic
+  const totalBytes = manifest.tracks.reduce((sum, t) => sum + (t.file_size_bytes || 0), 0);
+  await step.do("commit-d1", async () => {
     const now = nowSec();
-    const totalBytes = manifest.tracks.reduce((sum, t) => sum + (t.file_size_bytes || 0), 0);
-
     const headStmts: D1PreparedStatement[] = [
       env.DB.prepare(
         "UPDATE playlists SET frontend_thread_id = NULL WHERE frontend_thread_id = ? AND slug != ?"
@@ -488,11 +607,11 @@ export async function runSoftRebuildWorkflow(
       );
     }
 
-    const doneJobStmt = env.DB.prepare(
-      "UPDATE jobs SET status = 'done', lease_expires = NULL, updated_at = ? WHERE id = ?"
-    ).bind(now, params.jobId);
+    const leaseStmt = env.DB.prepare(
+      "UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ? AND status = 'running'"
+    ).bind(now + LEASE_REFRESH_SEC, now, params.jobId);
 
-    const allStmts = [...headStmts, ...trackStmts, doneJobStmt];
+    const allStmts = [...headStmts, ...trackStmts, leaseStmt];
     let deltaReads = 0;
     let deltaWrites = 0;
     let dbSize = 0;
@@ -509,19 +628,115 @@ export async function runSoftRebuildWorkflow(
       for (let i = 0; i < trackStmts.length; i += 200) {
         absorb(await env.DB.batch(trackStmts.slice(i, i + 200)));
       }
-      absorb(await doneJobStmt.run());
+      absorb(await leaseStmt.run());
     }
     await recordD1Usage(
       env.DB,
       { rowsRead: deltaReads, rowsWritten: deltaWrites, dbSizeBytes: dbSize },
       { force: deltaWrites > 0 }
     );
+  });
 
+  // Step 5: Dedicated retryable old topic deletion (handles 429 rate-limit backoff after final publish burst)
+  let deleteResult: { attempted: boolean; deleted: boolean; warning: string | null } = {
+    attempted: false,
+    deleted: false,
+    warning: null,
+  };
+  if (
+    !inPlace &&
+    manifest.oldThreadId !== null &&
+    manifest.oldThreadId !== newThreadId &&
+    manifest.oldThreadId !== 1
+  ) {
+    const oldThreadId = manifest.oldThreadId;
+    deleteResult = await step.do(
+      "delete-old-topic",
+      { retries: { limit: 4, delay: "15 seconds", backoff: "exponential" } },
+      async () => {
+        const bot = createBot(env);
+        await editRebuildCards(
+          bot,
+          manifest.payloadJson,
+          manifest.backendChatId,
+          manifest.ingestMsgId,
+          renderSoftRebuildCardHtml({
+            jobId: params.jobId,
+            displayName: manifest.displayName,
+            inPlace: false,
+            activeStageKey: "deleting_old_topic",
+            stageLabel: "Old Topic Deletion",
+            done: publishedRows.length,
+            total: totalTracks,
+            etaLabel: "Removing old topic...",
+          })
+        );
+
+        try {
+          await bot.api.deleteForumTopic(feChatId, oldThreadId);
+          return { attempted: true, deleted: true, warning: null };
+        } catch (err: unknown) {
+          const msg = String(err);
+          const low = msg.toLowerCase();
+          if (
+            low.includes("topic_id_invalid") ||
+            low.includes("message thread not found") ||
+            low.includes("topic_deleted")
+          ) {
+            return { attempted: true, deleted: true, warning: null };
+          }
+          if (
+            low.includes("chat_admin_required") ||
+            low.includes("not enough rights") ||
+            low.includes("can't delete") ||
+            low.includes("forbidden")
+          ) {
+            logWarn("cloud_soft_rebuild_delete_old_permission_denied", {
+              jobId: params.jobId,
+              oldThreadId,
+              error: msg.slice(0, 140),
+            });
+            return {
+              attempted: true,
+              deleted: false,
+              warning:
+                "Old topic could not be deleted (verify Melora has Manage Topics and Delete Messages admin rights in Frontend).",
+            };
+          }
+          // Rate limit (429) or transient Telegram error — rethrow so Workflow retries with backoff
+          logWarn("cloud_soft_rebuild_delete_old_retry", {
+            jobId: params.jobId,
+            oldThreadId,
+            error: msg.slice(0, 140),
+          });
+          throw err;
+        }
+      }
+    );
+  }
+
+  // Step 6: Update pinned header, mark job done, update final card, and write Ops Log
+  await step.do("finalize-and-notify", async () => {
+    const now = nowSec();
     const bot = createBot(env);
-    if (!inPlace && manifest.oldThreadId && manifest.oldThreadId !== newThreadId) {
-      await bot.api.deleteForumTopic(feChatId, manifest.oldThreadId).catch((e: unknown) => {
-        logWarn("cloud_soft_rebuild_delete_old_failed", { error: String(e).slice(0, 140) });
-      });
+
+    if (inPlace) {
+      await editRebuildCards(
+        bot,
+        manifest.payloadJson,
+        manifest.backendChatId,
+        manifest.ingestMsgId,
+        renderSoftRebuildCardHtml({
+          jobId: params.jobId,
+          displayName: manifest.displayName,
+          inPlace: true,
+          activeStageKey: "updating_header",
+          stageLabel: "Updating Pinned Header",
+          done: publishedRows.length,
+          total: totalTracks,
+          etaLabel: "Finalizing...",
+        })
+      );
     }
 
     if (headerMsgId) {
@@ -552,35 +767,59 @@ export async function runSoftRebuildWorkflow(
         .catch(() => {});
     }
 
+    await env.DB.prepare(
+      "UPDATE jobs SET status = 'done', lease_expires = NULL, updated_at = ? WHERE id = ?"
+    )
+      .bind(now, params.jobId)
+      .run();
+
     const elapsed = fmtElapsed(now - startedAt);
-    const targets = resolveSyncCardTargets(
+    const modeNote = inPlace
+      ? "In-place · topic & icon preserved"
+      : deleteResult.attempted && !deleteResult.deleted
+        ? "Topic rotated · old topic requires manual cleanup"
+        : "Topic rotated · old topic removed";
+
+    const completeLines = [
+      `<b>Cloud Soft Rebuild Complete · Job #${params.jobId}</b>`,
+      `<b>Playlist</b> · <code>${esc(manifest.displayName)}</code>`,
+      ...renderStageChecklist(inPlace ? INPLACE_STEPS : ROTATION_STEPS, null, { allDone: true }),
+      "",
+      `<code>${esc(elapsed)}</code> · <code>${publishedRows.length}</code> tracks · <i>${esc(modeNote)}</i>`,
+    ];
+    if (iconFallbackNote) {
+      completeLines.push(`<b>Icon Note</b> · <i>${esc(iconFallbackNote)}</i>`);
+    }
+    if (deleteResult.warning) {
+      completeLines.push(`<b>Warning</b> · <i>${esc(deleteResult.warning)}</i>`);
+    }
+
+    await editRebuildCards(
+      bot,
       manifest.payloadJson,
       manifest.backendChatId,
-      manifest.ingestMsgId
-    );
-    const modeNote = inPlace ? "In-place · topic & icon preserved" : "Topic rotated · zero re-downloads";
-    const completeCard = [
-      `<b>Cloud Soft Rebuild Complete · Job #${params.jobId}</b>`,
-      `<code>${esc(elapsed)}</code> · <code>${publishedRows.length}</code> tracks · <i>${modeNote}</i>`,
-    ].join("\n");
-    await Promise.all(
-      targets.map((t) =>
-        bot.api.editMessageText(t.chatId, t.msgId, completeCard, { parse_mode: "HTML" }).catch(() => {})
-      )
+      manifest.ingestMsgId,
+      completeLines.join("\n")
     );
 
     await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
 
     if (manifest.changelogOutput !== "silent") {
-      const logHtml = [
+      const logLines = [
         `<b>Melora › Ops Log · Job #${params.jobId}</b>`,
         `<code>● Complete · Cloud Soft Rebuild · ${esc(elapsed)}</code>`,
         "",
         `<b>${esc(manifest.displayName)}</b> · <code>${publishedRows.length} tracks</code> <i>(${inPlace ? "rebuilt in place" : "topic rotated in exact CSV order"})</i>`,
-      ].join("\n");
+      ];
+      if (iconFallbackNote) {
+        logLines.push(`<b>Icon Note</b> · <i>${esc(iconFallbackNote)}</i>`);
+      }
+      if (deleteResult.warning) {
+        logLines.push(`<b>Warning</b> · <i>${esc(deleteResult.warning)}</i>`);
+      }
       if (manifest.backendChatId && manifest.topicOpsLogs) {
         await bot.api
-          .sendMessage(manifest.backendChatId, logHtml, {
+          .sendMessage(manifest.backendChatId, logLines.join("\n"), {
             message_thread_id: manifest.topicOpsLogs,
             parse_mode: "HTML",
           })
@@ -594,6 +833,7 @@ export async function runSoftRebuildWorkflow(
       tracks: publishedRows.length,
       newThreadId,
       inPlace,
+      oldTopicDeleted: deleteResult.deleted,
     });
   });
 

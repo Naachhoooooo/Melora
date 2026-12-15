@@ -30,6 +30,7 @@ class LiveSnapshot:
     playlist_total: int = 0
     queued_playlists: int = 0
     stage: str = "Idle"
+    phase: str = ""
     track_label: str = "-"
     track_meta: str = ""
     track_isrc: str = "-"
@@ -71,6 +72,7 @@ class LiveSnapshot:
             "playlist_total": self.playlist_total,
             "queued_playlists": self.queued_playlists,
             "stage": self.stage,
+            "phase": self.phase,
             "track_label": self.track_label,
             "track_meta": self.track_meta,
             "track_isrc": self.track_isrc,

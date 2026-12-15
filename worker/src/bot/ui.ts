@@ -97,6 +97,31 @@ export function renderProgressBar(done: number, total: number, width = 16): stri
   return `${"▓".repeat(filled)}${"░".repeat(width - filled)} ${pct}%`;
 }
 
+export interface StageStep {
+  key: string;
+  label: string;
+}
+
+export function renderStageChecklist(
+  steps: readonly StageStep[],
+  activeKey: string | null,
+  options: { allDone?: boolean } = {}
+): string[] {
+  const activeIdx = activeKey ? steps.findIndex((s) => s.key === activeKey) : -1;
+  return steps.map((step, idx) => {
+    const marker = options.allDone
+      ? "[x]"
+      : activeIdx >= 0 && idx < activeIdx
+        ? "[x]"
+        : activeIdx === idx
+          ? "[>]"
+          : "[ ]";
+    return activeIdx === idx && !options.allDone
+      ? `<code>${esc(marker)}</code> <b>${esc(step.label)}</b>`
+      : `<code>${esc(marker)}</code> ${esc(step.label)}`;
+  });
+}
+
 export function truncateLabel(text: string, maxLen = 48): string {
   if (text.length <= maxLen) return text;
   return `${text.slice(0, maxLen - 1)}…`;

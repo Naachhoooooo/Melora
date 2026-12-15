@@ -555,3 +555,97 @@ def test_mirror_pool_skips_cooled_down_endpoint(tmp_path: Path) -> None:
         pool.close()
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_downtime_rotation_stages_icon_and_old_topic_deletion() -> None:
+    from melora_node.engine.bundler import TargetTrackRef, execute_zero_downtime_rotation
+
+    class FakeTg:
+        def __init__(self, *, fail_delete: bool = False) -> None:
+            self.fail_delete = fail_delete
+            self.created_calls: list[dict[str, Any]] = []
+            self.deleted_threads: list[int] = []
+
+        async def create_forum_topic(
+            self,
+            chat_id: int,
+            name: str,
+            *,
+            icon_color: int | None = None,
+            icon_custom_emoji_id: str | None = None,
+        ) -> int:
+            self.created_calls.append(
+                {
+                    "chat_id": chat_id,
+                    "name": name,
+                    "icon_color": icon_color,
+                    "icon_custom_emoji_id": icon_custom_emoji_id,
+                }
+            )
+            return 777
+
+        async def send_and_pin_header(self, chat_id: int, thread_id: int, html_text: str) -> int:
+            del chat_id, thread_id, html_text
+            return 9001
+
+        async def send_frontend_bundle(
+            self, frontend_chat_id: int, frontend_thread_id: int, file_ids: list[str]
+        ) -> list[int]:
+            del frontend_chat_id, frontend_thread_id
+            return [100 + i for i in range(len(file_ids))]
+
+        async def delete_forum_topic(self, chat_id: int, thread_id: int) -> None:
+            del chat_id
+            if self.fail_delete:
+                raise RuntimeError("Telegram API deleteForumTopic failed (400): CHAT_ADMIN_REQUIRED")
+            self.deleted_threads.append(thread_id)
+
+        async def edit_header_card(self, frontend_chat_id: int, message_id: int, html_text: str) -> None:
+            del frontend_chat_id, message_id, html_text
+
+    stages: list[tuple[str, str]] = []
+
+    async def on_stage(phase_key: str, label: str) -> None:
+        stages.append((phase_key, label))
+
+    targets = [
+        TargetTrackRef(position=0, spotify_uri="spotify:track:1", backend_file_id="BF1", file_size_bytes=1000),
+        TargetTrackRef(position=1, spotify_uri="spotify:track:2", backend_file_id="BF2", file_size_bytes=2000),
+    ]
+    tg = FakeTg()
+    new_tid, rows = await execute_zero_downtime_rotation(
+        tg,  # type: ignore[arg-type]
+        -100111,
+        404,
+        "Liminal",
+        targets,
+        icon_custom_emoji_id="53900016",
+        header_html="<b>Syncing</b>",
+        final_header_html="<b>Done</b>",
+        on_stage=on_stage,
+    )
+    assert new_tid == 777
+    assert len(rows) == 2
+    assert tg.created_calls[0]["icon_custom_emoji_id"] == "53900016"
+    assert tg.deleted_threads == [404]
+    assert stages == [
+        ("creating_topic", "New Topic Creation"),
+        ("rotating_topic", "Topic Rotation"),
+        ("deleting_old_topic", "Old Topic Deletion"),
+    ]
+
+    # When Telegram refuses deletion, on_old_topic_delete_error is surfaced instead of swallowed
+    errors: list[str] = []
+    tg_err = FakeTg(fail_delete=True)
+    await execute_zero_downtime_rotation(
+        tg_err,  # type: ignore[arg-type]
+        -100111,
+        404,
+        "Liminal",
+        targets,
+        on_old_topic_delete_error=lambda exc: errors.append(str(exc)),
+    )
+    assert len(errors) == 1
+    assert "CHAT_ADMIN_REQUIRED" in errors[0]
+

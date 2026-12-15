@@ -441,11 +441,8 @@ class SyncPipelineMixin:
                 local_master_path: Path | None = None
                 if upgrading_cached and upgrade_local_hit is not None:
                     self.snapshot.track_size_label = "Pending"
-                    self.snapshot.stage = (
-                        "Upgrading to 16-bit ALAC"
-                        if upgrade_local_hit.is_lossless
-                        else "Upgrading from Local HQ"
-                    )
+                    self.snapshot.phase = "converting"
+                    self.snapshot.stage = "Converting"
                     self._reset_file_transfer("PREP")
                     self.push_snapshot()
                     try:
@@ -497,7 +494,8 @@ class SyncPipelineMixin:
                     task = prefetch_queue.pop(idx)
                     if not task.done():
                         self.snapshot.track_size_label = "Pending"
-                        self.snapshot.stage = "Preparing Next Track"
+                        self.snapshot.phase = "downloading"
+                        self.snapshot.stage = "Downloading"
                         self._reset_file_transfer("DL")
                         self.push_snapshot()
                     prep_kind, prep_info, media, local_master_path = await task
@@ -525,7 +523,8 @@ class SyncPipelineMixin:
                             self.snapshot.track_meta = f"{m_obj.source.upper()} · yt:{m_obj.video_id}"
                 else:
                     self.snapshot.track_size_label = "Pending"
-                    self.snapshot.stage = "Matching Audio"
+                    self.snapshot.phase = "downloading"
+                    self.snapshot.stage = "Downloading"
                     self._reset_file_transfer("-")
                     self.push_snapshot()
 
@@ -535,9 +534,8 @@ class SyncPipelineMixin:
                     media = None
                     if local_hit is not None:
                         isrc_tag = f" · {track.isrc}" if track.isrc else ""
-                        self.snapshot.stage = (
-                            "Packaging 16-bit ALAC" if local_hit.is_lossless else "Packaging Local Audio"
-                        )
+                        self.snapshot.phase = "converting"
+                        self.snapshot.stage = "Converting"
                         self._reset_file_transfer("PREP")
                         self.push_snapshot()
                         try:
@@ -574,7 +572,8 @@ class SyncPipelineMixin:
                             media = None
 
                     if prep_kind != "ok" and self.lossless_engine.enabled:
-                        self.snapshot.stage = "Resolving Lossless FLAC"
+                        self.snapshot.phase = "downloading"
+                        self.snapshot.stage = "Downloading"
                         self._reset_file_transfer("DL")
                         self.push_snapshot()
                         ll_hit = await loop.run_in_executor(
@@ -607,7 +606,8 @@ class SyncPipelineMixin:
                                 "MATCH",
                                 f"{match.source.upper()} {match.score:.0f}% · {track.title}{isrc_tag} (yt:{match.video_id})",
                             )
-                            self.snapshot.stage = "Downloading M4A + HD Art"
+                            self.snapshot.phase = "downloading"
+                            self.snapshot.stage = "Downloading"
                             self.snapshot.track_meta = f"{match.source.upper()} · yt:{match.video_id}"
                             self._reset_file_transfer("DL")
                             self.push_snapshot()
@@ -738,7 +738,8 @@ class SyncPipelineMixin:
                             return ""
                         self.snapshot.pause_reason = ""
                         self._reload_cookies_config()
-                        self.snapshot.stage = "Downloading M4A + HD Art"
+                        self.snapshot.phase = "downloading"
+                        self.snapshot.stage = "Downloading"
                         self._reset_file_transfer("DL")
                         self.push_snapshot()
                         try:
@@ -824,7 +825,8 @@ class SyncPipelineMixin:
                         self.snapshot.audio_spec = media.codec_label
 
                     size_str = _fmt_bytes_short(media.file_size_bytes)
-                    self.snapshot.stage = "Uploading to #backend"
+                    self.snapshot.phase = "uploading"
+                    self.snapshot.stage = "Uploading"
                     self.snapshot.track_size_label = size_str
                     self.snapshot.track_meta = f"{self.snapshot.audio_spec} · {size_str}"
                     self._reset_file_transfer("UP")
@@ -1089,14 +1091,13 @@ class SyncPipelineMixin:
 
         if plan.needs_topic_rotation and old_thread_id is not None and not pre_approved_rotation:
             est_min = max(1, (len(resolved_targets) + 19) // 20)
-            bundles = (len(resolved_targets) + 9) // 10
             dec = await self._await_confirmation(
                 "Topic Rotation Required",
                 display_name,
                 (
                     f"<b>Topic Rotation Required · {html.escape(display_name)}</b>\n"
                     "<i>This edit affects tracks older than 47 hours, which Telegram blocks bots from deleting in place.</i>\n\n"
-                    f"<b>Tracks to Republish</b> · <code>{len(resolved_targets)} tracks</code> <i>({bundles} bundles)</i>\n"
+                    f"<b>Tracks to Republish</b> · <code>{len(resolved_targets)} tracks</code>\n"
                     f"<b>Estimated Time</b> · <code>~{est_min} minutes</code>\n"
                     "<i>Melora will build a fresh topic from Backend in exact CSV order, then replace the old topic with zero downtime.</i>"
                 ),
@@ -1128,9 +1129,22 @@ class SyncPipelineMixin:
             if dec != "ok":
                 return f"<b>{html.escape(display_name)}</b> · <i>Reorder skipped</i>"
 
+        published_in_topic = 0
+
         async def _on_bundle(b_idx: int, b_tot: int, count: int) -> None:
-            self.snapshot.stage = f"Publishing Bundle {b_idx} / {b_tot} ({count} tracks)"
-            self.emit("PUBLISH", f"Sent {count}-track bundle {b_idx}/{b_tot} to {display_name}")
+            nonlocal published_in_topic
+            published_in_topic += count
+            self.snapshot.phase = "rotating_topic"
+            self.snapshot.stage = "Topic Rotation"
+            self.snapshot.track_label = ""
+            if len(resolved_targets) > 0:
+                self.snapshot.done = min(len(resolved_targets), published_in_topic)
+                self.snapshot.total = len(resolved_targets)
+            rem_batches = max(0, b_tot - b_idx)
+            self.snapshot.eta_label = (
+                f"~{max(1, (rem_batches * 32 + 59) // 60)}m" if rem_batches > 0 else "Finalizing..."
+            )
+            self.emit("PUBLISH", f"Published {published_in_topic}/{len(resolved_targets)} tracks to {display_name}")
             self.push_snapshot()
 
         if not resolved_targets and old_thread_id is None:
@@ -1183,6 +1197,8 @@ class SyncPipelineMixin:
                 else:
                     raise
 
+        old_topic_delete_warning: str | None = None
+
         if needs_rotation_now:
             self.snapshot.prefix_note = "Zero-Downtime Topic Rotation"
             self.push_snapshot()
@@ -1206,6 +1222,29 @@ class SyncPipelineMixin:
                 description=playlist_description,
                 syncing=False,
             )
+
+            async def _on_rotation_stage(phase_key: str, stage_label: str) -> None:
+                self.snapshot.phase = phase_key
+                self.snapshot.stage = stage_label
+                self.snapshot.track_label = ""
+                if phase_key == "creating_topic":
+                    self.snapshot.done = 0
+                    self.snapshot.total = len(resolved_targets)
+                elif phase_key == "deleting_old_topic":
+                    self.snapshot.done = len(resolved_targets)
+                    self.snapshot.total = len(resolved_targets)
+                    self.snapshot.eta_label = "Removing old topic..."
+                self.push_snapshot()
+                await self._push_stage_heartbeat()
+
+            def _on_old_delete_err(exc: Exception) -> None:
+                nonlocal old_topic_delete_warning
+                old_topic_delete_warning = (
+                    f"Old topic #{old_thread_id} could not be deleted ({str(exc)[:120]}). "
+                    "Verify Melora has Manage Topics and Delete Messages admin rights in Frontend."
+                )
+                self.emit("WARN", old_topic_delete_warning)
+
             thread_id, all_rows = await execute_zero_downtime_rotation(
                 self.tg,
                 fe_chat,
@@ -1219,6 +1258,8 @@ class SyncPipelineMixin:
                 on_header_created=_on_header_created,
                 on_bundle_sent=_on_bundle,
                 on_before_delete_old=_commit_full_playlist,
+                on_stage=_on_rotation_stage,
+                on_old_topic_delete_error=_on_old_delete_err,
             )
             synced_count = len(all_rows)
         else:
@@ -1283,10 +1324,21 @@ class SyncPipelineMixin:
                 }
             )
 
+        warn_suffix = (
+            f"\n<b>Warning</b> · <i>{html.escape(old_topic_delete_warning)}</i>"
+            if old_topic_delete_warning
+            else ""
+        )
         delta_tag = f"+{len(diff_lines)}" + (f" / -{removed_count}" if removed_count else "")
         if not diff_lines:
-            return f"<b>{html.escape(display_name)}</b> · <code>{synced_count} tracks</code> <i>(rebuilt in exact CSV order)</i>"
+            return (
+                f"<b>{html.escape(display_name)}</b> · <code>{synced_count} tracks</code> "
+                f"<i>(rebuilt in exact CSV order)</i>{warn_suffix}"
+            )
         body = "\n".join(diff_lines[:60])
         if len(diff_lines) > 60:
             body += f"\n… and {len(diff_lines) - 60} more"
-        return f"<b>{html.escape(display_name)}</b> · <code>{delta_tag}</code>\n<blockquote expandable>{body}</blockquote>"
+        return (
+            f"<b>{html.escape(display_name)}</b> · <code>{delta_tag}</code>\n"
+            f"<blockquote expandable>{body}</blockquote>{warn_suffix}"
+        )

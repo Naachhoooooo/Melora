@@ -492,14 +492,20 @@ class TelegramMediaClient:
         *,
         icon_custom_emoji_id: str | None = None,
     ) -> None:
-        del icon_custom_emoji_id  # Emoji-free UI policy: color-only forum topics
         body: dict[str, Any] = {
             "chat_id": chat_id,
             "message_thread_id": thread_id,
             "name": name[:128],
         }
+        if icon_custom_emoji_id is not None:
+            body["icon_custom_emoji_id"] = icon_custom_emoji_id.strip()
         try:
-            await self._call("editForumTopic", json_body=body)
+            await self._call(
+                "editForumTopic",
+                json_body=body,
+                limiter=self.frontend_limiter,
+                cost=1,
+            )
         except RuntimeError as exc:
             if "TOPIC_NOT_MODIFIED" in str(exc):
                 return
@@ -510,6 +516,8 @@ class TelegramMediaClient:
             await self._call(
                 "closeForumTopic",
                 json_body={"chat_id": chat_id, "message_thread_id": thread_id},
+                limiter=self.frontend_limiter,
+                cost=1,
             )
         except RuntimeError as exc:
             low = str(exc).lower()
@@ -522,8 +530,15 @@ class TelegramMediaClient:
             await self._call(
                 "deleteForumTopic",
                 json_body={"chat_id": chat_id, "message_thread_id": thread_id},
+                limiter=self.frontend_limiter,
+                cost=1,
             )
         except RuntimeError as exc:
-            if "topic_id_invalid" in str(exc).lower():
+            low = str(exc).lower()
+            if (
+                "topic_id_invalid" in low
+                or "message thread not found" in low
+                or "topic_deleted" in low
+            ):
                 return
             raise
