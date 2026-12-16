@@ -215,20 +215,7 @@ jobs:
         run: |
           npx @tauri-apps/cli@2 android init --ci
           npx @tauri-apps/cli@2 icon src-tauri/icons/icon.png
-          chmod +x src-tauri/gen/android/gradlew
-          grep -nE 'compileSdk|targetSdk|minSdk|ndkVersion' src-tauri/gen/android/app/build.gradle* || true
-          python3 - <<'PY'
-          from pathlib import Path
-          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
-          text = manifest.read_text(encoding="utf-8")
-          if "usesCleartextTraffic" not in text:
-              text = text.replace(
-                  "<application",
-                  '<application android:usesCleartextTraffic="true"',
-                  1,
-              )
-              manifest.write_text(text, encoding="utf-8")
-          PY
+          python3 ../node/scripts/prepare_tauri_android.py --android-dir src-tauri/gen/android
 
       - name: Build Android arm64 APK
         working-directory: desktop
@@ -237,10 +224,12 @@ jobs:
           CI: "true"
           GRADLE_OPTS: "-Dorg.gradle.logging.level=info"
         run: |
-          if ! npx @tauri-apps/cli@2 android build --apk --target aarch64 --verbose; then
-            echo "=== Tauri Android build failed; running Gradle --stacktrace diagnostics ==="
-            (cd src-tauri/gen/android && ./gradlew tasks --all >/dev/null 2>&1 || true)
-            (cd src-tauri/gen/android && (./gradlew assembleArm64Release --stacktrace --no-daemon || ./gradlew assembleUniversalRelease --stacktrace --no-daemon)) || true
+          set -o pipefail
+          BUILD_LOG="${RUNNER_TEMP}/android-build.log"
+          DIAG_LOG="${RUNNER_TEMP}/gradle-diag.log"
+          if ! npx @tauri-apps/cli@2 android build --apk --target aarch64 --verbose 2>&1 | tee "$BUILD_LOG"; then
+            (cd src-tauri/gen/android && (./gradlew assembleArm64Release --stacktrace --no-daemon || ./gradlew assembleUniversalRelease --stacktrace --no-daemon)) > "$DIAG_LOG" 2>&1 || true
+            python3 ../node/scripts/summarize_gradle_failure.py "$DIAG_LOG" "$BUILD_LOG"
             exit 1
           fi
 
