@@ -1,14 +1,35 @@
-import { Check, ChevronDown, ChevronRight, Copy, FolderOpen } from "lucide-react";
+import {
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FolderOpen,
+  RefreshCw,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { TopBar } from "../components/TopBar";
 import type { NodeBridge } from "../lib/bridge";
-import type { LiveSnapshot, NodeConfig, SourcesPayload, ThemePreference } from "../types/node";
+import type {
+  LiveSnapshot,
+  NodeConfig,
+  SourcesPayload,
+  ThemePreference,
+  UpdateCheckResult,
+} from "../types/node";
 
 interface SettingsViewProps {
   bridge: NodeBridge;
   config: NodeConfig;
+  version: string;
   registrationString: string;
   snapshot: LiveSnapshot;
+  updateInfo: UpdateCheckResult | null;
+  installingUpdate: boolean;
+  updateNotice: string;
+  onUpdateInfoChange: (next: UpdateCheckResult | null) => void;
+  onInstallUpdate: (infoOverride?: UpdateCheckResult) => Promise<void>;
   onConfigSaved: (nextConfig: NodeConfig, nextSources: SourcesPayload) => void;
   onResetPairing: () => void;
   onDisconnectRemote?: () => void;
@@ -17,14 +38,21 @@ interface SettingsViewProps {
 export function SettingsView({
   bridge,
   config,
+  version,
   registrationString,
   snapshot,
+  updateInfo,
+  installingUpdate,
+  updateNotice,
+  onUpdateInfoChange,
+  onInstallUpdate,
   onConfigSaved,
   onResetPairing,
   onDisconnectRemote,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<NodeConfig>(config);
   const [saving, setSaving] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -80,6 +108,38 @@ export function SettingsView({
       window.setTimeout(() => setCopiedKey(false), 1800);
     } catch {
       setFeedback({ tone: "err", text: "Could not copy key to clipboard" });
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdates(true);
+    try {
+      const res = await bridge.checkForUpdates(true, draft.github_repo);
+      onUpdateInfoChange(res);
+    } catch (err) {
+      onUpdateInfoChange({
+        ok: false,
+        repo: draft.github_repo || "Naachhoooooo/melora",
+        current_version: version,
+        latest_version: version,
+        tag_name: `v${version}`,
+        update_available: false,
+        release_name: "",
+        release_url: `https://github.com/${draft.github_repo || "Naachhoooooo/melora"}/releases/latest`,
+        release_notes: "",
+        published_at: "",
+        checked_at: Math.floor(Date.now() / 1000),
+        assets: {
+          windows_exe: "",
+          linux_appimage: "",
+          linux_deb: "",
+          android_apk: "",
+          sha256_sums: "",
+        },
+        error: err instanceof Error ? err.message : "Could not check for updates",
+      });
+    } finally {
+      setCheckingUpdates(false);
     }
   };
 
@@ -338,7 +398,134 @@ export function SettingsView({
             </label>
           </section>
 
-          {/* Section 4: Advanced Disclosure (Collapsed by default) */}
+          {/* Section 4: Updates */}
+          <section className="py-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 className="font-display text-[15px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                  Updates
+                </h2>
+                <p className="mt-0.5 text-[13px] text-[#6B7280] dark:text-[#9CA3AF]">
+                  Silent startup check against GitHub Releases for desktop installers and Android APK builds.
+                </p>
+              </div>
+              <div className="font-mono-num text-[12px] text-[#6B7280] dark:text-[#9CA3AF] shrink-0">
+                Installed v{version}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div>
+                <label className="block text-[12px] font-medium text-[#374151] dark:text-[#D1D5DB] mb-1.5">
+                  GitHub Releases Repository
+                </label>
+                <input
+                  type="text"
+                  value={draft.github_repo}
+                  onChange={(e) => setDraft({ ...draft, github_repo: e.target.value })}
+                  placeholder="Naachhoooooo/melora"
+                  className="w-full h-9 px-3 rounded-md font-mono-num text-[12.5px] bg-[#FFFFFF] dark:bg-[#14171D] border border-[#E5E7EB] dark:border-[#2A303C] text-[#111827] dark:text-[#F3F4F6]"
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCheckUpdates()}
+                  disabled={checkingUpdates}
+                  className="h-9 px-3.5 rounded-md text-[12.5px] font-medium whitespace-nowrap shrink-0 border border-[#E5E7EB] dark:border-[#2A303C] bg-[#FFFFFF] dark:bg-[#14171D] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#F3F4F6] dark:hover:bg-[#1E232D] disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
+                  <span>{checkingUpdates ? "Checking..." : "Check for Updates"}</span>
+                </button>
+
+                {updateInfo?.update_available ? (
+                  <button
+                    type="button"
+                    disabled={installingUpdate}
+                    onClick={() => void onInstallUpdate(updateInfo)}
+                    className="h-9 px-3.5 rounded-md text-[12.5px] font-medium whitespace-nowrap shrink-0 bg-[#111827] text-white dark:bg-[#F3F4F6] dark:text-[#0D0F12] hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5 transition-opacity"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {installingUpdate
+                        ? "Downloading..."
+                        : bridge.platform === "android" || bridge.platform === "ios"
+                          ? "Download APK"
+                          : "Install Update"}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={draft.auto_check_updates}
+                onChange={(e) => setDraft({ ...draft, auto_check_updates: e.target.checked })}
+                className="w-4 h-4 rounded accent-[#111827] dark:accent-[#F3F4F6]"
+              />
+              <span className="text-[13px] text-[#111827] dark:text-[#F3F4F6]">
+                Check for updates silently on startup
+              </span>
+            </label>
+
+            {updateInfo ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[12.5px]">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  {updateInfo.error ? (
+                    <span className="text-[#B91C1C] dark:text-[#FCA5A5]">{updateInfo.error}</span>
+                  ) : updateInfo.update_available ? (
+                    <>
+                      <span className="font-medium text-[#111827] dark:text-[#F3F4F6]">
+                        Update ready
+                      </span>
+                      <span className="text-[#9CA3AF] dark:text-[#6B7280]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-mono-num text-[#6B7280] dark:text-[#9CA3AF]">
+                        v{updateInfo.current_version} -&gt; v{updateInfo.latest_version}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-[#15803D] dark:text-[#86EFAC] font-medium">
+                        Up to date
+                      </span>
+                      <span className="text-[#9CA3AF] dark:text-[#6B7280]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-mono-num text-[#6B7280] dark:text-[#9CA3AF]">
+                        v{updateInfo.latest_version}
+                      </span>
+                    </>
+                  )}
+                  {updateNotice ? (
+                    <>
+                      <span className="text-[#9CA3AF] dark:text-[#6B7280]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="text-[#D97706] dark:text-[#F59E0B]">{updateNotice}</span>
+                    </>
+                  ) : null}
+                </div>
+
+                {updateInfo.release_url ? (
+                  <button
+                    type="button"
+                    onClick={() => void bridge.openExternalUrl(updateInfo.release_url)}
+                    className="text-[12px] font-medium text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <span>GitHub Releases</span>
+                    <ArrowUpRight className="w-3 h-3" />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </section>
+
+          {/* Section 5: Advanced Disclosure (Collapsed by default) */}
           <section className="py-6">
             <button
               type="button"

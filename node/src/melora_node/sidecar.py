@@ -23,7 +23,9 @@ from .auth import Ed25519KeyStore, ProviderCredentialStore, SessionVault
 from .cache import LocalCacheDB, default_cache_db
 from .config import (
     CONFIG_FILE,
+    DEFAULT_GITHUB_REPO,
     NodeConfig,
+    normalize_github_repo,
     normalize_source_priority,
     validate_manifest_url,
     validate_worker_url,
@@ -34,6 +36,7 @@ from .engine.lossless.mirrors import MirrorPool
 from .engine.media import detect_js_runtimes, purge_all_staging
 from .engine.models import LiveSnapshot, RunEvent
 from .engine.runner import NodeRunner
+from .updater import check_github_release_update, download_and_launch_update
 
 ALLOWED_ORIGINS: frozenset[str] = frozenset(
     {
@@ -556,6 +559,25 @@ class SidecarController:
             "sources": self.get_sources_payload(validated),
         }
 
+    # ── Updates ────────────────────────────────────────────────────────────
+
+    def _resolve_update_repo(self, override_repo: str = "") -> str:
+        clean_override = normalize_github_repo(override_repo)
+        if clean_override:
+            return clean_override
+        cfg = self._try_load_config()
+        if cfg is not None and cfg.github_repo:
+            return normalize_github_repo(cfg.github_repo) or DEFAULT_GITHUB_REPO
+        return DEFAULT_GITHUB_REPO
+
+    async def check_updates(self, *, force: bool = False, repo: str = "") -> dict[str, Any]:
+        target_repo = self._resolve_update_repo(repo)
+        return await check_github_release_update(target_repo, __version__, force=force)
+
+    async def install_update(self, *, repo: str = "") -> dict[str, Any]:
+        target_repo = self._resolve_update_repo(repo)
+        return await download_and_launch_update(target_repo, __version__)
+
 
 # ── Pure-Stdlib Async HTTP/1.1 + SSE Server ────────────────────────────────
 
@@ -902,6 +924,15 @@ class SidecarServer:
 
             if method == "PUT" and path == "/api/settings":
                 return 200, "OK", ctrl.update_settings(body)
+
+            if method == "GET" and path == "/api/updates/check":
+                force_flag = (query.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                repo_param = (query.get("repo") or [""])[0]
+                return 200, "OK", await ctrl.check_updates(force=force_flag, repo=repo_param)
+
+            if method == "POST" and path == "/api/updates/install":
+                repo_param = str(body.get("repo") or "")
+                return 200, "OK", await ctrl.install_update(repo=repo_param)
 
             return 404, "Not Found", {"error": f"Unknown route {method} {path}"}
         except (ValueError, FileNotFoundError) as exc:

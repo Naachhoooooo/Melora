@@ -22,5 +22,30 @@
     "@cloudflare/vitest-plugin": "^1.11.3",
     "typescript": "^5.8.0",
     "wrangler": "^4.173.1"
+  },
+  "cloudflare": {
+    "bindings": {
+      "DB": {
+        "description": "D1 SQLite database storing synced playlists, tracks, node keys, and queue state"
+      },
+      "SOFT_REBUILD_WORKFLOW": {
+        "description": "Cloudflare Workflow for serverless playlist Soft Rebuilds"
+      },
+      "BOT_TOKEN": {
+        "description": "Telegram Bot token from @BotFather"
+      },
+      "OWNER_ID": {
+        "description": "Numeric Telegram user ID of the bot owner (from @userinfobot)"
+      },
+      "TG_WEBHOOK_SECRET": {
+        "description": "Random 32+ character secret verifying Telegram webhook requests"
+      },
+      "JWT_SECRET": {
+        "description": "Random 32+ character secret signing ephemeral Melora Node session tokens"
+      },
+      "SETUP_SECRET": {
+        "description": "One-time setup secret required by POST /setup to register the Telegram webhook"
+      }
+    }
   }
 }

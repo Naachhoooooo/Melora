@@ -37,7 +37,7 @@ export async function renderStatusMenu(ctx: Context, env: Env): Promise<void> {
   const html = [
     ...menuHeader(["Melora Dashboard"]),
     "<b>Cloudflare Worker</b> · <code>● Online</code>",
-    `<b>Local Node</b> · <code>${nodeLine}</code>`,
+    `<b>Melora Node</b> · <code>${nodeLine}</code>`,
     `<b>Frontend</b> · <code>${feLine}</code>`,
     `<b>Backend</b> · <code>${beLine}</code>`,
     `<b>Queue</b> · <code>${totals.pendingJobs} pending · ${totals.openDeadLetters} dead-letter</code>`,

@@ -54,21 +54,20 @@ export function telegramTopicUrl(chatId: number, threadId: number): string | nul
   return `https://t.me/c/${internalId}/${threadId}`;
 }
 
-export function renderPlaylistHeaderHtml(data: PlaylistHeaderData): string {
-  const losslessPct =
-    data.trackCount > 0 ? Math.round((data.losslessCount / data.trackCount) * 100) : 0;
+export function formatAudioQualitySummary(
+  trackCount: number,
+  losslessCount: number
+): string {
+  if (trackCount <= 0) return "Pending";
+  const losslessPct = Math.round((Math.min(losslessCount, trackCount) / trackCount) * 100);
   const aacPct = Math.max(0, 100 - losslessPct);
+  if (losslessPct === 100) return "100% ALAC";
+  if (losslessPct === 0) return "100% AAC";
+  return `${losslessPct}% ALAC · ${aacPct}% AAC`;
+}
 
-  let audioQuality: string;
-  if (data.trackCount === 0) {
-    audioQuality = "Pending";
-  } else if (losslessPct === 100) {
-    audioQuality = "100% ALAC";
-  } else if (losslessPct === 0) {
-    audioQuality = "100% AAC";
-  } else {
-    audioQuality = `${losslessPct}% ALAC · ${aacPct}% AAC`;
-  }
+export function renderPlaylistHeaderHtml(data: PlaylistHeaderData): string {
+  const audioQuality = formatAudioQualitySummary(data.trackCount, data.losslessCount);
 
   const lines: string[] = [`<b>${esc(data.displayName)}</b>`];
   const desc = (data.description ?? "").trim();
@@ -112,7 +111,7 @@ export async function loadPlaylistHeaderData(
            COALESCE(SUM(t.file_size_bytes), 0) AS sz_bytes,
            SUM(
              CASE
-               WHEN t.match_source = 'local'
+               WHEN t.match_source IN ('local', 'lossless', 'mirror', 'account', 'override')
                 AND t.duration_ms > 0
                 AND ((t.file_size_bytes * 8.0) / t.duration_ms) >= 450.0
                THEN 1 ELSE 0

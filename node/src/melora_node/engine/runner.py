@@ -400,9 +400,8 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                     continue
 
                 if lease.get("cloud_busy"):
-                    cloud_id = lease.get("active_cloud_job_id")
                     self.snapshot.job_id = None
-                    self.snapshot.stage = f"Waiting · Cloud Soft Rebuild #{cloud_id or ''}".strip()
+                    self.snapshot.stage = "Waiting · Cloud Soft Rebuild"
                     self.push_snapshot()
                     await self._sleep_interruptible(12.0)
                     continue
@@ -446,7 +445,16 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         self.snapshot.total = 0
         self.snapshot.phase = ""
         self.snapshot.pause_reason = ""
-        self.emit("INFO", f"Leased Job #{job_id} ({job_type})")
+        process_labels = {
+            "sync": "Sync",
+            "hard_rebuild": "Hard Rebuild",
+            "soft_rebuild": "Soft Rebuild",
+            "override": "Track Override",
+        }
+        process_title = process_labels.get(
+            job_type, job_type.replace("_", " ").title()
+        )
+        self.emit("INFO", f"Started {process_title}")
         self.push_snapshot()
 
         changelog_sections: list[str] = []
@@ -488,7 +496,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                 status = "aborted"
         except Exception as exc:
             status = "failed"
-            self.emit("ERROR", f"Job #{job_id} failed: {exc}")
+            self.emit("ERROR", f"{process_title} failed: {exc}")
             changelog_sections.append(f"<b>Error</b> · <code>{html.escape(str(exc))}</code>")
 
         # Clear active job_id BEFORE complete_job so heartbeats never overwrite the final card
@@ -501,10 +509,15 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         self._last_hb_progress = None
 
         elapsed = _fmt_elapsed(time.monotonic() - started)
-        status_label = "Complete" if status == "done" else status.title()
+        if status == "done":
+            status_label = "● Complete"
+        elif status == "aborted":
+            status_label = "◐ Aborted"
+        else:
+            status_label = "○ Failed"
         header = [
-            f"<b>Melora › Ops Log · Job #{job_id}</b>",
-            f"<code>{status_label} · {elapsed}</code>",
+            f"<b>Melora › Ops Log · {html.escape(process_title)}</b>",
+            f"<code>{status_label} · Time Taken {elapsed}</code>",
             f"<code>{cached}</code> cached · <code>{uploaded}</code> uploaded · <code>{removed}</code> removed · <code>{failed}</code> failed",
         ]
         if changelog_sections:
@@ -534,9 +547,9 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
 
         await self.worker.complete_job(complete_payload)
         summary_line = (
-            f"Job #{job_id:<3} {job_type:<12} "
+            f"{process_title:<14} "
             f"{cached} cached · {uploaded} uploaded · "
-            f"{removed} removed · {failed} failed"
+            f"{removed} removed · {failed} failed ({elapsed})"
         )
         self.snapshot.completed_jobs.append(summary_line)
         self.snapshot.stage = "Idle"

@@ -208,7 +208,7 @@ export function SyncView({
                 <div className="flex items-center justify-between gap-4">
                   <div className="text-[12px] font-medium text-[#6B7280] dark:text-[#9CA3AF] truncate">
                     {snapshot.job_id !== null
-                      ? `Job #${snapshot.job_id} · ${snapshot.playlist_name || snapshot.job_type} (${snapshot.done} / ${snapshot.total || "?"})`
+                      ? `${snapshot.job_type.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())} · ${snapshot.playlist_name || "Active Process"} (${snapshot.done} / ${snapshot.total || "?"})`
                       : snapshot.stage || "Idle"}
                   </div>
                   <div className="font-mono-num text-[12px] text-[#6B7280] dark:text-[#9CA3AF] whitespace-nowrap">

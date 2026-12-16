@@ -172,3 +172,36 @@ export interface BootstrapPayload {
     js_runtimes: string[];
   };
 }
+
+export interface ReleaseAssets {
+  windows_exe: string;
+  linux_appimage: string;
+  linux_deb: string;
+  android_apk: string;
+  sha256_sums: string;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  repo: string;
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  update_available: boolean;
+  release_name: string;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  checked_at: number;
+  assets: ReleaseAssets;
+  error: string;
+}
+
+export interface UpdateInstallResult {
+  ok: boolean;
+  launched: boolean;
+  sha256_verified: boolean;
+  file_path: string;
+  fallback_url: string;
+  message: string;
+}

@@ -732,7 +732,7 @@ nodeApi.post("/heartbeat", async (c) => {
       if (jobSnapshot.type === "hard_rebuild") {
         const activePhase = resolveRebuildPhase("hard_rebuild", pr.phase, stageLabel);
         cardLines = [
-          `<b>Hard Rebuild${isPaused ? " Paused" : ""} · Job #${jobId}</b>`,
+          `<b>Hard Rebuild${isPaused ? " · Paused" : ""}</b>`,
           `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
           ...renderStageChecklist(HARD_REBUILD_STEPS, activePhase),
           "",
@@ -751,7 +751,7 @@ nodeApi.post("/heartbeat", async (c) => {
       } else if (jobSnapshot.type === "soft_rebuild") {
         const activePhase = resolveRebuildPhase("soft_rebuild", pr.phase, stageLabel);
         cardLines = [
-          `<b>Soft Rebuild${isPaused ? " Paused" : ""} · Job #${jobId}</b>`,
+          `<b>Soft Rebuild${isPaused ? " · Paused" : ""}</b>`,
           `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
           ...renderStageChecklist(SOFT_REBUILD_STEPS, activePhase),
           "",
@@ -768,7 +768,7 @@ nodeApi.post("/heartbeat", async (c) => {
             ? Math.max(0, pr.queued_playlists)
             : Math.max(0, (pr.playlist_total ?? 0) - (pr.playlist_idx ?? 0));
         cardLines = [
-          `<b>Sync ${isPaused ? "Paused" : "in Progress"} · Job #${jobId}</b>`,
+          `<b>Sync ${isPaused ? "· Paused" : "in Progress"}</b>`,
           `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
           `<b>Queued</b> · <code>${remainingPlaylists} playlist${remainingPlaylists === 1 ? "" : "s"}</code>`,
           `<b>Stage</b> · <code>${esc(stageLabel)}</code>`,
@@ -1518,7 +1518,7 @@ nodeApi.post("/alert", async (c) => {
   const kb =
     jobId !== null && kind === "bot_check"
       ? new InlineKeyboard()
-          .text("Resume Job", `job:resume:${jobId}`)
+          .text("Resume Process", `job:resume:${jobId}`)
           .text("Abort Run", `job:abort:${jobId}`)
       : undefined;
 
@@ -1605,10 +1605,10 @@ nodeApi.post("/job/complete", async (c) => {
           : "○ Failed";
     const jobTitle =
       jobRow?.type === "hard_rebuild"
-        ? `Hard Rebuild · Job #${body.job_id}`
+        ? "Hard Rebuild"
         : jobRow?.type === "soft_rebuild"
-          ? `Soft Rebuild · Job #${body.job_id}`
-          : `Melora › Ingest · Job #${body.job_id}`;
+          ? "Soft Rebuild"
+          : "Melora › Ingest";
     const doneSteps =
       body.status === "done" && jobRow?.type === "hard_rebuild"
         ? renderStageChecklist(HARD_REBUILD_STEPS, null, { allDone: true })

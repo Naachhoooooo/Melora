@@ -40,6 +40,36 @@ function formatRemaining(expiresAt: number): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
+function formatProcessTypeLabel(jobType: string): string {
+  switch (jobType) {
+    case "sync":
+      return "Sync";
+    case "hard_rebuild":
+      return "Hard Rebuild";
+    case "soft_rebuild":
+      return "Soft Rebuild";
+    case "override":
+      return "Track Override";
+    default:
+      return jobType;
+  }
+}
+
+function extractProcessTarget(payloadJson: string): string | null {
+  try {
+    const parsed = JSON.parse(payloadJson) as { display_name?: unknown; title?: unknown };
+    if (typeof parsed.display_name === "string" && parsed.display_name.trim()) {
+      return parsed.display_name.trim();
+    }
+    if (typeof parsed.title === "string" && parsed.title.trim()) {
+      return parsed.title.trim();
+    }
+  } catch {
+    // Ignore malformed payload JSON
+  }
+  return null;
+}
+
 export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
   const [active, latest, totals, settings, pendingJobs] = await Promise.all([
     getActiveNodeSession(env.DB),
@@ -79,11 +109,16 @@ export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
     );
     if (runningJob) {
       const isCloud = runningJob.payload_json.includes('"executor":"worker"');
-      lines.push(
-        `<b>Active Job</b> · <code>Job #${runningJob.id} (${runningJob.type}${isCloud ? " · cloud" : ""}${runningJob.status === "paused" ? " · paused" : ""})</code>`
-      );
+      const target = extractProcessTarget(runningJob.payload_json);
+      const parts = [
+        formatProcessTypeLabel(runningJob.type),
+        ...(target ? [target] : []),
+        ...(isCloud ? ["Cloud"] : []),
+        ...(runningJob.status === "paused" ? ["Paused"] : []),
+      ];
+      lines.push(`<b>Active Process</b> · <code>${esc(parts.join(" · "))}</code>`);
     } else {
-      lines.push("<b>Active Job</b> · <code>Idle</code>");
+      lines.push("<b>Active Process</b> · <code>Idle</code>");
     }
     lines.push(
       `<b>Queue</b> · <code>${totals.pendingJobs} pending · ${totals.openDeadLetters} dead-letter</code>`
@@ -91,7 +126,7 @@ export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
 
     kb.text(settings.queuePaused ? "Resume Queue" : "Pause Queue", "srv:pause");
     if (runningJob) {
-      kb.text("Abort Active Job", `srv:abort:${runningJob.id}`)
+      kb.text("Abort Process", `srv:abort:${runningJob.id}`)
         .row()
         .text("End Session", `srv:kill:${active.session_id}`)
         .text("Clear Leases", "srv:unstick")
@@ -106,14 +141,16 @@ export async function renderServerMenu(ctx: Context, env: Env): Promise<void> {
     lines.push(
       ...menuHeader(
         ["Melora Server"],
-        "<i>Run</i> <code>melora-node</code> <i>on your machine to connect.</i>"
+        "<i>Open Melora Node on your device to connect.</i>"
       )
     );
     lines.push("<b>State</b> · <code>○ Offline</code>");
     lines.push(
       `<b>Last Session</b> · <code>${latest ? `${formatRelativeAge(latest.last_heartbeat ?? latest.created_at)} · ${esc(latest.hostname)}` : "Never connected"}</code>`
     );
-    lines.push(`<b>Pending Queue</b> · <code>${totals.pendingJobs} jobs waiting</code>`);
+    lines.push(
+      `<b>Pending Queue</b> · <code>${totals.pendingJobs} process${totals.pendingJobs === 1 ? "" : "es"} waiting</code>`
+    );
     lines.push(`<b>Dead-Letter</b> · <code>${totals.openDeadLetters} open</code>`);
 
     if (pendingJobs.length > 0) {
@@ -137,7 +174,7 @@ async function renderKeysMenu(ctx: Context, env: Env, page = 1): Promise<void> {
 
   const lines = menuHeader(
     ["Melora Server", "Public Keys"],
-    `<code>${keys.length} active key${keys.length === 1 ? "" : "s"}</code> · <i>Authorized for local node sessions</i>`
+    `<code>${keys.length} active key${keys.length === 1 ? "" : "s"}</code> · <i>Authorized for Melora Node sessions</i>`
   );
   const kb = new InlineKeyboard();
 
@@ -200,7 +237,7 @@ export async function handleServerCallback(
   if (action === "abort") {
     const jobId = parsePositiveInt(parts[2]);
     if (!jobId) {
-      await ackToast(ctx, "Invalid job ID");
+      await ackToast(ctx, "Invalid process");
       return;
     }
     const active = await getActiveNodeSession(env.DB);
@@ -217,7 +254,7 @@ export async function handleServerCallback(
           ]
         : []),
     ]);
-    await ackToast(ctx, `Abort sent for Job #${jobId}`);
+    await ackToast(ctx, "Abort signal sent");
     await renderServerMenu(ctx, env);
     return;
   }
@@ -254,9 +291,13 @@ export async function handleServerCallback(
   if (action === "jobs") {
     const jobs = await listPendingJobs(env.DB);
     const lines = menuHeader(["Melora Server", "Pending Queue"]);
-    for (const j of jobs.slice(0, 10)) {
-      lines.push(`<code>#${j.id}</code> · <b>${esc(j.type)}</b> · <i>${esc(j.status)}</i>`);
-    }
+    jobs.slice(0, 10).forEach((j, idx) => {
+      const target = extractProcessTarget(j.payload_json);
+      const label = formatProcessTypeLabel(j.type);
+      lines.push(
+        `${idx + 1}. <b>${esc(label)}</b>${target ? ` · <code>${esc(target)}</code>` : ""} · <i>${esc(j.status)}</i>`
+      );
+    });
     if (jobs.length === 0) lines.push("<i>Queue is empty.</i>");
     const kb = new InlineKeyboard().text("Back", "srv:home");
     await ackSilent(ctx);

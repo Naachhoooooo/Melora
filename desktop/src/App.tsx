@@ -1,3 +1,4 @@
+import { ArrowUpRight, Download, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { NodeBridge } from "./lib/bridge";
@@ -12,6 +13,7 @@ import type {
   SessionSummary,
   SourcesPayload,
   ThemePreference,
+  UpdateCheckResult,
 } from "./types/node";
 import { LibraryView } from "./views/LibraryView";
 import { OnboardingView } from "./views/OnboardingView";
@@ -45,7 +47,12 @@ export function App() {
   const [errorBanner, setErrorBanner] = useState("");
   const [themePref, setThemePref] = useState<ThemePreference>("system");
   const [isDark, setIsDark] = useState(() => resolveDark("system"));
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState("");
   const initializedRef = useRef(false);
+  const startupUpdateCheckedRef = useRef(false);
 
   // Synchronize Tailwind v4 `.dark` root class with ThemePreference
   useEffect(() => {
@@ -123,6 +130,22 @@ export function App() {
       bridge.destroy();
     };
   }, [bridge]);
+
+  // Silent background release check on startup (non-blocking, honors auto_check_updates)
+  useEffect(() => {
+    if (!paired || !config || !config.auto_check_updates || startupUpdateCheckedRef.current) {
+      return;
+    }
+    startupUpdateCheckedRef.current = true;
+    void bridge
+      .checkForUpdates(false, config.github_repo)
+      .then((info) => {
+        setUpdateInfo(info);
+      })
+      .catch(() => {
+        // Silent startup check ignores offline or API rate-limit errors
+      });
+  }, [bridge, paired, config]);
 
   const handleToggleThemeQuick = useCallback(async () => {
     const next: ThemePreference = isDark ? "light" : "dark";
@@ -221,6 +244,24 @@ export function App() {
     setNeedsRemoteConnect(true);
   }, [bridge]);
 
+  const handleInstallUpdate = useCallback(
+    async (infoOverride?: UpdateCheckResult) => {
+      const target = infoOverride || updateInfo;
+      if (!target || installingUpdate) return;
+      setInstallingUpdate(true);
+      setUpdateNotice("");
+      try {
+        const res = await bridge.installUpdate(target);
+        setUpdateNotice(res.message);
+      } catch (err) {
+        setUpdateNotice(err instanceof Error ? err.message : "Could not install update");
+      } finally {
+        setInstallingUpdate(false);
+      }
+    },
+    [bridge, installingUpdate, updateInfo]
+  );
+
   if (needsRemoteConnect) {
     return (
       <RemoteConnectView
@@ -280,49 +321,119 @@ export function App() {
         onToggleTheme={handleToggleThemeQuick}
       />
 
-      <main className="flex-1 min-w-0 min-h-0 h-full overflow-hidden">
-        {nav === "sync" ? (
-          <SyncView
-            config={config}
-            state={state}
-            handshake={handshake}
-            snapshot={snapshot}
-            events={events}
-            lastSummary={lastSummary}
-            errorBanner={errorBanner}
-            onConnect={handleConnect}
-            onDisconnect={handleDisconnect}
-            onTogglePause={handleTogglePause}
-            onAbortJob={handleAbortJob}
-            onToggleWatch={handleToggleWatch}
-          />
-        ) : nav === "sources" ? (
-          <SourcesView
-            bridge={bridge}
-            config={config}
-            sources={sources}
-            onSourcesUpdated={(nextSources, nextConfig) => {
-              setSources(nextSources);
-              if (nextConfig) setConfig(nextConfig);
-            }}
-          />
-        ) : nav === "library" ? (
-          <LibraryView bridge={bridge} vaultDir={config.vault_dir} />
-        ) : (
-          <SettingsView
-            bridge={bridge}
-            config={config}
-            registrationString={registrationString}
-            snapshot={snapshot}
-            onConfigSaved={(nextConfig, nextSources) => {
-              setConfig(nextConfig);
-              setSources(nextSources);
-              setThemePref(nextConfig.theme);
-            }}
-            onResetPairing={handleResetPairing}
-            onDisconnectRemote={bridge.mode === "remote" ? handleDisconnectRemote : undefined}
-          />
-        )}
+      <main className="flex-1 min-w-0 min-h-0 h-full overflow-hidden flex flex-col">
+        {updateInfo?.update_available && !updateDismissed ? (
+          <div className="shrink-0 px-4 sm:px-8 py-2.5 border-b border-[#E5E7EB] dark:border-[#232832] bg-[#FFFFFF] dark:bg-[#14171D] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] min-w-0">
+              <span className="font-medium text-[#111827] dark:text-[#F3F4F6]">
+                Update available
+              </span>
+              <span className="text-[#9CA3AF] dark:text-[#6B7280]" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-mono-num text-[#6B7280] dark:text-[#9CA3AF]">
+                v{updateInfo.current_version} -&gt; v{updateInfo.latest_version}
+              </span>
+              {updateNotice ? (
+                <>
+                  <span className="text-[#9CA3AF] dark:text-[#6B7280]" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-[#D97706] dark:text-[#F59E0B] truncate">
+                    {updateNotice}
+                  </span>
+                </>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void bridge.openExternalUrl(updateInfo.release_url)}
+                className="h-7 px-2.5 rounded-md text-[12px] font-medium whitespace-nowrap shrink-0 border border-[#E5E7EB] dark:border-[#2A303C] text-[#374151] dark:text-[#D1D5DB] hover:bg-[#F3F4F6] dark:hover:bg-[#1E232D] inline-flex items-center gap-1 transition-colors"
+              >
+                <span>Release Notes</span>
+                <ArrowUpRight className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                disabled={installingUpdate}
+                onClick={() => void handleInstallUpdate(updateInfo)}
+                className="h-7 px-3 rounded-md text-[12px] font-medium whitespace-nowrap shrink-0 bg-[#111827] text-white dark:bg-[#F3F4F6] dark:text-[#0D0F12] hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5 transition-opacity"
+              >
+                <Download className="w-3 h-3" />
+                <span>
+                  {installingUpdate
+                    ? "Downloading..."
+                    : bridge.platform === "android" || bridge.platform === "ios"
+                      ? "Download APK"
+                      : "Install Update"}
+                </span>
+              </button>
+              <button
+                type="button"
+                aria-label="Dismiss update notice"
+                onClick={() => setUpdateDismissed(true)}
+                className="p-1 rounded-md text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="flex-1 min-h-0 overflow-hidden">
+          {nav === "sync" ? (
+            <SyncView
+              config={config}
+              state={state}
+              handshake={handshake}
+              snapshot={snapshot}
+              events={events}
+              lastSummary={lastSummary}
+              errorBanner={errorBanner}
+              onConnect={handleConnect}
+              onDisconnect={handleDisconnect}
+              onTogglePause={handleTogglePause}
+              onAbortJob={handleAbortJob}
+              onToggleWatch={handleToggleWatch}
+            />
+          ) : nav === "sources" ? (
+            <SourcesView
+              bridge={bridge}
+              config={config}
+              sources={sources}
+              onSourcesUpdated={(nextSources, nextConfig) => {
+                setSources(nextSources);
+                if (nextConfig) setConfig(nextConfig);
+              }}
+            />
+          ) : nav === "library" ? (
+            <LibraryView bridge={bridge} vaultDir={config.vault_dir} />
+          ) : (
+            <SettingsView
+              bridge={bridge}
+              config={config}
+              version={boot.version}
+              registrationString={registrationString}
+              snapshot={snapshot}
+              updateInfo={updateInfo}
+              installingUpdate={installingUpdate}
+              updateNotice={updateNotice}
+              onUpdateInfoChange={(next) => {
+                setUpdateInfo(next);
+                if (next?.update_available) setUpdateDismissed(false);
+              }}
+              onInstallUpdate={handleInstallUpdate}
+              onConfigSaved={(nextConfig, nextSources) => {
+                setConfig(nextConfig);
+                setSources(nextSources);
+                setThemePref(nextConfig.theme);
+              }}
+              onResetPairing={handleResetPairing}
+              onDisconnectRemote={bridge.mode === "remote" ? handleDisconnectRemote : undefined}
+            />
+          )}
+        </div>
       </main>
     </div>
   );

@@ -178,6 +178,83 @@ export async function getLibraryTotals(db: D1Database): Promise<{
   };
 }
 
+export async function getPlaylistsOverviewMetrics(db: D1Database): Promise<{
+  trackedCount: number;
+  totalDurationMs: number;
+  losslessCount: number;
+}> {
+  const row = await db
+    .prepare(
+      `SELECT
+         COUNT(*) AS cnt,
+         COALESCE(SUM(t.duration_ms), 0) AS dur_ms,
+         SUM(
+           CASE
+             WHEN t.match_source IN ('local', 'lossless', 'mirror', 'account', 'override')
+              AND t.duration_ms > 0
+              AND ((t.file_size_bytes * 8.0) / t.duration_ms) >= 450.0
+             THEN 1 ELSE 0
+           END
+         ) AS lossless_cnt
+       FROM playlist_tracks pt
+       JOIN tracks t ON t.spotify_uri = pt.spotify_uri`
+    )
+    .first<{ cnt: number; dur_ms: number; lossless_cnt: number | null }>();
+
+  return {
+    trackedCount: Number(row?.cnt ?? 0),
+    totalDurationMs: Number(row?.dur_ms ?? 0),
+    losslessCount: Number(row?.lossless_cnt ?? 0),
+  };
+}
+
+export async function getPlaylistDetailMetrics(
+  db: D1Database,
+  slug: string
+): Promise<{
+  dlCount: number;
+  trackedCount: number;
+  totalDurationMs: number;
+  losslessCount: number;
+}> {
+  const norm = slug.trim().toLowerCase();
+  const [dlRes, aggRes] = await db.batch([
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM dead_letter WHERE playlist_slug = ? AND status = 'open'")
+      .bind(norm),
+    db
+      .prepare(
+        `SELECT
+           COUNT(*) AS cnt,
+           COALESCE(SUM(t.duration_ms), 0) AS dur_ms,
+           SUM(
+             CASE
+               WHEN t.match_source IN ('local', 'lossless', 'mirror', 'account', 'override')
+                AND t.duration_ms > 0
+                AND ((t.file_size_bytes * 8.0) / t.duration_ms) >= 450.0
+               THEN 1 ELSE 0
+             END
+           ) AS lossless_cnt
+         FROM playlist_tracks pt
+         JOIN tracks t ON t.spotify_uri = pt.spotify_uri
+         WHERE pt.playlist_slug = ?`
+      )
+      .bind(norm),
+  ]);
+
+  const dl = (dlRes?.results[0] as { cnt: number } | undefined)?.cnt ?? 0;
+  const agg = (aggRes?.results[0] as
+    | { cnt: number; dur_ms: number; lossless_cnt: number | null }
+    | undefined) ?? { cnt: 0, dur_ms: 0, lossless_cnt: 0 };
+
+  return {
+    dlCount: Number(dl),
+    trackedCount: Number(agg.cnt ?? 0),
+    totalDurationMs: Number(agg.dur_ms ?? 0),
+    losslessCount: Number(agg.lossless_cnt ?? 0),
+  };
+}
+
 function clampQuery(str: string, maxChars = 64): string {
   return str.trim().replace(/\s+/g, " ").slice(0, maxChars);
 }

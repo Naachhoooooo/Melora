@@ -25,6 +25,7 @@ VALID_SOURCES = ("accounts", "mirrors", "ytm")
 DEFAULT_SOURCE_PRIORITY: tuple[str, ...] = ("accounts", "mirrors", "ytm")
 
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+DEFAULT_GITHUB_REPO = "Naachhoooooo/melora"
 
 
 def default_vault_dir() -> Path:
@@ -98,7 +99,7 @@ class NodeConfig:
     cookies_file: str | None = None
     theme: str = "system"
     minimize_to_tray: bool = True
-    github_repo: str = ""
+    github_repo: str = DEFAULT_GITHUB_REPO
     auto_check_updates: bool = True
     schema_version: int = SCHEMA_VERSION
 
@@ -126,7 +127,7 @@ class NodeConfig:
         self.cookies_browser = (self.cookies_browser or "").strip() or None
         self.cookies_file = (self.cookies_file or "").strip() or None
         self.theme = self.theme if self.theme in VALID_THEMES else "system"
-        self.github_repo = normalize_github_repo(self.github_repo)
+        self.github_repo = normalize_github_repo(self.github_repo) or DEFAULT_GITHUB_REPO
 
     @classmethod
     def exists(cls) -> bool:
@@ -160,7 +161,7 @@ class NodeConfig:
             cookies_file=raw.get("cookies_file"),
             theme=str(raw.get("theme") or "system"),
             minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
-            github_repo=str(raw.get("github_repo") or ""),
+            github_repo=str(raw.get("github_repo") or DEFAULT_GITHUB_REPO),
             auto_check_updates=bool(raw.get("auto_check_updates", True)),
         )
 

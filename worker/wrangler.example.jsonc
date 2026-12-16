@@ -50,7 +50,8 @@
       "BOT_TOKEN",
       "OWNER_ID",
       "TG_WEBHOOK_SECRET",
-      "JWT_SECRET"
+      "JWT_SECRET",
+      "SETUP_SECRET"
     ]
   },
   "vars": {

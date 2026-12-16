@@ -10,6 +10,8 @@ import type {
   SessionSummary,
   SourcesPayload,
   TidalDeviceAuthStart,
+  UpdateCheckResult,
+  UpdateInstallResult,
   VaultTrackRow,
 } from "../types/node";
 
@@ -275,7 +277,7 @@ function createDefaultPreviewConfig(): NodeConfig {
     cookies_file: null,
     theme: "system",
     minimize_to_tray: true,
-    github_repo: "",
+    github_repo: "Naachhoooooo/melora",
     auto_check_updates: true,
   };
 }
@@ -596,7 +598,7 @@ class LocalPreviewDriver {
 
       if (idx >= totalTracks) {
         this.clearTimers();
-        const completedLine = `Job #42  sync  12 cached · ${this.snapshot.uploaded} uploaded · 0 removed · 0 failed`;
+        const completedLine = `Sync           12 cached · ${this.snapshot.uploaded} uploaded · 0 removed · 0 failed`;
         this.snapshot = {
           ...this.snapshot,
           job_id: null,
@@ -614,7 +616,7 @@ class LocalPreviewDriver {
         this.emit("snapshot", { ...this.snapshot });
         this.pushEvent(
           "OK",
-          `Job #42 complete · ${this.snapshot.lossless_count} FLAC masters archived · ${this.snapshot.uploaded} tracks synced to Telegram`
+          `Sync complete · ${this.snapshot.lossless_count} FLAC masters archived · ${this.snapshot.uploaded} tracks synced to Telegram`
         );
         if (!this.snapshot.watch_mode) {
           void this.disconnect();
@@ -856,6 +858,32 @@ class LocalPreviewDriver {
     return {
       config: { ...this.config },
       sources: this.sourcesPayload(),
+    };
+  }
+
+  async checkForUpdates(_force = false, repo?: string): Promise<UpdateCheckResult> {
+    await new Promise((r) => window.setTimeout(r, 240));
+    const targetRepo = (repo || this.config?.github_repo || "Naachhoooooo/melora").trim();
+    return {
+      ok: true,
+      repo: targetRepo,
+      current_version: "3.0.0",
+      latest_version: "3.0.0",
+      tag_name: "v3.0.0",
+      update_available: false,
+      release_name: "Melora Node v3.0.0",
+      release_url: `https://github.com/${targetRepo}/releases/latest`,
+      release_notes: "",
+      published_at: "",
+      checked_at: Math.floor(Date.now() / 1000),
+      assets: {
+        windows_exe: "",
+        linux_appimage: "",
+        linux_deb: "",
+        android_apk: "",
+        sha256_sums: "",
+      },
+      error: "",
     };
   }
 }
@@ -1212,6 +1240,50 @@ export class NodeBridge {
   ): Promise<{ config: NodeConfig; sources: SourcesPayload }> {
     if (this.preview) return this.preview.updateSettings(patch);
     return this.request("PUT", "/api/settings", patch);
+  }
+
+  async checkForUpdates(force = false, repo?: string): Promise<UpdateCheckResult> {
+    if (this.preview) return this.preview.checkForUpdates(force, repo);
+    const params = new URLSearchParams();
+    if (force) params.set("force", "1");
+    if (repo && repo.trim()) params.set("repo", repo.trim());
+    const qs = params.toString();
+    return this.request("GET", `/api/updates/check${qs ? `?${qs}` : ""}`);
+  }
+
+  async installUpdate(info: UpdateCheckResult): Promise<UpdateInstallResult> {
+    if (this.platform === "android" || this.platform === "ios") {
+      const targetUrl = info.assets.android_apk || info.release_url;
+      await this.openExternalUrl(targetUrl);
+      return {
+        ok: true,
+        launched: true,
+        sha256_verified: false,
+        file_path: "",
+        fallback_url: targetUrl,
+        message: "Opened APK download link",
+      };
+    }
+
+    if (this.mode === "sidecar") {
+      const res = await this.request<UpdateInstallResult>("POST", "/api/updates/install", {
+        repo: info.repo,
+      });
+      if (!res.ok && res.fallback_url) {
+        await this.openExternalUrl(res.fallback_url);
+      }
+      return res;
+    }
+
+    await this.openExternalUrl(info.release_url);
+    return {
+      ok: true,
+      launched: false,
+      sha256_verified: false,
+      file_path: "",
+      fallback_url: info.release_url,
+      message: "Opened GitHub Releases page",
+    };
   }
 
   // ── Native OS Helpers ──────────────────────────────────────────────────

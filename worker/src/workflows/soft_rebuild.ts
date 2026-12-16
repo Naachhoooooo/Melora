@@ -102,7 +102,6 @@ async function editRebuildCards(
 }
 
 function renderSoftRebuildCardHtml(opts: {
-  jobId: number;
   displayName: string;
   inPlace: boolean;
   activeStageKey: string;
@@ -113,7 +112,7 @@ function renderSoftRebuildCardHtml(opts: {
 }): string {
   const steps = opts.inPlace ? INPLACE_STEPS : ROTATION_STEPS;
   return [
-    `<b>Cloud Soft Rebuild · Job #${opts.jobId}</b>`,
+    "<b>Cloud Soft Rebuild</b>",
     `<b>Playlist</b> · <code>${esc(opts.displayName)}</code>`,
     ...renderStageChecklist(steps, opts.activeStageKey),
     "",
@@ -316,7 +315,7 @@ export async function runSoftRebuildWorkflow(
       const totalDurationMs = manifest.tracks.reduce((sum, t) => sum + (t.duration_ms || 0), 0);
       const losslessCount = manifest.tracks.filter(
         (t) =>
-          t.match_source === "local" &&
+          ["local", "lossless", "mirror", "account", "override"].includes(t.match_source) &&
           t.duration_ms > 0 &&
           (t.file_size_bytes * 8.0) / t.duration_ms >= 450.0
       ).length;
@@ -351,7 +350,6 @@ export async function runSoftRebuildWorkflow(
           manifest.backendChatId,
           manifest.ingestMsgId,
           renderSoftRebuildCardHtml({
-            jobId: params.jobId,
             displayName: manifest.displayName,
             inPlace: true,
             activeStageKey: "clearing_messages",
@@ -395,6 +393,7 @@ export async function runSoftRebuildWorkflow(
             threadId: manifest.oldThreadId,
             headerMsgId,
             inPlace: true,
+            iconApplied: Boolean(manifest.iconCustomEmojiId),
             iconFallbackNote: null as string | null,
           };
         }
@@ -410,7 +409,6 @@ export async function runSoftRebuildWorkflow(
         manifest.backendChatId,
         manifest.ingestMsgId,
         renderSoftRebuildCardHtml({
-          jobId: params.jobId,
           displayName: manifest.displayName,
           inPlace: false,
           activeStageKey: "creating_topic",
@@ -438,6 +436,7 @@ export async function runSoftRebuildWorkflow(
         threadId: created.threadId,
         headerMsgId,
         inPlace: false,
+        iconApplied: created.iconApplied,
         iconFallbackNote: created.iconFallbackNote,
       };
     }
@@ -445,6 +444,7 @@ export async function runSoftRebuildWorkflow(
   const newThreadId = topicSetup.threadId;
   const headerMsgId = topicSetup.headerMsgId;
   const inPlace = topicSetup.inPlace;
+  const iconApplied = topicSetup.iconApplied;
   const iconFallbackNote = topicSetup.iconFallbackNote;
 
   // Step 3: Publish in 20-track bursts with durable 64s sleeps
@@ -503,7 +503,6 @@ export async function runSoftRebuildWorkflow(
             manifest.backendChatId,
             manifest.ingestMsgId,
             renderSoftRebuildCardHtml({
-              jobId: params.jobId,
               displayName: manifest.displayName,
               inPlace,
               activeStageKey: inPlace ? "republishing" : "rotating_topic",
@@ -531,8 +530,8 @@ export async function runSoftRebuildWorkflow(
             .bind(nowSec(), params.jobId)
             .run();
           const abortHtml = inPlace
-            ? `<b>Cloud Soft Rebuild Aborted · Job #${params.jobId}</b>\n<i>Existing topic kept intact; run Soft Rebuild again to finish republishing.</i>`
-            : `<b>Cloud Soft Rebuild Aborted · Job #${params.jobId}</b>\n<i>Temporary replacement topic cleaned up.</i>`;
+            ? "<b>Cloud Soft Rebuild · Aborted</b>\n<i>Existing topic kept intact; run Soft Rebuild again to finish republishing.</i>"
+            : "<b>Cloud Soft Rebuild · Aborted</b>\n<i>Temporary replacement topic cleaned up.</i>";
           await editRebuildCards(
             bot,
             manifest.payloadJson,
@@ -565,7 +564,7 @@ export async function runSoftRebuildWorkflow(
       )
         .bind(nowSec(), params.jobId)
         .run();
-      const failHtml = `<b>Cloud Soft Rebuild Failed · Job #${params.jobId}</b>\n<code>${esc(String(err).slice(0, 180))}</code>`;
+      const failHtml = `<b>Cloud Soft Rebuild · Failed</b>\n<code>${esc(String(err).slice(0, 180))}</code>`;
       await editRebuildCards(
         bot,
         manifest.payloadJson,
@@ -661,7 +660,6 @@ export async function runSoftRebuildWorkflow(
           manifest.backendChatId,
           manifest.ingestMsgId,
           renderSoftRebuildCardHtml({
-            jobId: params.jobId,
             displayName: manifest.displayName,
             inPlace: false,
             activeStageKey: "deleting_old_topic",
@@ -727,7 +725,6 @@ export async function runSoftRebuildWorkflow(
         manifest.backendChatId,
         manifest.ingestMsgId,
         renderSoftRebuildCardHtml({
-          jobId: params.jobId,
           displayName: manifest.displayName,
           inPlace: true,
           activeStageKey: "updating_header",
@@ -743,7 +740,7 @@ export async function runSoftRebuildWorkflow(
       const totalDurationMs = manifest.tracks.reduce((sum, t) => sum + (t.duration_ms || 0), 0);
       const losslessCount = manifest.tracks.filter(
         (t) =>
-          t.match_source === "local" &&
+          ["local", "lossless", "mirror", "account", "override"].includes(t.match_source) &&
           t.duration_ms > 0 &&
           (t.file_size_bytes * 8.0) / t.duration_ms >= 450.0
       ).length;
@@ -781,11 +778,12 @@ export async function runSoftRebuildWorkflow(
         : "Topic rotated · old topic removed";
 
     const completeLines = [
-      `<b>Cloud Soft Rebuild Complete · Job #${params.jobId}</b>`,
+      "<b>Cloud Soft Rebuild · Complete</b>",
       `<b>Playlist</b> · <code>${esc(manifest.displayName)}</code>`,
       ...renderStageChecklist(inPlace ? INPLACE_STEPS : ROTATION_STEPS, null, { allDone: true }),
       "",
-      `<code>${esc(elapsed)}</code> · <code>${publishedRows.length}</code> tracks · <i>${esc(modeNote)}</i>`,
+      `<b>Duration</b> · <code>${esc(elapsed)}</code> · <code>${publishedRows.length} tracks</code>`,
+      `<b>Result</b> · <i>${esc(modeNote)}</i>`,
     ];
     if (iconFallbackNote) {
       completeLines.push(`<b>Icon Note</b> · <i>${esc(iconFallbackNote)}</i>`);
@@ -805,11 +803,34 @@ export async function runSoftRebuildWorkflow(
     await upsertFrontendLobbyCard(bot, env, { allowCreate: false }).catch(() => {});
 
     if (manifest.changelogOutput !== "silent") {
+      const topicLine = inPlace
+        ? `#${newThreadId} preserved`
+        : deleteResult.attempted && !deleteResult.deleted
+          ? `Rotated to #${newThreadId} · Old topic #${manifest.oldThreadId} requires manual cleanup`
+          : manifest.oldThreadId && manifest.oldThreadId !== newThreadId
+            ? `Rotated to #${newThreadId} · Old topic #${manifest.oldThreadId} deleted`
+            : `Created #${newThreadId}`;
+      const iconLine = inPlace
+        ? manifest.iconCustomEmojiId
+          ? "Custom emoji preserved"
+          : "Default mood color"
+        : iconApplied
+          ? "Custom emoji preserved"
+          : iconFallbackNote
+            ? "Fallback to mood color"
+            : "Playlist mood color";
+      const headerLine = headerMsgId ? "Pinned card updated" : "Skipped";
+
       const logLines = [
-        `<b>Melora › Ops Log · Job #${params.jobId}</b>`,
-        `<code>● Complete · Cloud Soft Rebuild · ${esc(elapsed)}</code>`,
+        "<b>Melora › Ops Log · Cloud Soft Rebuild</b>",
+        `<code>● Complete · Time Taken ${esc(elapsed)}</code>`,
         "",
-        `<b>${esc(manifest.displayName)}</b> · <code>${publishedRows.length} tracks</code> <i>(${inPlace ? "rebuilt in place" : "topic rotated in exact CSV order"})</i>`,
+        `<b>Playlist</b> · <code>${esc(manifest.displayName)}</code>`,
+        `<b>Mode</b> · <code>${inPlace ? "In-Place Refresh (<47h window)" : "Topic Rotation"}</code>`,
+        `<b>Tracks</b> · <code>${publishedRows.length} / ${totalTracks} republished${inPlace ? "" : " in order"}</code>`,
+        `<b>Topic</b> · <code>${esc(topicLine)}</code>`,
+        `<b>Icon</b> · <code>${esc(iconLine)}</code>`,
+        `<b>Header</b> · <code>${esc(headerLine)}</code>`,
       ];
       if (iconFallbackNote) {
         logLines.push(`<b>Icon Note</b> · <i>${esc(iconFallbackNote)}</i>`);

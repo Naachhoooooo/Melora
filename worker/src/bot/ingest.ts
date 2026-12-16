@@ -452,14 +452,14 @@ export async function handlePickerCallback(
       card_chat_id: cardChatId,
     };
     const jobId = await createJob(env.DB, "sync", "queued", payload, state.fileId, msgId);
-    await ackToast(ctx, `Sync #${jobId} queued`);
+    await ackToast(ctx, "Sync queued");
 
     const html = [
-      `<b>Sync Queued · Job #${jobId}</b>`,
-      `<code>${chosen.length} playlist${chosen.length === 1 ? "" : "s"} selected</code> · <i>Waiting for manual local node.</i>`,
-      "<i>Run</i> <code>melora-node</code> <i>on your laptop to begin processing.</i>",
+      "<b>Sync Queued</b>",
+      `<code>${chosen.length} playlist${chosen.length === 1 ? "" : "s"} selected</code> · <i>Waiting for Melora Node.</i>`,
+      "<i>Open Melora Node on your computer to start.</i>",
     ].join("\n");
-    const kb = new InlineKeyboard().text("Cancel Job", `job:cx:${jobId}`);
+    const kb = new InlineKeyboard().text("Cancel Process", `job:cx:${jobId}`);
     await renderOrEdit(ctx, html, kb);
 
     if (cfg.backendChatId && cfg.topicIngest && cardChatId !== cfg.backendChatId) {
@@ -557,7 +557,7 @@ export async function handleJobAndConfirmCallback(
   if (ns === "job") {
     const jobId = parsePositiveInt(parts[2]);
     if (!jobId) {
-      await ackToast(ctx, "Invalid job ID");
+      await ackToast(ctx, "Invalid process");
       return;
     }
     if (action === "cx") {
@@ -567,17 +567,17 @@ export async function handleJobAndConfirmCallback(
         .bind(nowSec(), jobId)
         .run();
       if ((res.meta.changes ?? 0) === 0) {
-        await ackToast(ctx, "Job already active or finished");
+        await ackToast(ctx, "Process already active or finished");
         return;
       }
-      await ackToast(ctx, `Job #${jobId} cancelled`);
+      await ackToast(ctx, "Process cancelled");
       const [cfg, jobRow] = await Promise.all([
         getGroupConfig(env.DB),
         env.DB.prepare("SELECT ingest_msg_id, payload_json FROM jobs WHERE id = ?")
           .bind(jobId)
           .first<{ ingest_msg_id: number | null; payload_json: string | null }>(),
       ]);
-      const cancelledHtml = `<b>Job #${jobId} · Cancelled</b>\n<i>Removed from queue.</i>`;
+      const cancelledHtml = "<b>Process · Cancelled</b>\n<i>Removed from queue.</i>";
       const targets = resolveSyncCardTargets(
         jobRow?.payload_json,
         cfg.backendChatId,
@@ -671,7 +671,7 @@ export async function handleJobAndConfirmCallback(
           bot.api.editMessageReplyMarkup(t.chatId, t.msgId).catch(() => {})
         )
       );
-      await ackToast(ctx, `Abort sent for #${jobId}`);
+      await ackToast(ctx, "Abort signal sent");
       return;
     }
   }
@@ -756,7 +756,7 @@ export async function handleJobAndConfirmCallback(
         await ackToast(ctx, "Entry already queued or resolved");
         return;
       }
-      const jobId = await createJob(env.DB, "override", "queued", {
+      await createJob(env.DB, "override", "queued", {
         dead_letter_id: dlId,
         playlist_slug: row.playlist_slug,
         spotify_uri: row.spotify_uri,
@@ -766,10 +766,10 @@ export async function handleJobAndConfirmCallback(
         duration_ms: row.duration_ms,
         override_url: null,
       });
-      await ackToast(ctx, `Retry queued (#${jobId})`);
+      await ackToast(ctx, "Retry queued");
       await renderOrEdit(
         ctx,
-        `<b>Dead-Letter Retry Queued · Job #${jobId}</b>\n<code>${esc(row.title)}</code> — <i>${esc(row.artists)}</i>`,
+        `<b>Dead-Letter Retry Queued</b>\n<code>${esc(row.title)}</code> — <i>${esc(row.artists)}</i>`,
         new InlineKeyboard()
       );
     }
@@ -812,7 +812,7 @@ export async function handleDeadLetterReply(
 
     if (!updated) return false;
 
-    const jobId = await createJob(env.DB, "override", "queued", {
+    await createJob(env.DB, "override", "queued", {
       dead_letter_id: dl.id,
       playlist_slug: dl.playlist_slug,
       spotify_uri: dl.spotify_uri,
@@ -825,7 +825,7 @@ export async function handleDeadLetterReply(
     });
 
     await ctx.reply(
-      `<b>Override Queued · Job #${jobId}</b>\n<code>${esc(dl.title)}</code> <i>will download from your supplied URL on the next local node run.</i>`,
+      `<b>Override Queued</b>\n<code>${esc(dl.title)}</code> <i>will download from your supplied URL on the next Melora Node run.</i>`,
       {
         parse_mode: "HTML",
         reply_parameters: { message_id: msg.message_id },
@@ -838,7 +838,7 @@ export async function handleDeadLetterReply(
   if (!tr) return false;
 
   const affectedSlugs = await listSlugsForTrack(env.DB, tr.spotify_uri);
-  const jobId = await createJob(env.DB, "override", "queued", {
+  await createJob(env.DB, "override", "queued", {
     dead_letter_id: null,
     playlist_slug: affectedSlugs[0] ?? "",
     affected_slugs: affectedSlugs,
@@ -856,7 +856,7 @@ export async function handleDeadLetterReply(
 
   const srcLabel = overrideSourceKind === "direct_url" ? "direct download link" : "URL";
   await ctx.reply(
-    `<b>Track Replace Queued · Job #${jobId}</b>\n<code>${esc(tr.title)}</code> <i>will replace #backend audio, local folder &amp; ${affectedSlugs.length} playlist(s) from your ${srcLabel}.</i>`,
+    `<b>Track Replace Queued</b>\n<code>${esc(tr.title)}</code> <i>will replace #backend audio, local folder &amp; ${affectedSlugs.length} playlist(s) from your ${srcLabel}.</i>`,
     {
       parse_mode: "HTML",
       reply_parameters: { message_id: msg.message_id },
@@ -909,7 +909,7 @@ export async function handleBackendFileReply(
       .first<{ id: number }>();
     if (!updated) return false;
 
-    const jobId = await createJob(env.DB, "override", "queued", {
+    await createJob(env.DB, "override", "queued", {
       dead_letter_id: dl.id,
       playlist_slug: dl.playlist_slug,
       spotify_uri: dl.spotify_uri,
@@ -922,7 +922,7 @@ export async function handleBackendFileReply(
       override_kind: "tg_file",
     });
     await ctx.reply(
-      `<b>File Override Queued · Job #${jobId}</b>\n<code>${esc(dl.title)}</code> <i>will package &amp; sync from your uploaded file on the next local node run.</i>`,
+      `<b>File Override Queued</b>\n<code>${esc(dl.title)}</code> <i>will package &amp; sync from your uploaded file on the next Melora Node run.</i>`,
       { parse_mode: "HTML", reply_parameters: { message_id: msg.message_id } }
     );
     return true;
@@ -1002,7 +1002,7 @@ export async function handleBackendFileReply(
     return true;
   }
 
-  const jobId = await createJob(env.DB, "override", "queued", {
+  await createJob(env.DB, "override", "queued", {
     dead_letter_id: null,
     playlist_slug: affectedSlugs[0] ?? "",
     affected_slugs: affectedSlugs,
@@ -1020,7 +1020,7 @@ export async function handleBackendFileReply(
   });
 
   await ctx.reply(
-    `<b>File Replace Queued · Job #${jobId}</b>\n<code>${esc(tr.title)}</code> <i>will package from your uploaded file and update #backend, local folder &amp; ${affectedSlugs.length} playlist(s).</i>`,
+    `<b>File Replace Queued</b>\n<code>${esc(tr.title)}</code> <i>will package from your uploaded file and update #backend, local folder &amp; ${affectedSlugs.length} playlist(s).</i>`,
     { parse_mode: "HTML", reply_parameters: { message_id: msg.message_id } }
   );
   return true;

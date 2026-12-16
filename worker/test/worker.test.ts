@@ -2216,6 +2216,213 @@ describe("Melora Worker Production Suite", () => {
     expect(hrEdit!.body).toContain("<b>Track</b> · <code>Midnight City — M83</code>");
     expect(hrEdit!.body).not.toContain("10-track bundles");
   });
+
+  it("renders enriched /playlists overview & detail metrics, redesigned Soft Rebuild prompt, clean /server process labels, and structured #ops-logs", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '12', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, header_msg_id, status, track_count, total_size_bytes) VALUES (10, 'liminal.csv', 'Liminal', 404, 707, 'active', 2, 24000000)"
+      ),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:alac1', 'Dreamcatcher', 'Bahramji', 240000, 'BF_A1', 101, 20000000, 'lossless', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:aac1', 'Solaris', 'Rival Consoles', 240000, 'BF_A2', 102, 4000000, 'isrc', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('liminal.csv', 0, 'spotify:track:alac1', 501, 0, ?)"
+      ).bind(now - 200_000),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('liminal.csv', 1, 'spotify:track:aac1', 502, 0, ?)"
+      ).bind(now - 200_000),
+      env.DB.prepare(
+        "INSERT INTO jobs (id, type, status, payload_json, created_at, updated_at) VALUES (88, 'soft_rebuild', 'queued', '{\"playlist_slug\":\"liminal.csv\"}', ?, ?)"
+      ).bind(now, now),
+    ]);
+
+    const calls: { url: string; body: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      calls.push({ url, body });
+      if (url.endsWith("/createForumTopic")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_thread_id: 999, name: "Liminal" } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/sendMediaGroup")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: [{ message_id: 8001 }, { message_id: 8002 }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 7777 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // 1. /playlists overview shows total playlists, tracks, runtime, total size, avg size, and audio quality
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 601,
+        message: {
+          message_id: 7001,
+          date: now,
+          chat: { id: Number(env.OWNER_ID), type: "private" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "/playlists",
+          entities: [{ offset: 0, length: 10, type: "bot_command" }],
+        },
+      }),
+    });
+    const listCall = calls.find((c) => c.url.endsWith("/sendMessage") && c.body.includes("Melora Playlists"));
+    expect(listCall).toBeDefined();
+    expect(listCall!.body).toContain("1 playlist");
+    expect(listCall!.body).toContain("2 tracks");
+    expect(listCall!.body).toContain("8m");
+    expect(listCall!.body).toContain("avg");
+    expect(listCall!.body).toContain("50% ALAC");
+    expect(listCall!.body).toContain("50% AAC");
+
+    // 2. Detail view shows Runtime, Audio, Storage breakdown
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 602,
+        callback_query: {
+          id: "cb_pl_view",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 7002, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:v:10:1",
+        },
+      }),
+    });
+    const detailCall = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(detailCall).toBeDefined();
+    expect(detailCall!.body).toContain("<b>Runtime</b>");
+    expect(detailCall!.body).toContain("<b>Audio</b>");
+    expect(detailCall!.body).toContain("<b>Storage</b>");
+
+    // 3. Soft Rebuild menu hides internal jargon (Cloudflare Workflows, file_ids, Job #)
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 603,
+        callback_query: {
+          id: "cb_pl_sr",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 7002, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:sr:10:1",
+        },
+      }),
+    });
+    const srCall = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(srCall).toBeDefined();
+    expect(srCall!.body).toContain("Start Soft Rebuild");
+    expect(srCall!.body).not.toContain("Cloudflare Workflows");
+    expect(srCall!.body).not.toContain("file_ids");
+    expect(srCall!.body).not.toContain("Job #");
+
+    // 4. /server uses clean Process labels without Job #
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 604,
+        message: {
+          message_id: 7003,
+          date: now,
+          chat: { id: Number(env.OWNER_ID), type: "private" },
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          text: "/server",
+          entities: [{ offset: 0, length: 7, type: "bot_command" }],
+        },
+      }),
+    });
+    const srvCall = calls.find((c) => c.url.endsWith("/sendMessage") && c.body.includes("Melora Server"));
+    expect(srvCall).toBeDefined();
+    expect(srvCall!.body).not.toContain("Job #");
+    expect(srvCall!.body).not.toContain("#88");
+    expect(srvCall!.body).toContain("1 process waiting");
+
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 605,
+        callback_query: {
+          id: "cb_srv_jobs",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 7004, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "srv:jobs",
+        },
+      }),
+    });
+    const jobsCall = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(jobsCall).toBeDefined();
+    expect(jobsCall!.body).toContain("Soft Rebuild");
+    expect(jobsCall!.body).not.toContain("Job #");
+    expect(jobsCall!.body).not.toContain("#88");
+
+    // 5. Cloud Soft Rebuild emits structured #ops-logs report with Time Taken and zero Job #
+    calls.length = 0;
+    const fakeStep = {
+      async do<T>(_name: string, a: unknown, b?: unknown): Promise<T> {
+        const fn = (typeof a === "function" ? a : b) as () => Promise<T>;
+        return fn();
+      },
+      async sleep(): Promise<void> {
+        return;
+      },
+    };
+    await runSoftRebuildWorkflow(
+      env,
+      { jobId: 88, playlistSlug: "liminal.csv", displayName: "Liminal", ingestMsgId: 888 },
+      fakeStep
+    );
+    const opsLogCall = calls.find(
+      (c) => c.url.endsWith("/sendMessage") && c.body.includes('"message_thread_id":12')
+    );
+    expect(opsLogCall).toBeDefined();
+    expect(opsLogCall!.body).toContain("Melora › Ops Log · Cloud Soft Rebuild");
+    expect(opsLogCall!.body).toContain("Time Taken");
+    expect(opsLogCall!.body).toContain("<b>Playlist</b>");
+    expect(opsLogCall!.body).toContain("<b>Mode</b>");
+    expect(opsLogCall!.body).toContain("<b>Tracks</b>");
+    expect(opsLogCall!.body).toContain("<b>Topic</b>");
+    expect(opsLogCall!.body).toContain("<b>Icon</b>");
+    expect(opsLogCall!.body).toContain("<b>Header</b>");
+    expect(opsLogCall!.body).not.toContain("Job #");
+  });
 });
+
 
 

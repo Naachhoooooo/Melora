@@ -649,3 +649,115 @@ async def test_zero_downtime_rotation_stages_icon_and_old_topic_deletion() -> No
     assert len(errors) == 1
     assert "CHAT_ADMIN_REQUIRED" in errors[0]
 
+
+@pytest.mark.asyncio
+async def test_github_updater_semver_and_sidecar_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from melora_node.config import DEFAULT_GITHUB_REPO
+    from melora_node.updater import (
+        check_github_release_update,
+        clear_update_cache,
+        is_newer_version,
+    )
+
+    clear_update_cache()
+    cfg = NodeConfig(
+        worker_url="https://melora.example.workers.dev",
+        key_id="ed25519_upd",
+        device_name="updater-test",
+        github_repo="",
+    )
+    assert cfg.github_repo == DEFAULT_GITHUB_REPO
+
+    assert is_newer_version("v3.0.1", "3.0.0") is True
+    assert is_newer_version("v3.0.0", "3.0.0") is False
+    assert is_newer_version("v3.1.0-rc1", "3.1.0") is False
+    assert is_newer_version("v3.1.0", "3.1.0-rc1") is True
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/repos/{DEFAULT_GITHUB_REPO}/releases/latest"
+        return httpx.Response(
+            200,
+            json={
+                "tag_name": "v3.1.0",
+                "name": "Melora Node v3.1.0",
+                "html_url": f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/tag/v3.1.0",
+                "published_at": "2026-12-16T00:00:00Z",
+                "body": "Installer release",
+                "assets": [
+                    {
+                        "name": "Melora-Node_3.1.0_x64-setup.exe",
+                        "browser_download_url": f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v3.1.0/Melora-Node_3.1.0_x64-setup.exe",
+                    },
+                    {
+                        "name": "Melora-Node-android-arm64.apk",
+                        "browser_download_url": f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v3.1.0/Melora-Node-android-arm64.apk",
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v3.1.0/SHA256SUMS.txt",
+                    },
+                ],
+            },
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(gh_handler))
+    try:
+        res = await check_github_release_update(
+            DEFAULT_GITHUB_REPO, "3.0.0", force=True, http_client=mock_http
+        )
+        assert res["ok"] is True
+        assert res["update_available"] is True
+        assert res["latest_version"] == "3.1.0"
+        assert res["assets"]["windows_exe"].endswith(".exe")
+        assert res["assets"]["android_apk"].endswith(".apk")
+        assert res["assets"]["sha256_sums"].endswith("SHA256SUMS.txt")
+    finally:
+        await mock_http.aclose()
+
+    cache_db = LocalCacheDB(tmp_path / "upd_cache.db")
+    ctrl = SidecarController(cache_db=cache_db)
+
+    async def fake_check(*, force: bool = False, repo: str = "") -> dict[str, Any]:
+        del force
+        return {
+            "ok": True,
+            "repo": repo or DEFAULT_GITHUB_REPO,
+            "current_version": "3.0.0",
+            "latest_version": "3.1.0",
+            "tag_name": "v3.1.0",
+            "update_available": True,
+            "release_name": "Melora Node v3.1.0",
+            "release_url": f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/tag/v3.1.0",
+            "release_notes": "",
+            "published_at": "",
+            "checked_at": 1,
+            "assets": {
+                "windows_exe": "",
+                "linux_appimage": "",
+                "linux_deb": "",
+                "android_apk": "",
+                "sha256_sums": "",
+            },
+            "error": "",
+        }
+
+    monkeypatch.setattr(ctrl, "check_updates", fake_check)
+    token = "b" * 64
+    server = SidecarServer(ctrl, token, port=0)
+    port = await server.start()
+    try:
+        async with httpx.AsyncClient() as client:
+            r = await client.get(
+                f"http://127.0.0.1:{port}/api/updates/check?force=1",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["update_available"] is True
+            assert body["repo"] == DEFAULT_GITHUB_REPO
+    finally:
+        await server.stop()
+
+

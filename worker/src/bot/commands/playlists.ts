@@ -7,6 +7,8 @@ import {
   deleteUiState,
   getGroupConfig,
   getPlaylistById,
+  getPlaylistDetailMetrics,
+  getPlaylistsOverviewMetrics,
   getUiState,
   listPlaylists,
   nowSec,
@@ -16,7 +18,10 @@ import {
 import { formatResetCountdown, getQuotaStatus } from "../../db/quota";
 import type { PromptState } from "../bot";
 import {
+  formatAudioQualitySummary,
+  formatAverageSize,
   formatLiveRelativeTime,
+  formatTotalDuration,
   upsertFrontendLobbyCard,
   upsertPlaylistHeaderCard,
 } from "../headers";
@@ -103,7 +108,7 @@ async function renderTopicIconPicker(
 
   const lines = [
     ...menuHeader(["Melora Playlists", p.display_name, "Topic Icon"], subtitle),
-    `<b>Current Icon</b> · <code>${p.icon_custom_emoji_id ? "Saved" : "Auto color"}</code>`,
+    `<b>Current Icon</b> · <code>${p.icon_custom_emoji_id ? "Custom saved" : "Default color"}</code>`,
   ];
 
   const kb = new InlineKeyboard();
@@ -142,7 +147,10 @@ export async function renderPlaylistsMenu(
   env: Env,
   page = 1
 ): Promise<void> {
-  const all = await listPlaylists(env.DB);
+  const [all, metrics] = await Promise.all([
+    listPlaylists(env.DB),
+    getPlaylistsOverviewMetrics(env.DB),
+  ]);
   const totalTracks = all.reduce((acc, p) => acc + p.track_count, 0);
   const totalBytes = all.reduce((acc, p) => acc + p.total_size_bytes, 0);
 
@@ -161,11 +169,17 @@ export async function renderPlaylistsMenu(
   const safePage = Math.min(Math.max(1, page), totalPages);
   const slice = all.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
-  const html = menuHeader(
-    ["Melora Playlists"],
-    `<code>${all.length} playlists</code> · <code>${totalTracks} tracks</code> · <code>${formatBytes(totalBytes)}</code>`,
-    false
-  ).join("\n");
+  const effectiveTracks = totalTracks > 0 ? totalTracks : metrics.trackedCount;
+  const qualityDenom = metrics.trackedCount > 0 ? metrics.trackedCount : totalTracks;
+  const runtimeLabel = formatTotalDuration(metrics.totalDurationMs);
+  const avgLabel = formatAverageSize(totalBytes, effectiveTracks);
+  const qualityLabel = formatAudioQualitySummary(qualityDenom, metrics.losslessCount);
+  const overviewSubtitle = [
+    `<code>${all.length} playlist${all.length === 1 ? "" : "s"}</code> · <code>${totalTracks} tracks</code> · <code>${esc(runtimeLabel)}</code>`,
+    `<code>${formatBytes(totalBytes)} total</code> · <code>${esc(avgLabel)} avg</code> · <code>${esc(qualityLabel)}</code>`,
+  ].join("\n");
+
+  const html = menuHeader(["Melora Playlists"], overviewSubtitle, false).join("\n");
 
   const kb = new InlineKeyboard();
   for (const p of slice) {
@@ -195,22 +209,14 @@ export async function renderPlaylistDetail(
     return;
   }
 
-  const dlCount =
-    (
-      await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM dead_letter WHERE playlist_slug = ? AND status = 'open'"
-      )
-        .bind(p.slug)
-        .first<{ cnt: number }>()
-    )?.cnt ?? 0;
-
-  const avgMb =
-    p.track_count > 0
-      ? `${(p.total_size_bytes / p.track_count / (1024 * 1024)).toFixed(1)} MB`
-      : "0 MB";
+  const metrics = await getPlaylistDetailMetrics(env.DB, p.slug);
+  const avgLabel = formatAverageSize(p.total_size_bytes, p.track_count);
+  const runtimeLabel = formatTotalDuration(metrics.totalDurationMs);
+  const qualityDenom = metrics.trackedCount > 0 ? metrics.trackedCount : p.track_count;
+  const audioQuality = formatAudioQualitySummary(qualityDenom, metrics.losslessCount);
 
   const descText = (p.description ?? "").trim();
-  const iconLabel = p.icon_custom_emoji_id ? "Custom saved" : "Auto color";
+  const iconLabel = p.icon_custom_emoji_id ? "Custom saved" : "Default color";
   const html = [
     ...menuHeader(
       ["Melora Playlists", p.display_name],
@@ -218,8 +224,9 @@ export async function renderPlaylistDetail(
     ),
     `<b>Description</b> · ${descText ? `<i>${esc(descText)}</i>` : "<code>None</code>"}`,
     `<b>Frontend Topic</b> · <code>${p.frontend_thread_id ? `#${p.frontend_thread_id}` : "Unbound"}</code> · <b>Icon</b> · <code>${iconLabel}</code>`,
-    `<b>Tracks</b> · <code>${p.track_count} synced · ${dlCount} dead-letter</code>`,
-    `<b>Total Size</b> · <code>${formatBytes(p.total_size_bytes)}</code> · <b>Avg</b> · <code>${avgMb}</code>`,
+    `<b>Tracks</b> · <code>${p.track_count} synced · ${metrics.dlCount} dead-letter</code>`,
+    `<b>Runtime</b> · <code>${esc(runtimeLabel)}</code> · <b>Audio</b> · <code>${esc(audioQuality)}</code>`,
+    `<b>Storage</b> · <code>${formatBytes(p.total_size_bytes)} total · ${esc(avgLabel)} avg</code>`,
     `<b>Last Synced</b> · ${formatLiveRelativeTime(p.last_synced_at)}`,
   ].join("\n");
 
@@ -305,8 +312,14 @@ export async function handlePlaylistsCallback(
   if (action === "sr" || action === "hr") {
     const isHard = action === "hr";
     await ackSilent(ctx);
-    let modeLine = "";
-    if (!isHard) {
+    const estMinutes = Math.max(1, Math.ceil(p.track_count / 20));
+    const detailRows: string[] = [];
+    if (isHard) {
+      detailRows.push(
+        "<b>Mode</b> · <code>Full Re-Download &amp; Topic Rotation</code>",
+        `<b>Icon</b> · <code>${p.icon_custom_emoji_id ? "Preserves saved custom emoji" : "Uses playlist mood color"}</code>`
+      );
+    } else {
       const ageRow = await env.DB.prepare(
         "SELECT COUNT(*) AS cnt, MIN(posted_at) AS oldest FROM playlist_tracks WHERE playlist_slug = ?"
       )
@@ -318,23 +331,32 @@ export async function handlePlaylistsCallback(
         (ageRow?.cnt ?? 0) > 0 &&
         ageRow?.oldest != null &&
         now - ageRow.oldest < 47 * 3600;
-      modeLine = canInPlace
-        ? `<b>Mode</b> · <code>In-Place (&lt;47h · keeps same topic &amp; icon)</code>`
-        : `<b>Mode</b> · <code>Topic Rotation (48h+ gate · ${p.icon_custom_emoji_id ? "preserves saved icon" : "auto color"})</code>`;
+      if (canInPlace) {
+        detailRows.push(
+          "<b>Mode</b> · <code>In-Place Refresh</code>",
+          "<b>Topic</b> · <code>Keeps current topic and icon (&lt;47h window)</code>"
+        );
+      } else {
+        detailRows.push(
+          "<b>Mode</b> · <code>Fresh Topic Rotation</code>",
+          "<b>Topic</b> · <code>Creates new topic, copies tracks, removes old topic</code>",
+          `<b>Icon</b> · <code>${p.icon_custom_emoji_id ? "Preserves saved custom emoji" : "Uses playlist mood color"}</code>`
+        );
+      }
     }
     const html = [
       ...menuHeader(
         ["Melora Playlists", p.display_name, isHard ? "Hard Rebuild" : "Soft Rebuild"],
         isHard
-          ? "<i>Invalidates cached Backend tracks for this playlist, re-downloads fresh audio and artwork on your local node, and rotates the Frontend topic cleanly.</i>"
-          : "<i>Republishes this playlist directly in the cloud (Cloudflare Workflows) in exact CSV order using cached Backend file_ids. No laptop needed.</i>"
+          ? "<i>Re-downloads fresh audio and artwork on Melora Node, updates your Backend archive, and rotates the Frontend topic in exact order.</i>"
+          : "<i>Rebuilds this playlist in exact Spotify order using audio already stored in your Backend archive. Runs in the cloud without your computer.</i>"
       ),
-      ...(modeLine ? [modeLine] : []),
-      `<b>Scope</b> · <code>${p.track_count} tracks · ~${Math.max(1, Math.ceil(p.track_count / 20))} min</code>`,
+      ...detailRows,
+      `<b>Tracks</b> · <code>${p.track_count} tracks · Est. ~${estMinutes} min</code>`,
     ].join("\n");
     const kb = new InlineKeyboard()
       .text(
-        isHard ? "Queue Hard Rebuild" : "Start Cloud Soft Rebuild",
+        isHard ? "Queue Hard Rebuild" : "Start Soft Rebuild",
         `pl:${action}c:${p.id}:${returnPage}`
       )
       .row()
@@ -357,7 +379,7 @@ export async function handlePlaylistsCallback(
       .bind(p.slug)
       .first<{ id: number }>();
     if (existingJob) {
-      await ackToast(ctx, `Rebuild #${existingJob.id} already active`);
+      await ackToast(ctx, "Rebuild already active for this playlist");
       await renderPlaylistDetail(ctx, env, p.id, returnPage);
       return;
     }
@@ -381,7 +403,7 @@ export async function handlePlaylistsCallback(
       if (activeJob) {
         await ackAlert(
           ctx,
-          `Job #${activeJob.id} is currently active. Wait for it to finish before starting a Cloud Soft Rebuild.`
+          "Another process is currently active. Wait for it to finish before starting a Soft Rebuild."
         );
         return;
       }
@@ -391,12 +413,14 @@ export async function handlePlaylistsCallback(
     if (cfg.topicIngest) {
       const card = canRunCloud
         ? [
-            `<b>Cloud Soft Rebuild Starting · ${esc(p.display_name)}</b>`,
-            `<code>${p.track_count} tracks</code> · <i>Running on Cloudflare Workflows (no laptop needed).</i>`,
+            "<b>Cloud Soft Rebuild · Starting</b>",
+            `<b>Playlist</b> · <code>${esc(p.display_name)}</code>`,
+            `<code>${p.track_count} tracks</code> · <i>Preparing in the cloud...</i>`,
           ].join("\n")
         : [
-            `<b>${action === "hrc" ? "Hard Rebuild" : "Soft Rebuild"} Queued · ${esc(p.display_name)}</b>`,
-            `<code>${p.track_count} tracks</code> · <i>Waiting for local media node.</i>`,
+            `<b>${action === "hrc" ? "Hard Rebuild" : "Soft Rebuild"} · Queued</b>`,
+            `<b>Playlist</b> · <code>${esc(p.display_name)}</code>`,
+            `<code>${p.track_count} tracks</code> · <i>Waiting for Melora Node.</i>`,
           ].join("\n");
       const sent = await bot.api
         .sendMessage(cfg.backendChatId, card, {
@@ -454,7 +478,7 @@ export async function handlePlaylistsCallback(
       await bot.api
         .editMessageReplyMarkup(cfg.backendChatId, ingestMsgId, {
           reply_markup: new InlineKeyboard().text(
-            cloudStarted ? "Abort Run" : "Cancel Job",
+            cloudStarted ? "Abort Run" : "Cancel Process",
             cloudStarted ? `job:abort:${jobId}` : `job:cx:${jobId}`
           ),
         })
@@ -464,8 +488,8 @@ export async function handlePlaylistsCallback(
     await ackToast(
       ctx,
       cloudStarted
-        ? `Cloud soft rebuild #${jobId} started`
-        : `${action === "hrc" ? "Hard" : "Soft"} rebuild #${jobId} queued`
+        ? "Cloud Soft Rebuild started"
+        : `${action === "hrc" ? "Hard" : "Soft"} Rebuild queued`
     );
     await renderPlaylistDetail(ctx, env, p.id, returnPage);
     return;
@@ -560,7 +584,7 @@ export async function handlePlaylistsCallback(
         .editForumTopic(cfg.frontendChatId, p.frontend_thread_id, { icon_custom_emoji_id: "" })
         .catch(() => {});
     }
-    await ackToast(ctx, "Topic icon reset to auto color");
+    await ackToast(ctx, "Topic icon reset to default color");
     await renderPlaylistDetail(ctx, env, p.id, returnPage);
     return;
   }
