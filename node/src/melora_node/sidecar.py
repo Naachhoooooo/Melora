@@ -950,6 +950,44 @@ def _read_token_from_stdin() -> str:
     raise ValueError("Expected TOKEN=<hex> line on stdin with at least 32 characters.")
 
 
+def ensure_bundled_binaries_on_path() -> list[str]:
+    """Prepend bundled executable/AppImage binary directories to PATH so bundled ffmpeg is preferred."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("MELORA_BIN_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    if getattr(sys, "frozen", False):
+        try:
+            candidates.append(Path(sys.executable).resolve().parent)
+        except OSError:
+            pass
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(Path(meipass))
+    appdir = os.environ.get("APPDIR", "").strip()
+    if appdir:
+        candidates.append(Path(appdir) / "usr" / "bin")
+
+    current = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    seen = {os.path.normcase(str(Path(p))) for p in current}
+    added: list[str] = []
+    for folder in reversed(candidates):
+        if not folder.is_dir():
+            continue
+        try:
+            resolved = str(folder.resolve())
+        except OSError:
+            resolved = str(folder)
+        key = os.path.normcase(resolved)
+        if key not in seen:
+            current.insert(0, resolved)
+            seen.add(key)
+            added.append(resolved)
+    if added:
+        os.environ["PATH"] = os.pathsep.join(current)
+    return added
+
+
 async def run_sidecar(
     *,
     host: str = "127.0.0.1",
@@ -959,6 +997,7 @@ async def run_sidecar(
     emit_token: bool = False,
     allow_remote: bool = False,
 ) -> None:
+    ensure_bundled_binaries_on_path()
     resolved_token = (token or "").strip()
     if token_stdin:
         resolved_token = _read_token_from_stdin()

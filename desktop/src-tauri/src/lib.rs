@@ -97,6 +97,12 @@ mod desktop {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit());
 
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Some(exe_dir) = exe_path.parent() {
+                    cmd.env("MELORA_BIN_DIR", exe_dir);
+                }
+            }
+
             // Prevent flashing console window on Windows when launching bundled sidecar
             #[cfg(target_os = "windows")]
             cmd.creation_flags(0x08000000);

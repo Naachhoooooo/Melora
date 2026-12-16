@@ -88,13 +88,32 @@ jobs:
         working-directory: desktop
         run: npm ci
 
-      - name: Build Tauri v2 installer bundle
+      - name: Build Linux .deb package (uses apt ffmpeg dependency)
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        shell: bash
+        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.desktop.conf.json --bundles deb
+
+      - name: Fetch static LGPL FFmpeg for standalone installers
+        shell: bash
+        run: |
+          python node/scripts/fetch_ffmpeg.py
+          ls -lh desktop/src-tauri/binaries
+
+      - name: Build Windows NSIS installer with bundled LGPL FFmpeg
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        shell: bash
+        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.bundle-ffmpeg.conf.json --bundles nsis
+
+      - name: Build Linux AppImage with bundled LGPL FFmpeg
+        if: runner.os == 'Linux'
         working-directory: desktop
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.desktop.conf.json --bundles "${{ matrix.bundles }}"
+        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.bundle-ffmpeg.conf.json --bundles appimage
 
       - name: Collect desktop installers
         run: python node/scripts/collect_release_assets.py --target ${{ matrix.target }}
@@ -155,8 +174,10 @@ jobs:
             "platform-tools" \
             "platforms;android-34" \
             "platforms;android-35" \
+            "platforms;android-36" \
             "build-tools;34.0.0" \
             "build-tools;35.0.0" \
+            "build-tools;36.0.0" \
             "ndk;27.0.11902837"
 
           NDK_PATH="$(ls -d "${SDK_ROOT}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -194,6 +215,8 @@ jobs:
         run: |
           npx @tauri-apps/cli@2 android init --ci
           npx @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+          chmod +x src-tauri/gen/android/gradlew
+          grep -nE 'compileSdk|targetSdk|minSdk|ndkVersion' src-tauri/gen/android/app/build.gradle* || true
           python3 - <<'PY'
           from pathlib import Path
           manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
@@ -209,9 +232,17 @@ jobs:
 
       - name: Build Android arm64 APK
         working-directory: desktop
+        shell: bash
         env:
           CI: "true"
-        run: npx @tauri-apps/cli@2 android build --apk --target aarch64
+          GRADLE_OPTS: "-Dorg.gradle.logging.level=info"
+        run: |
+          if ! npx @tauri-apps/cli@2 android build --apk --target aarch64 --verbose; then
+            echo "=== Tauri Android build failed; running Gradle --stacktrace diagnostics ==="
+            (cd src-tauri/gen/android && ./gradlew tasks --all >/dev/null 2>&1 || true)
+            (cd src-tauri/gen/android && (./gradlew assembleArm64Release --stacktrace --no-daemon || ./gradlew assembleUniversalRelease --stacktrace --no-daemon)) || true
+            exit 1
+          fi
 
       - name: Align and sign release APK
         shell: bash

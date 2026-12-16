@@ -195,16 +195,16 @@ Melora Node handles downloading, lossless verification, local `.flac` vault inde
 
 Download the latest release from **[GitHub Releases](https://github.com/Naachhoooooo/melora/releases/latest)**:
 
-- **Windows**: `Melora-Node-windows-x64-setup.exe` (bundles the standalone Python engine)
-- **Linux**: `Melora-Node-linux-x64.deb` or `Melora-Node-linux-x64.AppImage` (bundles the standalone Python engine)
-- **Android**: `Melora-Node-android-arm64.apk`
+- **Windows**: `Melora-Node-windows-x64-setup.exe` (bundles the standalone Python engine + LGPL `ffmpeg`)
+- **Linux**: `Melora-Node-linux-x64.AppImage` (bundles Python engine + LGPL `ffmpeg`) or `Melora-Node-linux-x64.deb` (bundles Python engine and depends on `ffmpeg` via `apt`)
+- **Android**: `Melora-Node-android-arm64.apk` (thin remote companion app—no local `ffmpeg` or Python required)
 
 > **Silent Update Checks**: On launch, Melora Node quietly checks `github.com/Naachhoooooo/melora` for newer releases (configurable in **Settings → Updates**). When an update is available, click **Install Update** on desktop (or **Download APK** on Android).
 
-### Local Prerequisites
+### Local Prerequisites (CLI / Source Builds Only)
 
-- **`ffmpeg`** installed and available on your system `PATH` (required for ALAC/AAC encoding and cover artwork embedding)
-- **Python 3.11+** (only required if running the headless CLI or building from source; desktop installers bundle the Python engine)
+- **`ffmpeg`** installed and available on your system `PATH` (automatically bundled in Windows `.exe` and Linux `.AppImage`, and auto-installed via `apt` for `.deb`)
+- **Python 3.11+** (only required when running the headless CLI or building from source)
 
 ### Pair Melora Node with Your Worker
 
