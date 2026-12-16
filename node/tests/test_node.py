@@ -761,3 +761,55 @@ async def test_github_updater_semver_and_sidecar_endpoint(
         await server.stop()
 
 
+@pytest.mark.asyncio
+async def test_create_forum_topic_transient_vs_permanent_icon_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from melora_node.auth import SessionVault
+    from melora_node.engine.tg_upload import TelegramMediaClient
+
+    vault = SessionVault()
+    vault.bot_token = "test:token"
+    tg = TelegramMediaClient(vault)
+    try:
+        # 1. Transient / non-icon RuntimeError must NOT silently strip icon_custom_emoji_id
+        async def fake_call_transient(method: str, **kwargs: Any) -> Any:
+            del method, kwargs
+            raise RuntimeError("Telegram API createForumTopic rate-limited (429): retry_after=5s")
+
+        monkeypatch.setattr(tg, "_call", fake_call_transient)
+        with pytest.raises(RuntimeError, match="429"):
+            await tg.create_forum_topic(
+                -100111,
+                "Night Drive",
+                icon_color=0x6FB9F0,
+                icon_custom_emoji_id="53900016",
+            )
+
+        # 2. Permanent TOPIC_ICON_INVALID triggers color-only creation, editForumTopic attempt, and on_icon_fallback
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_call_permanent(method: str, **kwargs: Any) -> Any:
+            body = dict(kwargs.get("json_body") or {})
+            calls.append((method, body))
+            if "icon_custom_emoji_id" in body:
+                raise RuntimeError(f"Telegram API {method} failed (400): Bad Request: TOPIC_ICON_INVALID")
+            return {"message_thread_id": 888}
+
+        monkeypatch.setattr(tg, "_call", fake_call_permanent)
+        fallbacks: list[str] = []
+        tid = await tg.create_forum_topic(
+            -100111,
+            "Night Drive",
+            icon_color=0x6FB9F0,
+            icon_custom_emoji_id="999999",
+            on_icon_fallback=lambda exc: fallbacks.append(str(exc)),
+        )
+        assert tid == 888
+        assert [m for m, _ in calls] == ["createForumTopic", "createForumTopic", "editForumTopic"]
+        assert len(fallbacks) == 1
+        assert "TOPIC_ICON_INVALID" in fallbacks[0]
+    finally:
+        await tg.aclose()
+
+

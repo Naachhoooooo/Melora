@@ -453,6 +453,18 @@ class TelegramMediaClient:
                     continue
                 raise
 
+    @staticmethod
+    def _is_permanent_topic_icon_error(exc: Exception) -> bool:
+        low = str(exc).lower()
+        return (
+            "topic_icon_invalid" in low
+            or "document_invalid" in low
+            or "custom_emoji_invalid" in low
+            or "icon_custom_emoji_id" in low
+            or "sticker_invalid" in low
+            or ("(400)" in low and ("custom emoji" in low or "topic icon" in low))
+        )
+
     async def create_forum_topic(
         self,
         chat_id: int,
@@ -460,6 +472,7 @@ class TelegramMediaClient:
         *,
         icon_color: int | None = None,
         icon_custom_emoji_id: str | None = None,
+        on_icon_fallback: Callable[[Exception], None] | None = None,
     ) -> int:
         body: dict[str, Any] = {"chat_id": chat_id, "name": name[:128]}
         if icon_color is not None:
@@ -474,8 +487,28 @@ class TelegramMediaClient:
                     cost=1,
                 )
                 return int(res["message_thread_id"])
-            except RuntimeError:
-                pass
+            except RuntimeError as exc:
+                if not self._is_permanent_topic_icon_error(exc):
+                    raise
+                res = await self._call(
+                    "createForumTopic",
+                    json_body=body,
+                    limiter=self.frontend_limiter,
+                    cost=1,
+                )
+                new_tid = int(res["message_thread_id"])
+                try:
+                    await self.edit_forum_topic(
+                        chat_id,
+                        new_tid,
+                        name,
+                        icon_custom_emoji_id=custom_id,
+                    )
+                    return new_tid
+                except RuntimeError as edit_exc:
+                    if on_icon_fallback is not None:
+                        on_icon_fallback(edit_exc)
+                    return new_tid
         res = await self._call(
             "createForumTopic",
             json_body=body,

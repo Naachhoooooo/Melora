@@ -8,6 +8,7 @@ import {
   setPlaylistTopicIconByThreadId,
 } from "../db/queries";
 import { logError, logInfo } from "../utils/log";
+import { resolveOfficialTopicEmojiId } from "./topics";
 import { ackSilent } from "./ui";
 import {
   handleConfigCallback,
@@ -98,26 +99,32 @@ export function createBot(env: Env): Bot {
     await next();
   });
 
-  // Auto-capture custom Telegram topic icons whenever a Frontend playlist topic icon is edited
-  // (runs before owner-only gate so Telegram "Remain Anonymous" admin edits with sender_chat === frontendChatId are captured)
+  // Auto-capture custom Telegram topic icons whenever a Frontend playlist topic is created or edited
+  // (runs before owner-only gate so edits by any group admin, anonymous admin, or linked channel are captured)
   bot.use(async (ctx, next) => {
     const msg = ctx.message;
     const edited = msg?.forum_topic_edited;
+    const created = msg?.forum_topic_created;
     const threadId = msg?.message_thread_id;
-    if (
-      msg &&
-      edited &&
-      threadId &&
-      ctx.chat &&
-      ctx.chat.type !== "private" &&
-      typeof edited.icon_custom_emoji_id === "string"
-    ) {
+    const rawIcon =
+      edited && typeof edited.icon_custom_emoji_id === "string"
+        ? edited.icon_custom_emoji_id
+        : created &&
+            typeof created.icon_custom_emoji_id === "string" &&
+            created.icon_custom_emoji_id.trim()
+          ? created.icon_custom_emoji_id
+          : undefined;
+    if (msg && threadId && ctx.chat && ctx.chat.type !== "private" && typeof rawIcon === "string") {
       const cfg = await getGroupConfig(env.DB);
       if (cfg.frontendChatId !== null && ctx.chat.id === cfg.frontendChatId) {
-        const isAuthorizedEditor =
-          ctx.from?.id === ownerId || msg.sender_chat?.id === cfg.frontendChatId;
-        if (isAuthorizedEditor) {
-          const nextIcon = edited.icon_custom_emoji_id.trim() || null;
+        const isSelfBot = ctx.from?.id !== undefined && ctx.from.id === ctx.me.id;
+        if (!isSelfBot) {
+          const trimmed = rawIcon.trim();
+          let nextIcon: string | null = trimmed || null;
+          if (nextIcon) {
+            const resolved = await resolveOfficialTopicEmojiId(bot, env, nextIcon);
+            nextIcon = resolved.id;
+          }
           const updated = await setPlaylistTopicIconByThreadId(env.DB, threadId, nextIcon);
           if (updated) {
             logInfo("topic_icon_captured", { threadId, customIcon: Boolean(nextIcon) });

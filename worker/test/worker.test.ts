@@ -2422,6 +2422,190 @@ describe("Melora Worker Production Suite", () => {
     expect(opsLogCall!.body).toContain("<b>Header</b>");
     expect(opsLogCall!.body).not.toContain("Job #");
   });
+
+  it("captures co-admin & forum_topic_created icons, normalizes pack emojis, offers Set Icon on uncaptured rotation, and retries transient icon errors", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (20, 'drift.csv', 'Drift', 505, 'active', 1, 5000000)"
+      ),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:d1', 'Drift', 'A', 180000, 'BF_D1', 201, 5000000, 'isrc', ?)"
+      ).bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('drift.csv', 0, 'spotify:track:d1', 601, 0, ?)"
+      ).bind(now - 200_000),
+      env.DB.prepare(
+        "INSERT INTO jobs (id, type, status, payload_json, created_at, updated_at) VALUES (99, 'soft_rebuild', 'running', '{\"playlist_slug\":\"drift.csv\"}', ?, ?)"
+      ).bind(now, now),
+    ]);
+
+    const calls: { url: string; body: string }[] = [];
+    let failTransientOnce = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      calls.push({ url, body });
+      if (url.endsWith("/getForumTopicIconStickers")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                file_id: "s_headphone",
+                file_unique_id: "u_headphone",
+                type: "custom_emoji",
+                width: 512,
+                height: 512,
+                is_animated: false,
+                is_video: false,
+                emoji: "🎧",
+                custom_emoji_id: "5399001",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/getCustomEmojiStickers")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                file_id: "pack_hp",
+                file_unique_id: "u_pack_hp",
+                type: "custom_emoji",
+                width: 512,
+                height: 512,
+                is_animated: false,
+                is_video: false,
+                emoji: "🎧",
+                custom_emoji_id: "999888777",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/createForumTopic") && failTransientOnce) {
+        failTransientOnce = false;
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests: retry after 1" }),
+          { status: 429, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/createForumTopic")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_thread_id: 950, name: "Drift" } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 7777 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // 1. Before any icon is captured, Soft Rebuild prompt highlights missing icon & offers 1-tap Set Icon
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 701,
+        callback_query: {
+          id: "cb_sr_no_icon",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 8001, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:sr:20:1",
+        },
+      }),
+    });
+    const srNoIcon = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(srNoIcon?.body).toContain("no emoji captured");
+    expect(srNoIcon?.body).toContain("pl:ico:20:1");
+
+    // 2. Co-admin (not OWNER_ID) edits topic with a pack emoji whose base glyph matches 🎧 -> normalized to official 5399001
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 702,
+        message: {
+          message_id: 4200,
+          message_thread_id: 505,
+          date: now,
+          chat: { id: -100111, type: "supergroup", title: "FE" },
+          from: { id: 424242, is_bot: false, first_name: "CoAdmin" },
+          forum_topic_edited: { icon_custom_emoji_id: "999888777" },
+        },
+      }),
+    });
+    let driftRow = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 20").first<{ icon_custom_emoji_id: string | null }>();
+    expect(driftRow?.icon_custom_emoji_id).toBe("5399001");
+
+    // 3. /playlists detail and Soft Rebuild confirmation now display actual 🎧 glyph
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 703,
+        callback_query: {
+          id: "cb_pl_detail_glyph",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 8002, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:v:20:1",
+        },
+      }),
+    });
+    const detailGlyph = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(detailGlyph?.body).toContain("🎧 Saved");
+
+    // 4. Transient 429 on createForumTopic is rethrown for workflow retry instead of dropping icon_custom_emoji_id
+    const fakeStep = {
+      async do<T>(_name: string, a: unknown, b?: unknown): Promise<T> {
+        const fn = (typeof a === "function" ? a : b) as () => Promise<T>;
+        return fn();
+      },
+      async sleep(): Promise<void> {
+        return;
+      },
+    };
+    await expect(
+      runSoftRebuildWorkflow(
+        env,
+        { jobId: 99, playlistSlug: "drift.csv", displayName: "Drift", ingestMsgId: null },
+        fakeStep
+      )
+    ).rejects.toThrow();
+
+    // Next attempt succeeds and preserves icon_custom_emoji_id 5399001
+    calls.length = 0;
+    const res = await runSoftRebuildWorkflow(
+      env,
+      { jobId: 99, playlistSlug: "drift.csv", displayName: "Drift", ingestMsgId: null },
+      fakeStep
+    );
+    expect(res.status).toBe("done");
+    expect(
+      calls.some((c) => c.url.endsWith("/createForumTopic") && c.body.includes('"icon_custom_emoji_id":"5399001"'))
+    ).toBe(true);
+    driftRow = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 20").first<{ icon_custom_emoji_id: string | null }>();
+    expect(driftRow?.icon_custom_emoji_id).toBe("5399001");
+  });
 });
 
 

@@ -1198,6 +1198,7 @@ class SyncPipelineMixin:
                     raise
 
         old_topic_delete_warning: str | None = None
+        icon_fallback_note: str | None = None
 
         if needs_rotation_now:
             self.snapshot.prefix_note = "Zero-Downtime Topic Rotation"
@@ -1245,6 +1246,14 @@ class SyncPipelineMixin:
                 )
                 self.emit("WARN", old_topic_delete_warning)
 
+            def _on_icon_fallback(exc: Exception) -> None:
+                nonlocal icon_fallback_note
+                icon_fallback_note = (
+                    "Previous custom emoji was rejected by Telegram Bot API; "
+                    "created with mood color (pick an official icon via /playlists -> Set Icon)."
+                )
+                self.emit("WARN", f"{display_name}: {icon_fallback_note} ({str(exc)[:100]})")
+
             thread_id, all_rows = await execute_zero_downtime_rotation(
                 self.tg,
                 fe_chat,
@@ -1260,6 +1269,7 @@ class SyncPipelineMixin:
                 on_before_delete_old=_commit_full_playlist,
                 on_stage=_on_rotation_stage,
                 on_old_topic_delete_error=_on_old_delete_err,
+                on_icon_fallback=_on_icon_fallback,
             )
             synced_count = len(all_rows)
         else:
@@ -1324,11 +1334,12 @@ class SyncPipelineMixin:
                 }
             )
 
-        warn_suffix = (
-            f"\n<b>Warning</b> · <i>{html.escape(old_topic_delete_warning)}</i>"
-            if old_topic_delete_warning
-            else ""
-        )
+        notes_suffix = ""
+        if icon_fallback_note:
+            notes_suffix += f"\n<b>Icon Note</b> · <i>{html.escape(icon_fallback_note)}</i>"
+        if old_topic_delete_warning:
+            notes_suffix += f"\n<b>Warning</b> · <i>{html.escape(old_topic_delete_warning)}</i>"
+        warn_suffix = notes_suffix
         delta_tag = f"+{len(diff_lines)}" + (f" / -{removed_count}" if removed_count else "")
         if not diff_lines:
             return (

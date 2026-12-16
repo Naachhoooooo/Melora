@@ -14,7 +14,7 @@ import {
   renderPlaylistHeaderHtml,
   upsertFrontendLobbyCard,
 } from "../bot/headers";
-import { resolvePlaylistTopicStyle } from "../bot/topics";
+import { isPermanentTopicIconError, resolvePlaylistTopicStyle } from "../bot/topics";
 import {
   esc,
   renderProgressBar,
@@ -165,18 +165,32 @@ async function createPlaylistTopic(
         iconFallbackNote: null,
       };
     } catch (err: unknown) {
+      if (!isPermanentTopicIconError(err)) {
+        throw err;
+      }
       logWarn("cloud_soft_rebuild_custom_icon_fallback", {
         error: String(err).slice(0, 140),
       });
       const created = await bot.api.createForumTopic(feChatId, topicName, {
         icon_color: style.iconColor,
       });
-      return {
-        threadId: created.message_thread_id,
-        iconApplied: false,
-        iconFallbackNote:
-          "Previous custom emoji was rejected by Telegram Bot API; created with mood color (pick an official icon via /playlists -> Set Icon).",
-      };
+      try {
+        await bot.api.editForumTopic(feChatId, created.message_thread_id, {
+          icon_custom_emoji_id: customId,
+        });
+        return {
+          threadId: created.message_thread_id,
+          iconApplied: true,
+          iconFallbackNote: null,
+        };
+      } catch {
+        return {
+          threadId: created.message_thread_id,
+          iconApplied: false,
+          iconFallbackNote:
+            "Previous custom emoji was rejected by Telegram Bot API; created with mood color (pick an official icon via /playlists -> Set Icon).",
+        };
+      }
     }
   }
   const created = await bot.api.createForumTopic(feChatId, topicName, {

@@ -227,6 +227,7 @@ async def execute_zero_downtime_rotation(
     on_before_delete_old: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None,
     on_stage: Callable[[str, str], Awaitable[None]] | None = None,
     on_old_topic_delete_error: Callable[[Exception], None] | None = None,
+    on_icon_fallback: Callable[[Exception], None] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """
     Crash-Safe Zero-Downtime Topic Rotation:
@@ -247,11 +248,16 @@ async def execute_zero_downtime_rotation(
     init_color, _ = resolve_playlist_topic_style(
         display_name, topic_icons, syncing=False
     )
+    create_kwargs: dict[str, Any] = {
+        "icon_color": init_color,
+        "icon_custom_emoji_id": (icon_custom_emoji_id or "").strip() or None,
+    }
+    if on_icon_fallback is not None:
+        create_kwargs["on_icon_fallback"] = on_icon_fallback
     new_thread_id = await tg.create_forum_topic(
         frontend_chat_id,
         topic_name,
-        icon_color=init_color,
-        icon_custom_emoji_id=(icon_custom_emoji_id or "").strip() or None,
+        **create_kwargs,
     )
 
     header_msg_id: int | None = None
