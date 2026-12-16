@@ -126,9 +126,9 @@ If you skip or want to rotate secrets later in the Cloudflare Dashboard:
 | `OWNER_ID` | Your numeric Telegram user ID |
 | `TG_WEBHOOK_SECRET` | Random 32+ character token for Telegram webhook verification |
 | `JWT_SECRET` | Random 32+ character secret for signing Melora Node session JWTs |
-| `SETUP_SECRET` | One-time secret protecting `POST /setup` |
+| `SETUP_SECRET` | *(Optional)* One-time secret protecting `POST /setup` (set once if you use `/setup`; Cloudflare reuses saved secrets across all future builds) |
 
-3. Save and deploy the updated secret bindings, then run the one-time webhook registration step below.
+3. Save and deploy the updated secret bindings, then run the one-time webhook registration step below. (Cloudflare retains and reuses all saved secrets on subsequent Git deploys automatically.)
 
 ---
 
@@ -144,10 +144,10 @@ Connect your fork or repository directly to Cloudflare Workers Builds so every p
 | **Production branch** | `main` |
 | **Root directory** | `worker` |
 | **Build command** | `npm ci && npm run typecheck` |
-| **Deploy command** | `npx wrangler d1 migrations apply DB --remote && npx wrangler deploy` |
+| **Deploy command** | `npx wrangler d1 migrations apply melora-db --remote && npx wrangler deploy` |
 
 3. Under **Settings → Bindings**, confirm your D1 database (`melora-db`) is bound to **`DB`** (create it once in **Storage & Databases → D1** if needed).
-4. Add the 5 encrypted secrets listed in Option 1 under **Settings → Variables and Secrets**.
+4. Add the encrypted secrets listed in Option 1 once under **Settings → Variables and Secrets** (`SETUP_SECRET` is optional after webhook setup). Cloudflare preserves and reuses them automatically on every future commit build.
 5. Every subsequent commit to `main` automatically verifies TypeScript types, runs any new `worker/migrations/*.sql` files against `DB`, and deploys the Worker.
 
 ---
@@ -196,7 +196,7 @@ Melora Node handles downloading, lossless verification, local `.flac` vault inde
 Download the latest release from **[GitHub Releases](https://github.com/Naachhoooooo/melora/releases/latest)**:
 
 - **Windows**: `Melora-Node-windows-x64-setup.exe` (bundles the standalone Python engine)
-- **Linux**: `Melora-Node-linux-amd64.deb` or `Melora-Node-linux-amd64.AppImage` (bundles the standalone Python engine)
+- **Linux**: `Melora-Node-linux-x64.deb` or `Melora-Node-linux-x64.AppImage` (bundles the standalone Python engine)
 - **Android**: `Melora-Node-android-arm64.apk`
 
 > **Silent Update Checks**: On launch, Melora Node quietly checks `github.com/Naachhoooooo/melora` for newer releases (configurable in **Settings → Updates**). When an update is available, click **Install Update** on desktop (or **Download APK** on Android).

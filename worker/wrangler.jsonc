@@ -46,12 +46,13 @@
 		}
 	],
 	"secrets": {
+		// Required runtime secrets persisted in Cloudflare Workers Settings (Variables and Secrets).
+		// Optional SETUP_SECRET can also be set there to enable one-time POST /setup webhook registration.
 		"required": [
 			"BOT_TOKEN",
 			"OWNER_ID",
 			"TG_WEBHOOK_SECRET",
-			"JWT_SECRET",
-			"SETUP_SECRET"
+			"JWT_SECRET"
 		]
 	},
 	"vars": {

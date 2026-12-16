@@ -99,14 +99,7 @@ jobs:
             --bundles ${{ matrix.bundles }}
 
       - name: Collect desktop installers
-        shell: bash
-        run: |
-          mkdir -p release-assets
-          find desktop/src-tauri/target/release/bundle -type f \
-            \( -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) \
-            -exec cp {} release-assets/ \;
-          ls -lh release-assets
-          test -n "$(ls -A release-assets)"
+        run: python node/scripts/collect_release_assets.py --target ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -131,15 +124,30 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK and NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-34
+            platforms;android-35
+            build-tools;34.0.0
+            build-tools;35.0.0
+            ndk;27.0.11902837
 
-      - name: Install Android NDK and SDK build tools
+      - name: Export Android NDK environment
         shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;27.0.11902837" "build-tools;34.0.0" "platforms;android-34"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.0.11902837" >> "$GITHUB_ENV"
-          echo "NDK_HOME=${ANDROID_HOME}/ndk/27.0.11902837" >> "$GITHUB_ENV"
+          NDK_PATH="$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_PATH" ]; then
+            yes | sdkmanager --licenses >/dev/null || true
+            sdkmanager "ndk;27.0.11902837" "build-tools;35.0.0" "platforms;android-35"
+            NDK_PATH="${ANDROID_HOME}/ndk/27.0.11902837"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "Resolved ANDROID_HOME=${ANDROID_HOME}"
+          echo "Resolved NDK_HOME=${NDK_PATH}"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -175,6 +183,8 @@ jobs:
 
       - name: Build Android arm64 APK
         working-directory: desktop
+        env:
+          CI: "true"
         run: npx @tauri-apps/cli@2 android build --apk --target aarch64
 
       - name: Align and sign release APK
@@ -192,7 +202,11 @@ jobs:
           fi
           echo "Found built APK: $RAW_APK"
 
-          BUILD_TOOLS="${ANDROID_HOME}/build-tools/34.0.0"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$BUILD_TOOLS" ] || [ ! -x "${BUILD_TOOLS}/apksigner" ]; then
+            echo "Error: Android build-tools not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
           ALIGNED_APK="${RUNNER_TEMP}/melora-aligned.apk"
           SIGNED_APK="release-assets/Melora-Node-android-arm64.apk"
 
