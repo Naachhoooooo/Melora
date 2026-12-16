@@ -90,13 +90,11 @@ jobs:
 
       - name: Build Tauri v2 installer bundle
         working-directory: desktop
+        shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: |
-          npx @tauri-apps/cli@2 build \
-            --config src-tauri/tauri.desktop.conf.json \
-            --bundles ${{ matrix.bundles }}
+        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.desktop.conf.json --bundles "${{ matrix.bundles }}"
 
       - name: Collect desktop installers
         run: python node/scripts/collect_release_assets.py --target ${{ matrix.target }}
@@ -124,30 +122,56 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK and NDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: |
-            platform-tools
-            platforms;android-34
-            platforms;android-35
-            build-tools;34.0.0
-            build-tools;35.0.0
-            ndk;27.0.11902837
-
-      - name: Export Android NDK environment
+      - name: Setup Android SDK and NDK directly
         shell: bash
         run: |
-          NDK_PATH="$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -z "$NDK_PATH" ]; then
-            yes | sdkmanager --licenses >/dev/null || true
-            sdkmanager "ndk;27.0.11902837" "build-tools;35.0.0" "platforms;android-35"
-            NDK_PATH="${ANDROID_HOME}/ndk/27.0.11902837"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT"
+          if [ ! -w "$SDK_ROOT" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$SDK_ROOT" || sudo chmod -R a+rwx "$SDK_ROOT"
           fi
+
+          SDKMANAGER_BIN="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$SDKMANAGER_BIN" ] || [ ! -x "$SDKMANAGER_BIN" ]; then
+            echo "Downloading Android command-line tools..."
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "${RUNNER_TEMP}/cmdline-tools.zip"
+            unzip -q -o "${RUNNER_TEMP}/cmdline-tools.zip" -d "${RUNNER_TEMP}/cmdline-extract"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv "${RUNNER_TEMP}/cmdline-extract/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER_BIN="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          CMDLINE_BIN_DIR="$(dirname "$SDKMANAGER_BIN")"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          export PATH="${CMDLINE_BIN_DIR}:${SDK_ROOT}/platform-tools:${PATH}"
+
+          set +o pipefail
+          yes | "$SDKMANAGER_BIN" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          set -o pipefail
+
+          "$SDKMANAGER_BIN" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.11902837"
+
+          NDK_PATH="$(ls -d "${SDK_ROOT}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_PATH" ]; then
+            echo "Error: Android NDK missing under ${SDK_ROOT}/ndk"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
           echo "NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
-          echo "Resolved ANDROID_HOME=${ANDROID_HOME}"
-          echo "Resolved NDK_HOME=${NDK_PATH}"
+          echo "${CMDLINE_BIN_DIR}" >> "$GITHUB_PATH"
+          echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+          echo "Resolved ANDROID_HOME=${SDK_ROOT}, NDK_HOME=${NDK_PATH}"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -165,6 +189,8 @@ jobs:
       - name: Initialize Tauri v2 Android project and launcher icons
         working-directory: desktop
         shell: bash
+        env:
+          CI: "true"
         run: |
           npx @tauri-apps/cli@2 android init --ci
           npx @tauri-apps/cli@2 icon src-tauri/icons/icon.png
