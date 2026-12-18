@@ -92,7 +92,7 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: desktop
         shell: bash
-        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.desktop.conf.json --bundles deb
+        run: npm run tauri -- build --config src-tauri/tauri.desktop.conf.json --bundles deb
 
       - name: Fetch static LGPL FFmpeg for standalone installers
         shell: bash
@@ -104,7 +104,7 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: desktop
         shell: bash
-        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.bundle-ffmpeg.conf.json --bundles nsis
+        run: npm run tauri -- build --config src-tauri/tauri.bundle-ffmpeg.conf.json --bundles nsis
 
       - name: Build Linux AppImage with bundled LGPL FFmpeg
         if: runner.os == 'Linux'
@@ -113,7 +113,7 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: npx @tauri-apps/cli@2 build --config src-tauri/tauri.bundle-ffmpeg.conf.json --bundles appimage
+        run: npm run tauri -- build --config src-tauri/tauri.bundle-ffmpeg.conf.json --bundles appimage
 
       - name: Collect desktop installers
         run: python node/scripts/collect_release_assets.py --target ${{ matrix.target }}
@@ -213,8 +213,8 @@ jobs:
         env:
           CI: "true"
         run: |
-          npx @tauri-apps/cli@2 android init --ci
-          npx @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+          npm run tauri -- android init --ci
+          npm run tauri -- icon src-tauri/icons/icon.png
           python3 ../node/scripts/prepare_tauri_android.py --android-dir src-tauri/gen/android
 
       - name: Build Android arm64 APK
@@ -227,8 +227,8 @@ jobs:
           set -o pipefail
           BUILD_LOG="${RUNNER_TEMP}/android-build.log"
           DIAG_LOG="${RUNNER_TEMP}/gradle-diag.log"
-          if ! npx @tauri-apps/cli@2 android build --apk --target aarch64 --verbose 2>&1 | tee "$BUILD_LOG"; then
-            (cd src-tauri/gen/android && (./gradlew assembleArm64Release --stacktrace --no-daemon || ./gradlew assembleUniversalRelease --stacktrace --no-daemon)) > "$DIAG_LOG" 2>&1 || true
+          if ! npm run tauri -- android build --apk --target aarch64 --split-per-abi --verbose 2>&1 | tee "$BUILD_LOG"; then
+            (cd src-tauri/gen/android && ./gradlew assembleArm64Release --stacktrace --no-daemon) > "$DIAG_LOG" 2>&1 || true
             python3 ../node/scripts/summarize_gradle_failure.py "$DIAG_LOG" "$BUILD_LOG"
             exit 1
           fi
@@ -241,7 +241,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p release-assets
-          RAW_APK="$(find desktop/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          RAW_APK="$(find desktop/src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | head -n 1 || true)"
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find desktop/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
+          fi
           if [ -z "$RAW_APK" ]; then
             echo "Error: no APK produced by Tauri Android build"
             exit 1
