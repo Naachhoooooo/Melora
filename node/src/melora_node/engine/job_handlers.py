@@ -402,6 +402,8 @@ class JobHandlersMixin:
         payload = job["payload"]
         slug = str(payload["playlist_slug"]).lower()
         display_name = str(payload["display_name"])
+        rotation_mode = str(payload.get("rotation_mode") or "inplace").strip().lower()
+        force_rotation = rotation_mode == "rotate"
         topic_icons = settings.get("topicIcons") if isinstance(settings.get("topicIcons"), dict) else None
 
         db_pl = next((p for p in boot["playlists"] if p["slug"].lower() == slug), None)
@@ -412,8 +414,15 @@ class JobHandlersMixin:
         self.snapshot.playlist_total = 1
         self.snapshot.playlist_name = display_name
         self.snapshot.queued_playlists = 0
-        self.snapshot.phase = "downloading" if hard else "creating_topic"
-        self.snapshot.stage = "Downloading" if hard else "New Topic Creation"
+        if hard:
+            self.snapshot.phase = "downloading"
+            self.snapshot.stage = "Downloading"
+        elif force_rotation:
+            self.snapshot.phase = "creating_topic"
+            self.snapshot.stage = "New Topic Creation"
+        else:
+            self.snapshot.phase = "clearing_messages"
+            self.snapshot.stage = "Clearing Existing Messages"
         self.snapshot.eta_label = "Calculating..."
 
         state = await self.worker.fetch_playlist_state(slug, [], include_cached=True)
@@ -450,7 +459,8 @@ class JobHandlersMixin:
             be_chat=be_chat,
             be_topic=be_topic,
             reorder_guard=0,
-            force_rotation=True,
+            force_rotation=force_rotation,
+            force_republish_all=True,
             pre_approved_rotation=True,
             replace_backend=all_cached if hard else None,
             topic_icons=topic_icons,
@@ -708,6 +718,10 @@ class JobHandlersMixin:
             if stale_id:
                 await self.tg.delete_messages_batched(be_chat, [stale_id], ignore_errors=True)
                 self.emit("BACKEND", f"Removed superseded #{stale_id} from #backend")
+            else:
+                old_bid = p.get("old_backend_msg_id")
+                if old_bid and int(old_bid) > 0 and int(old_bid) != up.message_id:
+                    self._stale_backend_48h_count += 1
             self.snapshot.uploaded += 1
             self.snapshot.done = 1
             self.emit(
@@ -921,3 +935,191 @@ class JobHandlersMixin:
             fe_note = f"<i>Published to {html.escape(', '.join(updated_playlists))}</i>"
 
         return dl_id, f"<b>Override Indexed</b> · <code>{html.escape(track.title)}</code> · {fe_note}"
+
+    async def _run_rotate_backend_job(
+        self: NodeRunner, job: dict[str, Any], boot: dict[str, Any]
+    ) -> str:
+        groups = boot["groups"]
+        be_chat = int(groups["backendChatId"])
+        old_be_topic_raw = groups.get("topicBackend") or job["payload"].get("old_topic_backend")
+        old_be_topic = int(old_be_topic_raw) if old_be_topic_raw else None
+
+        self.snapshot.playlist_idx = 1
+        self.snapshot.playlist_total = 1
+        self.snapshot.playlist_name = "#backend"
+        self.snapshot.queued_playlists = 0
+        self.snapshot.phase = "creating_backend_topic"
+        self.snapshot.stage = "New #backend Topic Creation"
+        self.snapshot.done = 0
+        self.snapshot.total = int(job["payload"].get("total_tracks") or 0)
+        self.snapshot.eta_label = "Calculating..."
+        self.push_snapshot()
+        await self._push_stage_heartbeat()
+
+        all_rows: list[dict[str, Any]] = []
+        cursor_uri: str | None = None
+        while True:
+            if self._abort_job or self._stop_event.is_set():
+                return "<b>#backend Rotation</b> · <i>Aborted before topic creation</i>"
+            page = await self.worker.fetch_backend_tracks(cursor_uri=cursor_uri, limit=200)
+            batch = list(page.get("tracks") or [])
+            if page.get("total") is not None:
+                self.snapshot.total = int(page["total"])
+            all_rows.extend(batch)
+            if not page.get("has_more") or not page.get("next_cursor"):
+                break
+            cursor_uri = str(page["next_cursor"])
+
+        total_tracks = len(all_rows)
+        self.snapshot.total = total_tracks
+
+        new_be_topic = await self.tg.create_backend_topic(be_chat, "backend")
+        self.emit("BACKEND", f"Created fresh #backend topic #{new_be_topic}")
+        switched_topic = False
+        migrated = 0
+        failed_count = 0
+        pending_commits: list[dict[str, Any]] = []
+        t0_started = time.monotonic()
+
+        try:
+            self.snapshot.phase = "migrating_backend"
+            self.snapshot.stage = "Migrating Active Archive"
+            self.push_snapshot()
+            await self._push_stage_heartbeat()
+
+            for idx, row in enumerate(all_rows, start=1):
+                if self._abort_job or self._stop_event.is_set():
+                    break
+                await self._wait_if_paused()
+                if self._abort_job or self._stop_event.is_set():
+                    break
+
+                track = CsvTrack(
+                    position=idx - 1,
+                    spotify_uri=str(row["spotify_uri"]),
+                    title=str(row.get("title") or "Unknown Track"),
+                    artists=str(row.get("artists") or "Unknown Artist"),
+                    album=str(row.get("album") or ""),
+                    release_year="",
+                    album_image_url="",
+                    duration_ms=int(row.get("duration_ms") or 0),
+                    isrc=row.get("isrc"),
+                )
+                self.snapshot.track_label = f"{track.title} — {track.artists}"
+                self.push_snapshot()
+
+                caption = format_backend_caption(
+                    track,
+                    match_source=str(row.get("match_source") or "isrc"),
+                    playlist_name=row.get("playlist_name"),
+                    file_size_bytes=int(row.get("file_size_bytes") or 0),
+                    video_id=row.get("yt_video_id"),
+                )
+                try:
+                    up = await self.tg.repost_backend_audio(
+                        be_chat,
+                        new_be_topic,
+                        file_id=str(row["backend_file_id"]),
+                        title=track.title,
+                        performer=track.artists,
+                        duration_sec=max(1, track.duration_ms // 1000) if track.duration_ms else 180,
+                        caption=caption,
+                    )
+                    pending_commits.append(
+                        {
+                            "spotify_uri": track.spotify_uri,
+                            "isrc": track.isrc,
+                            "title": track.title,
+                            "artists": track.artists,
+                            "album": track.album or None,
+                            "duration_ms": track.duration_ms,
+                            "yt_video_id": row.get("yt_video_id"),
+                            "backend_file_id": up.file_id,
+                            "backend_msg_id": up.message_id,
+                            "file_size_bytes": up.file_size_bytes or int(row.get("file_size_bytes") or 0),
+                            "match_source": str(row.get("match_source") or "isrc"),
+                        }
+                    )
+                    migrated += 1
+                    self.snapshot.uploaded = migrated
+                except Exception as exc:
+                    failed_count += 1
+                    self.snapshot.failed = failed_count
+                    self.emit("WARN", f"#backend migration skipped ({track.title}): {exc}")
+
+                if len(pending_commits) >= 15:
+                    await self.worker.commit_tracks(pending_commits)
+                    pending_commits.clear()
+
+                self.snapshot.done = idx
+                elapsed_s = max(0.2, time.monotonic() - t0_started)
+                rem_tracks = max(0, total_tracks - idx)
+                if rem_tracks == 0:
+                    self.snapshot.eta_label = "Finalizing..."
+                else:
+                    avg_per_track = elapsed_s / idx
+                    self.snapshot.eta_label = f"~{max(1, int((avg_per_track * rem_tracks + 59) // 60))}m"
+                self.push_snapshot()
+
+            if self._abort_job or self._stop_event.is_set():
+                raise RuntimeError("#backend rotation aborted before topic switch")
+
+            if total_tracks > 0 and migrated == 0:
+                raise RuntimeError("No active tracks could be migrated into the new #backend topic")
+
+            if pending_commits:
+                await self.worker.commit_tracks(pending_commits)
+                pending_commits.clear()
+
+            self.snapshot.phase = "switching_backend_topic"
+            self.snapshot.stage = "Switching #backend Pointer"
+            self.snapshot.track_label = ""
+            self.snapshot.eta_label = "Updating D1..."
+            self.push_snapshot()
+            await self._push_stage_heartbeat()
+
+            await self.worker.set_backend_topic(new_be_topic)
+            switched_topic = True
+            self.emit("BACKEND", f"Switched active #backend pointer to #{new_be_topic}")
+        except Exception:
+            if not switched_topic:
+                try:
+                    await self.tg.delete_forum_topic(
+                        be_chat, new_be_topic, limiter=self.tg.backend_limiter
+                    )
+                except Exception:
+                    pass
+            if self._abort_job or self._stop_event.is_set():
+                return (
+                    f"<b>#backend Rotation · Aborted</b> · "
+                    f"<code>{migrated}/{total_tracks} migrated; old #backend preserved</code>"
+                )
+            raise
+
+        old_delete_warn: str | None = None
+        if old_be_topic and old_be_topic != new_be_topic and old_be_topic != 1:
+            self.snapshot.phase = "deleting_old_backend_topic"
+            self.snapshot.stage = "Deleting Old #backend Topic"
+            self.snapshot.eta_label = "Removing old #backend..."
+            self.push_snapshot()
+            await self._push_stage_heartbeat()
+            try:
+                await self.tg.delete_forum_topic(
+                    be_chat, old_be_topic, limiter=self.tg.backend_limiter
+                )
+                self.emit("BACKEND", f"Deleted superseded #backend topic #{old_be_topic}")
+            except Exception as exc:
+                old_delete_warn = (
+                    f"Old #backend topic #{old_be_topic} could not be deleted ({str(exc)[:120]})."
+                )
+                self.emit("WARN", old_delete_warn)
+
+        msg = (
+            f"<b>#backend Archive Rotated</b> · <code>{migrated}/{total_tracks} active tracks</code> · "
+            f"<code>#{new_be_topic}</code>"
+        )
+        if failed_count > 0:
+            msg += f" · <code>{failed_count} failed</code>"
+        if old_delete_warn:
+            msg += f"\n<b>Warning</b> · <i>{html.escape(old_delete_warn)}</i>"
+        return msg

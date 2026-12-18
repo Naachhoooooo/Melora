@@ -17,6 +17,7 @@ import {
   listPlaylists,
   nowSec,
   saveUiState,
+  setSetting,
 } from "../db/queries";
 import {
   extractD1Meta,
@@ -44,7 +45,7 @@ import {
   type StageStep,
 } from "../bot/ui";
 
-const HARD_REBUILD_STEPS: readonly StageStep[] = [
+const HARD_REBUILD_ROTATE_STEPS: readonly StageStep[] = [
   { key: "downloading", label: "Downloading" },
   { key: "converting", label: "Converting" },
   { key: "uploading", label: "Uploading" },
@@ -53,41 +54,133 @@ const HARD_REBUILD_STEPS: readonly StageStep[] = [
   { key: "deleting_old_topic", label: "Old Topic Deletion" },
 ];
 
-const SOFT_REBUILD_STEPS: readonly StageStep[] = [
+const HARD_REBUILD_INPLACE_STEPS: readonly StageStep[] = [
+  { key: "downloading", label: "Downloading" },
+  { key: "converting", label: "Converting" },
+  { key: "uploading", label: "Uploading" },
+  { key: "clearing_messages", label: "Clearing Existing Messages" },
+  { key: "republishing", label: "Republishing Tracks" },
+  { key: "updating_header", label: "Updating Pinned Header" },
+];
+
+const SOFT_REBUILD_ROTATE_STEPS: readonly StageStep[] = [
   { key: "creating_topic", label: "New Topic Creation" },
   { key: "rotating_topic", label: "Topic Rotation" },
   { key: "deleting_old_topic", label: "Old Topic Deletion" },
 ];
 
-function resolveRebuildPhase(
+const SOFT_REBUILD_INPLACE_STEPS: readonly StageStep[] = [
+  { key: "clearing_messages", label: "Clearing Existing Messages" },
+  { key: "republishing", label: "Republishing Tracks" },
+  { key: "updating_header", label: "Updating Pinned Header" },
+];
+
+const BACKEND_ROTATION_STEPS: readonly StageStep[] = [
+  { key: "creating_backend_topic", label: "New #backend Topic Creation" },
+  { key: "migrating_backend", label: "Migrating Active Archive" },
+  { key: "switching_backend_topic", label: "Switching #backend Pointer" },
+  { key: "deleting_old_backend_topic", label: "Deleting Old #backend Topic" },
+];
+
+function isRotationModePayload(payloadJson: string | null | undefined): boolean {
+  if (!payloadJson) return false;
+  try {
+    const parsed = JSON.parse(payloadJson) as { rotation_mode?: unknown };
+    return parsed.rotation_mode === "rotate";
+  } catch {
+    return false;
+  }
+}
+
+function resolveRebuildStepsAndPhase(
   jobType: string,
+  payloadJson: string | null | undefined,
+  rawPhase: string | undefined,
+  rawStage: string | undefined
+): { steps: readonly StageStep[]; activePhase: string } {
+  const explicit = (rawPhase ?? "").trim().toLowerCase();
+  const low = (rawStage ?? "").toLowerCase();
+
+  let useRotate = isRotationModePayload(payloadJson);
+  if (
+    explicit === "clearing_messages" ||
+    explicit === "republishing" ||
+    explicit === "updating_header"
+  ) {
+    useRotate = false;
+  } else if (
+    explicit === "creating_topic" ||
+    explicit === "rotating_topic" ||
+    explicit === "deleting_old_topic"
+  ) {
+    useRotate = true;
+  } else if (
+    low.includes("clearing existing") ||
+    low.includes("republishing tracks") ||
+    low.includes("pinned header")
+  ) {
+    useRotate = false;
+  } else if (
+    low.includes("new topic") ||
+    low.includes("topic rotation") ||
+    low.includes("old topic deletion")
+  ) {
+    useRotate = true;
+  }
+
+  const steps =
+    jobType === "hard_rebuild"
+      ? useRotate
+        ? HARD_REBUILD_ROTATE_STEPS
+        : HARD_REBUILD_INPLACE_STEPS
+      : useRotate
+        ? SOFT_REBUILD_ROTATE_STEPS
+        : SOFT_REBUILD_INPLACE_STEPS;
+
+  const validKeys = new Set(steps.map((s) => s.key));
+  if (explicit && validKeys.has(explicit)) {
+    return { steps, activePhase: explicit };
+  }
+
+  if (useRotate) {
+    if (low.includes("deleting old") || low.includes("old topic deletion") || low.includes("cleanup")) {
+      return { steps, activePhase: "deleting_old_topic" };
+    }
+    if (low.includes("rotat") || low.includes("publishing")) {
+      return { steps, activePhase: "rotating_topic" };
+    }
+    if (low.includes("new topic") || low.includes("creating topic")) {
+      return { steps, activePhase: "creating_topic" };
+    }
+  } else {
+    if (low.includes("header")) return { steps, activePhase: "updating_header" };
+    if (low.includes("republish") || low.includes("publishing")) {
+      return { steps, activePhase: "republishing" };
+    }
+    if (low.includes("clearing")) return { steps, activePhase: "clearing_messages" };
+  }
+
+  if (jobType === "hard_rebuild") {
+    if (low.includes("upload")) return { steps, activePhase: "uploading" };
+    if (low.includes("convert") || low.includes("alac") || low.includes("tag") || low.includes("encod")) {
+      return { steps, activePhase: "converting" };
+    }
+    return { steps, activePhase: "downloading" };
+  }
+  return { steps, activePhase: useRotate ? "creating_topic" : "clearing_messages" };
+}
+
+function resolveBackendRotationPhase(
   rawPhase: string | undefined,
   rawStage: string | undefined
 ): string {
-  const validKeys = new Set(
-    (jobType === "hard_rebuild" ? HARD_REBUILD_STEPS : SOFT_REBUILD_STEPS).map((s) => s.key)
-  );
   const explicit = (rawPhase ?? "").trim().toLowerCase();
-  if (explicit && validKeys.has(explicit)) return explicit;
-
+  if (BACKEND_ROTATION_STEPS.some((s) => s.key === explicit)) return explicit;
   const low = (rawStage ?? "").toLowerCase();
-  if (low.includes("deleting old") || low.includes("old topic deletion") || low.includes("cleanup")) {
-    return "deleting_old_topic";
-  }
-  if (low.includes("rotat") || low.includes("republish") || low.includes("publishing")) {
-    return "rotating_topic";
-  }
-  if (low.includes("new topic") || low.includes("creating topic")) {
-    return "creating_topic";
-  }
-  if (jobType === "hard_rebuild") {
-    if (low.includes("upload")) return "uploading";
-    if (low.includes("convert") || low.includes("alac") || low.includes("tag") || low.includes("encod")) {
-      return "converting";
-    }
-    return "downloading";
-  }
-  return "creating_topic";
+  if (low.includes("delet")) return "deleting_old_backend_topic";
+  if (low.includes("switch") || low.includes("pointer")) return "switching_backend_topic";
+  if (low.includes("migrat")) return "migrating_backend";
+  return "creating_backend_topic";
 }
 
 const SESSION_TTL_SEC = 4 * 3600;
@@ -730,11 +823,16 @@ nodeApi.post("/heartbeat", async (c) => {
 
       let cardLines: string[];
       if (jobSnapshot.type === "hard_rebuild") {
-        const activePhase = resolveRebuildPhase("hard_rebuild", pr.phase, stageLabel);
+        const { steps, activePhase } = resolveRebuildStepsAndPhase(
+          "hard_rebuild",
+          jobSnapshot.payload_json,
+          pr.phase,
+          stageLabel
+        );
         cardLines = [
           `<b>Hard Rebuild${isPaused ? " · Paused" : ""}</b>`,
           `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
-          ...renderStageChecklist(HARD_REBUILD_STEPS, activePhase),
+          ...renderStageChecklist(steps, activePhase),
           "",
           `<b>Stage</b> · <code>${esc(stageLabel)}</code>`,
           ...(trackLabel ? [`<b>Track</b> · <code>${esc(trackLabel)}</code>`] : []),
@@ -749,11 +847,16 @@ nodeApi.post("/heartbeat", async (c) => {
           `<b>Uploaded</b> · <code>${pr.uploaded}</code> · <b>Failed</b> · <code>${pr.failed}</code>`
         );
       } else if (jobSnapshot.type === "soft_rebuild") {
-        const activePhase = resolveRebuildPhase("soft_rebuild", pr.phase, stageLabel);
+        const { steps, activePhase } = resolveRebuildStepsAndPhase(
+          "soft_rebuild",
+          jobSnapshot.payload_json,
+          pr.phase,
+          stageLabel
+        );
         cardLines = [
           `<b>Soft Rebuild${isPaused ? " · Paused" : ""}</b>`,
           `<b>Playlist</b> · <code>${esc(pr.playlist)}</code>`,
-          ...renderStageChecklist(SOFT_REBUILD_STEPS, activePhase),
+          ...renderStageChecklist(steps, activePhase),
           "",
           `<b>Stage</b> · <code>${esc(stageLabel)}</code>`,
           `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
@@ -762,6 +865,24 @@ nodeApi.post("/heartbeat", async (c) => {
         if (isPaused && pauseReason) {
           cardLines.push(`<b>Notice</b> · <i>${esc(pauseReason)}</i>`);
         }
+      } else if (jobSnapshot.type === "rotate_backend") {
+        const activePhase = resolveBackendRotationPhase(pr.phase, stageLabel);
+        cardLines = [
+          `<b>#backend Rotation${isPaused ? " · Paused" : ""}</b>`,
+          ...renderStageChecklist(BACKEND_ROTATION_STEPS, activePhase),
+          "",
+          `<b>Stage</b> · <code>${esc(stageLabel)}</code>`,
+          ...(trackLabel ? [`<b>Track</b> · <code>${esc(trackLabel)}</code>`] : []),
+          `<code>${renderProgressBar(pr.done, pr.total)}</code> · <code>${pr.done} / ${pr.total}</code>`,
+          `<b>ETA</b> · <code>${esc(etaLine)}</code>`,
+        ];
+        if (isPaused && pauseReason) {
+          cardLines.push(`<b>Notice</b> · <i>${esc(pauseReason)}</i>`);
+        }
+        cardLines.push(
+          "",
+          `<b>Migrated</b> · <code>${pr.uploaded}</code> · <b>Failed</b> · <code>${pr.failed}</code>`
+        );
       } else {
         const remainingPlaylists =
           typeof pr.queued_playlists === "number"
@@ -931,6 +1052,85 @@ nodeApi.post("/commit/tracks", async (c) => {
     );
   }
   return c.json({ ok: true, count: body.tracks.length });
+});
+
+// 8b. Paginated active #backend track list for #backend topic rotation
+nodeApi.post("/backend/tracks", async (c) => {
+  const auth = await requireActiveSession(c.env, c.req.raw);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
+
+  const body = parseJsonBody<{ cursor_uri?: string | null; limit?: number }>(auth.bodyText, true);
+  if (!body) return c.json({ error: "Invalid JSON body" }, 400);
+
+  const cursorUri =
+    typeof body.cursor_uri === "string" && body.cursor_uri.trim() ? body.cursor_uri.trim() : null;
+  const limit =
+    typeof body.limit === "number" && Number.isSafeInteger(body.limit) && body.limit > 0
+      ? Math.min(250, body.limit)
+      : 200;
+
+  let total: number | undefined;
+  if (!cursorUri) {
+    const cnt = await c.env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM tracks WHERE backend_file_id != ''"
+    ).first<{ cnt: number }>();
+    total = Number(cnt?.cnt ?? 0);
+  }
+
+  const res = await c.env.DB.prepare(
+    `SELECT t.spotify_uri, t.isrc, t.title, t.artists, t.album, t.duration_ms, t.yt_video_id,
+            t.backend_file_id, t.backend_msg_id, t.file_size_bytes, t.match_source,
+            (
+              SELECT p.display_name
+              FROM playlist_tracks pt
+              JOIN playlists p ON p.slug = pt.playlist_slug
+              WHERE pt.spotify_uri = t.spotify_uri
+              ORDER BY pt.position ASC
+              LIMIT 1
+            ) AS playlist_name
+     FROM tracks t
+     WHERE t.backend_file_id != '' AND (? IS NULL OR t.spotify_uri > ?)
+     ORDER BY t.spotify_uri ASC
+     LIMIT ?`
+  )
+    .bind(cursorUri, cursorUri, limit)
+    .all<{
+      spotify_uri: string;
+      isrc: string | null;
+      title: string;
+      artists: string;
+      album: string | null;
+      duration_ms: number;
+      yt_video_id: string | null;
+      backend_file_id: string;
+      backend_msg_id: number;
+      file_size_bytes: number;
+      match_source: string;
+      playlist_name: string | null;
+    }>();
+
+  const tracks = res.results ?? [];
+  const nextCursor = tracks.length > 0 ? tracks[tracks.length - 1]!.spotify_uri : null;
+  return c.json({
+    tracks,
+    ...(total !== undefined ? { total } : {}),
+    has_more: tracks.length === limit,
+    next_cursor: nextCursor,
+  });
+});
+
+// 8c. Switch active #backend topic ID after rotating #backend archive
+nodeApi.post("/backend/topic", async (c) => {
+  const auth = await requireActiveSession(c.env, c.req.raw);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status as 401);
+
+  const body = parseJsonBody<{ topic_backend?: number }>(auth.bodyText);
+  if (!body || !isNonNegSafeInt(body.topic_backend) || body.topic_backend <= 0) {
+    return c.json({ error: "Invalid topic_backend" }, 400);
+  }
+
+  await setSetting(c.env.DB, "topic_backend", String(body.topic_backend));
+  return c.json({ ok: true, topic_backend: body.topic_backend });
 });
 
 // 9. Commit playlist metadata + ordered bundle pointers (supports incremental tail-only updates)
@@ -1553,6 +1753,7 @@ nodeApi.post("/job/complete", async (c) => {
     changelog_html?: string;
     frontend_report?: FrontendReportSection[];
     dead_letter_resolved_id?: number | null;
+    stale_backend_48h_count?: number;
   }>(auth.bodyText);
 
   if (
@@ -1584,9 +1785,14 @@ nodeApi.post("/job/complete", async (c) => {
 
   const [{ groups: cfg, settings }, jobRow] = await Promise.all([
     getControlSettings(c.env.DB),
-    c.env.DB.prepare("SELECT type, ingest_msg_id, payload_json FROM jobs WHERE id = ?")
+    c.env.DB.prepare("SELECT type, ingest_msg_id, payload_json, progress_json FROM jobs WHERE id = ?")
       .bind(body.job_id)
-      .first<{ type: string; ingest_msg_id: number | null; payload_json: string | null }>(),
+      .first<{
+        type: string;
+        ingest_msg_id: number | null;
+        payload_json: string | null;
+        progress_json: string | null;
+      }>(),
   ]);
 
   const bot = createBot(c.env);
@@ -1608,26 +1814,75 @@ nodeApi.post("/job/complete", async (c) => {
         ? "Hard Rebuild"
         : jobRow?.type === "soft_rebuild"
           ? "Soft Rebuild"
-          : "Melora › Ingest";
+          : jobRow?.type === "rotate_backend"
+            ? "#backend Rotation"
+            : "Melora › Ingest";
+
+    let lastPhase: string | undefined;
+    let lastStage: string | undefined;
+    if (jobRow?.progress_json) {
+      try {
+        const parsedProg = JSON.parse(jobRow.progress_json) as {
+          phase?: unknown;
+          stage?: unknown;
+        };
+        if (typeof parsedProg.phase === "string") lastPhase = parsedProg.phase;
+        if (typeof parsedProg.stage === "string") lastStage = parsedProg.stage;
+      } catch {
+        // ignore malformed progress_json
+      }
+    }
+
     const doneSteps =
-      body.status === "done" && jobRow?.type === "hard_rebuild"
-        ? renderStageChecklist(HARD_REBUILD_STEPS, null, { allDone: true })
-        : body.status === "done" && jobRow?.type === "soft_rebuild"
-          ? renderStageChecklist(SOFT_REBUILD_STEPS, null, { allDone: true })
+      body.status === "done" &&
+      (jobRow?.type === "hard_rebuild" || jobRow?.type === "soft_rebuild")
+        ? renderStageChecklist(
+            resolveRebuildStepsAndPhase(jobRow.type, jobRow.payload_json, lastPhase, lastStage)
+              .steps,
+            null,
+            { allDone: true }
+          )
+        : body.status === "done" && jobRow?.type === "rotate_backend"
+          ? renderStageChecklist(BACKEND_ROTATION_STEPS, null, { allDone: true })
           : [];
-    const finalCard = [
+
+    const stale48h =
+      body.status === "done" &&
+      isNonNegSafeInt(body.stale_backend_48h_count) &&
+      body.stale_backend_48h_count > 0
+        ? body.stale_backend_48h_count
+        : 0;
+
+    const deltaLine =
+      jobRow?.type === "rotate_backend"
+        ? `<b>Migrated</b> · <code>${body.summary.uploaded} active · ${body.summary.failed} failed</code>`
+        : `<b>Delta</b> · <code>${body.summary.cached} cached · ${body.summary.uploaded} uploaded · ${body.summary.removed} removed · ${body.summary.failed} failed</code>`;
+
+    const cardLines = [
       `<b>${jobTitle}</b>`,
       `<code>${statusDot} · ${esc(body.elapsed_label ?? "0s")}</code>`,
       ...doneSteps,
       "",
-      `<b>Delta</b> · <code>${body.summary.cached} cached · ${body.summary.uploaded} uploaded · ${body.summary.removed} removed · ${body.summary.failed} failed</code>`,
-      `<b>Finished</b> · ${formatLiveRelativeTime(now)}`,
-    ].join("\n");
+      deltaLine,
+    ];
+    if (stale48h > 0) {
+      cardLines.push(
+        `<b>Backend Archive</b> · <code>${stale48h} superseded file${stale48h === 1 ? "" : "s"} &gt;=48h kept in #backend</code>`
+      );
+    }
+    cardLines.push(`<b>Finished</b> · ${formatLiveRelativeTime(now)}`);
+    const finalCard = cardLines.join("\n");
+    const replyMarkup =
+      stale48h > 0
+        ? new InlineKeyboard().text("Rotate #backend Topic", "cfg:rbe:card")
+        : undefined;
+
     await Promise.all(
       targets.map((t) =>
         bot.api
           .editMessageText(t.chatId, t.msgId, finalCard, {
             parse_mode: "HTML",
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
           })
           .catch((err: unknown) => {
             logWarn("final_card_edit_failed", {

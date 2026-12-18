@@ -432,6 +432,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
 
         self._last_hb_progress = None
         self._frontend_report_sections = []
+        self._stale_backend_48h_count = 0
         self._rich_metadata = bool(boot.get("settings", {}).get("richMetadata", True))
         self.snapshot.job_id = job_id
         self.snapshot.job_type = job_type
@@ -450,6 +451,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
             "hard_rebuild": "Hard Rebuild",
             "soft_rebuild": "Soft Rebuild",
             "override": "Track Override",
+            "rotate_backend": "#backend Rotation",
         }
         process_title = process_labels.get(
             job_type, job_type.replace("_", " ").title()
@@ -491,6 +493,10 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
                 resolved_dl_id, sec = await self._run_override_job(job, boot)
                 if sec:
                     changelog_sections.append(sec)
+            elif job_type == "rotate_backend":
+                sec = await self._run_rotate_backend_job(job, boot)
+                if sec:
+                    changelog_sections.append(sec)
 
             if self._abort_job:
                 status = "aborted"
@@ -504,6 +510,7 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
         uploaded = self.snapshot.uploaded
         removed = self.snapshot.removed
         failed = self.snapshot.failed
+        stale_48h = self._stale_backend_48h_count
         self.snapshot.job_id = None
         self.snapshot.pause_reason = ""
         self._last_hb_progress = None
@@ -542,6 +549,8 @@ class NodeRunner(SyncPipelineMixin, JobHandlersMixin):
             "changelog_html": "\n".join(header),
             "dead_letter_resolved_id": resolved_dl_id,
         }
+        if stale_48h > 0:
+            complete_payload["stale_backend_48h_count"] = stale_48h
         if self._frontend_report_sections:
             complete_payload["frontend_report"] = self._frontend_report_sections
 

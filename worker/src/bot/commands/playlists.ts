@@ -318,64 +318,71 @@ export async function handlePlaylistsCallback(
       : p.frontend_thread_id
         ? "Uses playlist mood color (no emoji captured)"
         : "Uses playlist mood color";
+
+    const ageRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt, MIN(posted_at) AS oldest FROM playlist_tracks WHERE playlist_slug = ?"
+    )
+      .bind(p.slug)
+      .first<{ cnt: number; oldest: number | null }>();
+    const now = nowSec();
+    const canInPlace =
+      Boolean(p.frontend_thread_id) &&
+      (ageRow?.cnt ?? 0) > 0 &&
+      ageRow?.oldest != null &&
+      now - ageRow.oldest < 47 * 3600;
+
     const detailRows: string[] = [];
-    let needsRotation = isHard;
-    if (isHard) {
+    if (canInPlace) {
       detailRows.push(
-        "<b>Mode</b> · <code>Full Re-Download &amp; Topic Rotation</code>",
-        `<b>Icon</b> · <code>${esc(preserveIconLabel)}</code>`
+        "<b>Default</b> · <code>In-Place Replacement (&lt;47h window)</code>",
+        "<b>Opt-In</b> · <code>Rotate to New Topic (creates fresh topic &amp; removes old)</code>",
+        `<b>Rotate Icon</b> · <code>${esc(preserveIconLabel)}</code>`
       );
     } else {
-      const ageRow = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt, MIN(posted_at) AS oldest FROM playlist_tracks WHERE playlist_slug = ?"
-      )
-        .bind(p.slug)
-        .first<{ cnt: number; oldest: number | null }>();
-      const now = nowSec();
-      const canInPlace =
-        Boolean(p.frontend_thread_id) &&
-        (ageRow?.cnt ?? 0) > 0 &&
-        ageRow?.oldest != null &&
-        now - ageRow.oldest < 47 * 3600;
-      if (canInPlace) {
-        needsRotation = false;
-        detailRows.push(
-          "<b>Mode</b> · <code>In-Place Refresh</code>",
-          "<b>Topic</b> · <code>Keeps current topic and icon (&lt;47h window)</code>"
-        );
-      } else {
-        needsRotation = true;
-        detailRows.push(
-          "<b>Mode</b> · <code>Fresh Topic Rotation</code>",
-          "<b>Topic</b> · <code>Creates new topic, copies tracks, removes old topic</code>",
-          `<b>Icon</b> · <code>${esc(preserveIconLabel)}</code>`
-        );
-      }
+      detailRows.push(
+        `<b>Mode</b> · <code>Fresh Topic Rotation${p.frontend_thread_id ? " (47h+ cutoff)" : ""}</code>`,
+        "<b>Topic</b> · <code>Creates new topic, republishes tracks in order, removes old topic</code>",
+        `<b>Icon</b> · <code>${esc(preserveIconLabel)}</code>`
+      );
     }
-    const missingCapturedIcon = Boolean(needsRotation && p.frontend_thread_id && !p.icon_custom_emoji_id);
+    if (isHard) {
+      detailRows.push(
+        "<b>Backend</b> · <code>Uploads newest audio (&lt;47h old msgs deleted; &gt;=48h purgeable via Rotate #backend)</code>"
+      );
+    }
+
+    const showSetIconPrompt = Boolean(p.frontend_thread_id && !p.icon_custom_emoji_id);
     const htmlLines = [
       ...menuHeader(
         ["Melora Playlists", p.display_name, isHard ? "Hard Rebuild" : "Soft Rebuild"],
         isHard
-          ? "<i>Re-downloads fresh audio and artwork on Melora Node, updates your Backend archive, and rotates the Frontend topic in exact order.</i>"
+          ? "<i>Re-downloads fresh audio and artwork on Melora Node, updates your Backend archive, and replaces this Frontend topic in exact order.</i>"
           : "<i>Rebuilds this playlist in exact Spotify order using audio already stored in your Backend archive. Runs in the cloud without your computer.</i>"
       ),
       ...detailRows,
       `<b>Tracks</b> · <code>${p.track_count} tracks · Est. ~${estMinutes} min</code>`,
     ];
-    if (missingCapturedIcon) {
+    if (showSetIconPrompt) {
       htmlLines.push(
         "",
-        "<i>No topic emoji is saved yet (Telegram hides prior topic icons from bots until edited or chosen once). Tap Set Icon below before rotating if you want to keep one.</i>"
+        "<i>No topic emoji is saved yet (Telegram hides prior topic icons from bots until edited or chosen once). Tap Set Icon below if you rotate topics and want to keep an emoji.</i>"
       );
     }
-    const kb = new InlineKeyboard()
-      .text(
-        isHard ? "Queue Hard Rebuild" : "Start Soft Rebuild",
-        `pl:${action}c:${p.id}:${returnPage}`
+    const kb = new InlineKeyboard();
+    if (canInPlace) {
+      kb.text(
+        isHard ? "Hard Rebuild In-Place" : "Soft Rebuild In-Place",
+        `pl:${action}c:${p.id}:${returnPage}:ip`
       )
-      .row();
-    if (missingCapturedIcon) {
+        .text("Rotate to New Topic", `pl:${action}c:${p.id}:${returnPage}:rot`)
+        .row();
+    } else {
+      kb.text(
+        isHard ? "Queue Hard Rebuild (Rotate)" : "Start Soft Rebuild (Rotate)",
+        `pl:${action}c:${p.id}:${returnPage}:rot`
+      ).row();
+    }
+    if (showSetIconPrompt) {
       kb.text("Set Icon", `pl:ico:${p.id}:${returnPage}`).row();
     }
     kb.text("Cancel", `pl:v:${p.id}:${returnPage}`);
@@ -390,6 +397,7 @@ export async function handlePlaylistsCallback(
       return;
     }
 
+    const modeArg: "inplace" | "rotate" = parts[4] === "rot" ? "rotate" : "inplace";
     const jobType = action === "hrc" ? "hard_rebuild" : "soft_rebuild";
     const existingJob = await env.DB.prepare(
       "SELECT id FROM jobs WHERE type IN ('soft_rebuild','hard_rebuild') AND status IN ('queued','leased','running','paused') AND json_extract(payload_json, '$.playlist_slug') = ? LIMIT 1"
@@ -427,17 +435,18 @@ export async function handlePlaylistsCallback(
       }
     }
 
+    const modeLabel = modeArg === "rotate" ? "Rotate Topic" : "In-Place";
     let ingestMsgId: number | null = null;
     if (cfg.topicIngest) {
       const card = canRunCloud
         ? [
             "<b>Cloud Soft Rebuild · Starting</b>",
-            `<b>Playlist</b> · <code>${esc(p.display_name)}</code>`,
+            `<b>Playlist</b> · <code>${esc(p.display_name)}</code> · <code>${esc(modeLabel)}</code>`,
             `<code>${p.track_count} tracks</code> · <i>Preparing in the cloud...</i>`,
           ].join("\n")
         : [
             `<b>${action === "hrc" ? "Hard Rebuild" : "Soft Rebuild"} · Queued</b>`,
-            `<b>Playlist</b> · <code>${esc(p.display_name)}</code>`,
+            `<b>Playlist</b> · <code>${esc(p.display_name)}</code> · <code>${esc(modeLabel)}</code>`,
             `<code>${p.track_count} tracks</code> · <i>Waiting for Melora Node.</i>`,
           ].join("\n");
       const sent = await bot.api
@@ -454,6 +463,7 @@ export async function handlePlaylistsCallback(
       playlist_slug: p.slug,
       display_name: p.display_name,
       executor: canRunCloud ? "worker" : "node",
+      rotation_mode: modeArg,
     };
 
     const jobId = await createJob(
@@ -478,6 +488,7 @@ export async function handlePlaylistsCallback(
             playlistSlug: p.slug,
             displayName: p.display_name,
             ingestMsgId,
+            mode: modeArg,
           },
         });
         cloudStarted = true;
@@ -506,8 +517,8 @@ export async function handlePlaylistsCallback(
     await ackToast(
       ctx,
       cloudStarted
-        ? "Cloud Soft Rebuild started"
-        : `${action === "hrc" ? "Hard" : "Soft"} Rebuild queued`
+        ? `Cloud Soft Rebuild (${modeLabel}) started`
+        : `${action === "hrc" ? "Hard" : "Soft"} Rebuild (${modeLabel}) queued`
     );
     await renderPlaylistDetail(ctx, env, p.id, returnPage, bot);
     return;

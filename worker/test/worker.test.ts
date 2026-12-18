@@ -2058,7 +2058,7 @@ describe("Melora Worker Production Suite", () => {
         "INSERT INTO playlists (id, slug, display_name, frontend_thread_id, status, track_count, total_size_bytes) VALUES (1, 'night.csv', 'Night Drive', 303, 'active', 12, 50000000)"
       ),
       env.DB.prepare(
-        "INSERT INTO jobs (id, type, status, ingest_msg_id, payload_json, created_at, updated_at) VALUES (91, 'hard_rebuild', 'running', 910, '{\"playlist_slug\":\"night.csv\"}', ?, ?)"
+        "INSERT INTO jobs (id, type, status, ingest_msg_id, payload_json, created_at, updated_at) VALUES (91, 'hard_rebuild', 'running', 910, '{\"playlist_slug\":\"night.csv\",\"rotation_mode\":\"rotate\"}', ?, ?)"
       ).bind(now, now),
     ]);
 
@@ -2605,6 +2605,273 @@ describe("Melora Worker Production Suite", () => {
     ).toBe(true);
     driftRow = await env.DB.prepare("SELECT icon_custom_emoji_id FROM playlists WHERE id = 20").first<{ icon_custom_emoji_id: string | null }>();
     expect(driftRow?.icon_custom_emoji_id).toBe("5399001");
+  });
+
+  it("offers In-Place vs Rotate Topic on <47h playlists, enforces opt-in rotate, and supports #backend rotation", async () => {
+    await ensureSchemaReady(env.DB);
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('frontend_chat_id', '-100111', ?)").bind(now),
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('backend_chat_id', '-100222', ?)").bind(now),
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('topic_backend', '701', ?)").bind(now),
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('topic_ingest', '702', ?)").bind(now),
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('topic_ops_logs', '703', ?)").bind(now),
+      env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('topic_dead_letter', '704', ?)").bind(now),
+      env.DB.prepare(
+        "INSERT INTO playlists (id, slug, display_name, icon_custom_emoji_id, frontend_thread_id, header_msg_id, status, track_count, total_size_bytes, last_synced_at) VALUES (30, 'fresh.csv', 'Fresh Mix', '5399001', 610, 611, 'active', 2, 2000, ?)"
+      ).bind(now - 600),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:f1', 'Track One', 'Artist A', 180000, 'file_f1', 9001, 1000, 'ytm', ?)"
+      ).bind(now - 600),
+      env.DB.prepare(
+        "INSERT INTO tracks (spotify_uri, title, artists, duration_ms, backend_file_id, backend_msg_id, file_size_bytes, match_source, updated_at) VALUES ('spotify:track:f2', 'Track Two', 'Artist B', 190000, 'file_f2', 9002, 1000, 'ytm', ?)"
+      ).bind(now - 600),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('fresh.csv', 0, 'spotify:track:f1', 620, 0, ?)"
+      ).bind(now - 3600),
+      env.DB.prepare(
+        "INSERT INTO playlist_tracks (playlist_slug, position, spotify_uri, frontend_msg_id, bundle_index, posted_at) VALUES ('fresh.csv', 1, 'spotify:track:f2', 621, 0, ?)"
+      ).bind(now - 1800),
+      env.DB.prepare(
+        "INSERT INTO jobs (id, type, status, ingest_msg_id, payload_json, created_at, updated_at) VALUES (120, 'soft_rebuild', 'running', NULL, ?, ?, ?)"
+      ).bind(JSON.stringify({ playlist_slug: "fresh.csv", rotation_mode: "rotate" }), now, now),
+    ]);
+
+    const calls: { url: string; body: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      calls.push({ url, body });
+      if (url.endsWith("/getForumTopicIconStickers")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [{ file_id: "s1", file_unique_id: "u1", type: "custom_emoji", width: 512, height: 512, is_animated: false, is_video: false, emoji: "🎧", custom_emoji_id: "5399001" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/createForumTopic")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_thread_id: 960, name: "Fresh Mix" } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/sendMediaGroup")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: [{ message_id: 810 }, { message_id: 811 }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 7788 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // 1. Soft Rebuild & Hard Rebuild prompts show two buttons (In-Place vs Rotate to New Topic) when <47h
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 801,
+        callback_query: {
+          id: "cb_sr_two_btns",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 8101, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:sr:30:1",
+        },
+      }),
+    });
+    const srPrompt = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(srPrompt?.body).toContain("Soft Rebuild In-Place");
+    expect(srPrompt?.body).toContain("pl:src:30:1:ip");
+    expect(srPrompt?.body).toContain("Rotate to New Topic");
+    expect(srPrompt?.body).toContain("pl:src:30:1:rot");
+
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 802,
+        callback_query: {
+          id: "cb_hr_two_btns",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 8102, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:hr:30:1",
+        },
+      }),
+    });
+    const hrPrompt = calls.find((c) => c.url.endsWith("/editMessageText"));
+    expect(hrPrompt?.body).toContain("Hard Rebuild In-Place");
+    expect(hrPrompt?.body).toContain("pl:hrc:30:1:ip");
+    expect(hrPrompt?.body).toContain("Rotate to New Topic");
+    expect(hrPrompt?.body).toContain("pl:hrc:30:1:rot");
+
+    // 2. SoftRebuildWorkflow with mode: "rotate" on <47h tracks bypasses deleteMessages and rotates topics
+    calls.length = 0;
+    const fakeStep = {
+      async do<T>(_name: string, a: unknown, b?: unknown): Promise<T> {
+        const fn = (typeof a === "function" ? a : b) as () => Promise<T>;
+        return fn();
+      },
+      async sleep(): Promise<void> {
+        return;
+      },
+    };
+    const wfRes = await runSoftRebuildWorkflow(
+      env,
+      { jobId: 120, playlistSlug: "fresh.csv", displayName: "Fresh Mix", ingestMsgId: null, mode: "rotate" },
+      fakeStep
+    );
+    expect(wfRes.status).toBe("done");
+    expect(calls.some((c) => c.url.endsWith("/deleteMessages"))).toBe(false);
+    expect(
+      calls.some((c) => c.url.endsWith("/createForumTopic") && c.body.includes('"icon_custom_emoji_id":"5399001"'))
+    ).toBe(true);
+    expect(calls.some((c) => c.url.endsWith("/deleteForumTopic") && c.body.includes('"message_thread_id":610'))).toBe(true);
+
+    // 3. Confirming In-Place Hard Rebuild queues job with rotation_mode: "inplace"
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 803,
+        callback_query: {
+          id: "cb_hr_inplace_confirm",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 8103, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "pl:hrc:30:1:ip",
+        },
+      }),
+    });
+    const queuedHr = await env.DB.prepare(
+      "SELECT id, payload_json FROM jobs WHERE type = 'hard_rebuild' ORDER BY id DESC LIMIT 1"
+    ).first<{ id: number; payload_json: string }>();
+    expect(queuedHr).toBeTruthy();
+    expect(JSON.parse(queuedHr!.payload_json).rotation_mode).toBe("inplace");
+
+    // 4. Signed node API: job/complete with stale_backend_48h_count + updating_header phase renders In-Place checklist & Rotate #backend button
+    const { keyId, pubB64, privateKey } = await createEd25519Identity();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO node_keys (key_id, public_key_b64, label, created_at) VALUES (?, ?, 'rot', ?)").bind(
+        keyId,
+        pubB64,
+        now
+      ),
+      env.DB.prepare(
+        "INSERT INTO node_sessions (session_id, key_id, hostname, ip_address, mode, status, expires_at, created_at) VALUES ('ses_rot', ?, 'rot', '1.2.3.4', 'drain', 'approved', ?, ?)"
+      ).bind(keyId, now + 3600, now),
+    ]);
+    const pollH = await signHeaders(keyId, privateKey, "GET", "/api/node/session/poll?session_id=ses_rot");
+    const pollRes = await exports.default.fetch("https://example.com/api/node/session/poll?session_id=ses_rot", {
+      headers: pollH,
+    });
+    const { session_jwt } = (await pollRes.json()) as { session_jwt: string };
+
+    await env.DB.prepare(
+      "UPDATE jobs SET status = 'running', ingest_msg_id = 8801, progress_json = ? WHERE id = ?"
+    )
+      .bind(JSON.stringify({ phase: "updating_header", stage: "Updating header" }), queuedHr!.id)
+      .run();
+
+    calls.length = 0;
+    const compBody = JSON.stringify({
+      job_id: queuedHr!.id,
+      status: "done",
+      elapsed_label: "12s",
+      summary: { cached: 0, uploaded: 2, removed: 2, failed: 0 },
+      stale_backend_48h_count: 3,
+    });
+    const compH = await signHeaders(keyId, privateKey, "POST", "/api/node/job/complete", compBody);
+    const compRes = await exports.default.fetch("https://example.com/api/node/job/complete", {
+      method: "POST",
+      headers: { ...compH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: compBody,
+    });
+    expect(compRes.status).toBe(200);
+    const compCard = calls.find((c) => c.url.endsWith("/editMessageText") && c.body.includes("Hard Rebuild"));
+    expect(compCard?.body).toContain("Clearing Existing Messages");
+    expect(compCard?.body).toContain("3 superseded files");
+    expect(compCard?.body).toContain("cfg:rbe:card");
+
+    // 5. cfg:rbec:cfg queues rotate_backend and /api/node/backend/tracks + /api/node/backend/topic work
+    calls.length = 0;
+    await exports.default.fetch("https://example.com/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": env.TG_WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 804,
+        callback_query: {
+          id: "cb_rbe_queue",
+          from: { id: Number(env.OWNER_ID), is_bot: false, first_name: "Owner" },
+          message: { message_id: 8104, date: now, chat: { id: Number(env.OWNER_ID), type: "private" } },
+          data: "cfg:rbec:cfg",
+        },
+      }),
+    });
+    const rotJob = await env.DB.prepare(
+      "SELECT id, type, payload_json FROM jobs WHERE type = 'rotate_backend' ORDER BY id DESC LIMIT 1"
+    ).first<{ id: number; type: string; payload_json: string }>();
+    expect(rotJob?.type).toBe("rotate_backend");
+    expect(JSON.parse(rotJob!.payload_json).old_topic_backend).toBe(701);
+
+    const p1Body = JSON.stringify({ limit: 1 });
+    const p1H = await signHeaders(keyId, privateKey, "POST", "/api/node/backend/tracks", p1Body);
+    const p1Res = await exports.default.fetch("https://example.com/api/node/backend/tracks", {
+      method: "POST",
+      headers: { ...p1H, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: p1Body,
+    });
+    expect(p1Res.status).toBe(200);
+    const p1Json = (await p1Res.json()) as {
+      tracks: { spotify_uri: string; playlist_name: string | null }[];
+      total?: number;
+      has_more: boolean;
+      next_cursor: string | null;
+    };
+    expect(p1Json.total).toBe(2);
+    expect(p1Json.tracks.length).toBe(1);
+    expect(p1Json.has_more).toBe(true);
+    expect(p1Json.tracks[0]?.playlist_name).toBe("Fresh Mix");
+
+    const p2Body = JSON.stringify({ cursor_uri: p1Json.next_cursor, limit: 10 });
+    const p2H = await signHeaders(keyId, privateKey, "POST", "/api/node/backend/tracks", p2Body);
+    const p2Res = await exports.default.fetch("https://example.com/api/node/backend/tracks", {
+      method: "POST",
+      headers: { ...p2H, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: p2Body,
+    });
+    const p2Json = (await p2Res.json()) as { tracks: { spotify_uri: string }[]; has_more: boolean };
+    expect(p2Json.tracks.length).toBe(1);
+    expect(p2Json.has_more).toBe(false);
+
+    const topicBody = JSON.stringify({ topic_backend: 799 });
+    const topicH = await signHeaders(keyId, privateKey, "POST", "/api/node/backend/topic", topicBody);
+    const topicRes = await exports.default.fetch("https://example.com/api/node/backend/topic", {
+      method: "POST",
+      headers: { ...topicH, Authorization: `Bearer ${session_jwt}`, "Content-Type": "application/json" },
+      body: topicBody,
+    });
+    expect(topicRes.status).toBe(200);
+    const updatedTopic = await env.DB.prepare("SELECT value FROM settings WHERE key = 'topic_backend'").first<{
+      value: string;
+    }>();
+    expect(updatedTopic?.value).toBe("799");
   });
 });
 

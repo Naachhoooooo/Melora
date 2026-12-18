@@ -813,3 +813,200 @@ async def test_create_forum_topic_transient_vs_permanent_icon_error(
         await tg.aclose()
 
 
+def test_bundler_force_republish_all_inplace_vs_47h_and_opt_in_rotate() -> None:
+    now = 1_800_000_000
+    recent = now - 3600
+    old = now - (48 * 3600)
+
+    existing_recent = [
+        ExistingTrackRef(
+            position=i,
+            spotify_uri=f"uri:{i}",
+            frontend_msg_id=100 + i,
+            bundle_index=i // 10,
+            posted_at=recent,
+        )
+        for i in range(5)
+    ]
+    targets = [
+        TargetTrackRef(
+            position=i,
+            spotify_uri=f"uri:{i}",
+            backend_file_id=f"f:{i}",
+            file_size_bytes=1000,
+        )
+        for i in range(5)
+    ]
+
+    # Default In-Place rebuild under 47h deletes all old msgs and republishes in same topic
+    inplace_plan = plan_bundle_update(
+        existing_recent,
+        targets,
+        force_full_rotation=False,
+        force_republish_all=True,
+        allow_in_place_edit=False,
+        now_sec=now,
+    )
+    assert not inplace_plan.needs_topic_rotation
+    assert inplace_plan.unchanged_prefix_count == 0
+    assert inplace_plan.stale_msg_ids == [100, 101, 102, 103, 104]
+    assert len(inplace_plan.tail_targets) == 5
+    assert inplace_plan.republish_count == 5
+
+    # Opt-in Rotate Topic forces topic rotation even under 47h
+    opt_rotate_plan = plan_bundle_update(
+        existing_recent,
+        targets,
+        force_full_rotation=True,
+        force_republish_all=True,
+        now_sec=now,
+    )
+    assert opt_rotate_plan.needs_topic_rotation
+
+    # Tracks >=47h old automatically escalate to Topic Rotation even when force_full_rotation=False
+    existing_old = [
+        ExistingTrackRef(
+            position=i,
+            spotify_uri=f"uri:{i}",
+            frontend_msg_id=200 + i,
+            bundle_index=i // 10,
+            posted_at=old,
+        )
+        for i in range(5)
+    ]
+    auto_rotate_plan = plan_bundle_update(
+        existing_old,
+        targets,
+        force_full_rotation=False,
+        force_republish_all=True,
+        now_sec=now,
+    )
+    assert auto_rotate_plan.needs_topic_rotation
+    assert auto_rotate_plan.republish_count == 5
+
+
+@pytest.mark.asyncio
+async def test_rotate_backend_job_migrates_tracks_and_deletes_old_topic() -> None:
+    from types import SimpleNamespace
+    from melora_node.engine.job_handlers import JobHandlersMixin
+    from melora_node.engine.models import LiveSnapshot
+    from melora_node.engine.tg_upload import BackendUploadResult
+
+    class _FakeWorker:
+        def __init__(self) -> None:
+            self.committed: list[dict[str, Any]] = []
+            self.new_topic: int | None = None
+
+        async def fetch_backend_tracks(
+            self, *, cursor_uri: str | None = None, limit: int = 200
+        ) -> dict[str, Any]:
+            del cursor_uri, limit
+            return {
+                "total": 2,
+                "has_more": False,
+                "next_cursor": None,
+                "tracks": [
+                    {
+                        "spotify_uri": "spotify:track:1",
+                        "title": "One",
+                        "artists": "Artist",
+                        "album": "Alb",
+                        "isrc": "US1",
+                        "duration_ms": 180000,
+                        "yt_video_id": "v1",
+                        "backend_file_id": "BF_1",
+                        "backend_msg_id": 101,
+                        "file_size_bytes": 5_000_000,
+                        "match_source": "isrc",
+                        "playlist_name": "Mix",
+                    },
+                    {
+                        "spotify_uri": "spotify:track:2",
+                        "title": "Two",
+                        "artists": "Artist",
+                        "album": "",
+                        "isrc": None,
+                        "duration_ms": 200000,
+                        "yt_video_id": None,
+                        "backend_file_id": "BF_2",
+                        "backend_msg_id": 102,
+                        "file_size_bytes": 4_000_000,
+                        "match_source": "fuzzy",
+                        "playlist_name": None,
+                    },
+                ],
+            }
+
+        async def commit_tracks(self, tracks: list[dict[str, Any]]) -> None:
+            self.committed.extend(tracks)
+
+        async def set_backend_topic(self, topic_backend: int) -> None:
+            self.new_topic = topic_backend
+
+    class _FakeTg:
+        def __init__(self) -> None:
+            self.backend_limiter = object()
+            self.deleted_topics: list[int] = []
+            self.reposted: list[str] = []
+
+        async def create_backend_topic(self, chat_id: int, name: str = "backend") -> int:
+            assert chat_id == -100222
+            assert name == "backend"
+            return 777
+
+        async def repost_backend_audio(
+            self,
+            backend_chat_id: int,
+            backend_thread_id: int,
+            *,
+            file_id: str,
+            title: str,
+            performer: str,
+            duration_sec: int,
+            caption: str,
+        ) -> BackendUploadResult:
+            del backend_chat_id, title, performer, duration_sec, caption
+            assert backend_thread_id == 777
+            self.reposted.append(file_id)
+            return BackendUploadResult(
+                file_id=file_id,
+                message_id=900 + len(self.reposted),
+                file_size_bytes=5_000_000,
+            )
+
+        async def delete_forum_topic(
+            self, chat_id: int, thread_id: int, *, limiter: Any = None
+        ) -> None:
+            del chat_id, limiter
+            self.deleted_topics.append(thread_id)
+
+    class _Harness(JobHandlersMixin):
+        def __init__(self) -> None:
+            self.worker = _FakeWorker()
+            self.tg = _FakeTg()
+            self.snapshot = LiveSnapshot()
+            self._abort_job = False
+            self._stop_event = asyncio.Event()
+            self.events: list[str] = []
+
+        def emit(self, kind: str, msg: str) -> None:
+            self.events.append(f"{kind}:{msg}")
+
+        def push_snapshot(self) -> None:
+            pass
+
+        async def _push_stage_heartbeat(self) -> None:
+            pass
+
+        async def _wait_if_paused(self) -> None:
+            pass
+
+    h = _Harness()
+    summary = await h._run_rotate_backend_job(
+        {"id": 1, "payload": {"old_topic_backend": 10, "total_tracks": 2}},
+        {"groups": {"backendChatId": -100222, "topicBackend": 10}},
+    )
+    assert "2/2 active tracks" in summary
+    assert h.worker.new_topic == 777
+    assert [c["backend_msg_id"] for c in h.worker.committed] == [901, 902]
+    assert h.tg.deleted_topics == [10]

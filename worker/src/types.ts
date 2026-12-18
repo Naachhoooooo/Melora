@@ -8,6 +8,7 @@ export interface SoftRebuildWorkflowBinding {
       playlistSlug: string;
       displayName: string;
       ingestMsgId: number | null;
+      mode?: "inplace" | "rotate";
     };
   }): Promise<{ id: string }>;
 }
@@ -76,7 +77,7 @@ export interface TrackRow {
 
 export interface JobRow {
   id: number;
-  type: "sync" | "soft_rebuild" | "hard_rebuild" | "override";
+  type: "sync" | "soft_rebuild" | "hard_rebuild" | "override" | "rotate_backend";
   status: string;
   ingest_file_id: string | null;
   ingest_msg_id: number | null;

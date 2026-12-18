@@ -265,5 +265,16 @@ class WorkerClient:
             payload["job_id"] = job_id
         await self._request("POST", "/api/node/alert", payload)
 
+    async def fetch_backend_tracks(
+        self, *, cursor_uri: str | None = None, limit: int = 200
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"limit": limit}
+        if cursor_uri:
+            payload["cursor_uri"] = cursor_uri
+        return await self._request("POST", "/api/node/backend/tracks", payload)
+
+    async def set_backend_topic(self, topic_backend: int) -> None:
+        await self._request("POST", "/api/node/backend/topic", {"topic_backend": topic_backend})
+
     async def complete_job(self, payload: dict[str, Any]) -> None:
         await self._request("POST", "/api/node/job/complete", payload)

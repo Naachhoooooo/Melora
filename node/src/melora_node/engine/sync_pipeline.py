@@ -59,6 +59,7 @@ class SyncPipelineMixin:
         be_topic: int,
         reorder_guard: int,
         force_rotation: bool,
+        force_republish_all: bool = False,
         pre_approved_rotation: bool = False,
         replace_backend: dict[str, dict[str, Any]] | None = None,
         topic_icons: dict[str, str] | None = None,
@@ -890,6 +891,10 @@ class SyncPipelineMixin:
                         )
                         if stale_id:
                             stale_be_msg_ids.append(stale_id)
+                        else:
+                            old_bid = prev_cached_entry.get("backend_msg_id")
+                            if old_bid and int(old_bid) > 0 and int(old_bid) != up.message_id:
+                                self._stale_backend_48h_count += 1
 
                     if upgrading_cached:
                         upgraded_uris.add(track.spotify_uri)
@@ -993,8 +998,11 @@ class SyncPipelineMixin:
             existing_refs,
             resolved_targets,
             force_full_rotation=force_rotation,
+            force_republish_all=force_republish_all,
             force_dirty_uris=upgraded_uris if upgraded_uris else None,
-            allow_in_place_edit=(old_thread_id is not None and not previous_slug),
+            allow_in_place_edit=(
+                old_thread_id is not None and not previous_slug and not force_republish_all
+            ),
         )
 
         if plan.republish_count == 0 and old_thread_id is not None and not previous_slug:
@@ -1134,8 +1142,15 @@ class SyncPipelineMixin:
         async def _on_bundle(b_idx: int, b_tot: int, count: int) -> None:
             nonlocal published_in_topic
             published_in_topic += count
-            self.snapshot.phase = "rotating_topic"
-            self.snapshot.stage = "Topic Rotation"
+            if needs_rotation_now:
+                self.snapshot.phase = "rotating_topic"
+                self.snapshot.stage = "Topic Rotation"
+            elif force_republish_all:
+                self.snapshot.phase = "republishing"
+                self.snapshot.stage = "Republishing Tracks"
+            else:
+                self.snapshot.phase = "rotating_topic"
+                self.snapshot.stage = "Topic Rotation"
             self.snapshot.track_label = ""
             if len(resolved_targets) > 0:
                 self.snapshot.done = min(len(resolved_targets), published_in_topic)
@@ -1182,6 +1197,15 @@ class SyncPipelineMixin:
 
         needs_rotation_now = plan.needs_topic_rotation or old_thread_id is None
         if not needs_rotation_now and plan.stale_msg_ids:
+            if force_republish_all:
+                self.snapshot.phase = "clearing_messages"
+                self.snapshot.stage = "Clearing Existing Messages"
+                self.snapshot.track_label = ""
+                self.snapshot.done = 0
+                self.snapshot.total = len(resolved_targets)
+                self.snapshot.prefix_note = "In-Place Replacement (<47h)"
+                self.push_snapshot()
+                await self._push_stage_heartbeat()
             try:
                 await self.tg.delete_messages_batched(fe_chat, plan.stale_msg_ids)
                 self.emit(
@@ -1275,11 +1299,21 @@ class SyncPipelineMixin:
         else:
             thread_id = old_thread_id
             assert thread_id is not None
-            intact_bundles = plan.unchanged_prefix_count // 10
-            self.snapshot.prefix_note = (
-                f"Bundles 0-{max(0, intact_bundles - 1)} intact · Tail from #{plan.unchanged_prefix_count}"
-            )
-            self.push_snapshot()
+            if force_republish_all:
+                self.snapshot.phase = "republishing"
+                self.snapshot.stage = "Republishing Tracks"
+                self.snapshot.track_label = ""
+                self.snapshot.prefix_note = "In-Place Replacement (<47h)"
+                self.snapshot.done = 0
+                self.snapshot.total = len(resolved_targets)
+                self.push_snapshot()
+                await self._push_stage_heartbeat()
+            else:
+                intact_bundles = plan.unchanged_prefix_count // 10
+                self.snapshot.prefix_note = (
+                    f"Bundles 0-{max(0, intact_bundles - 1)} intact · Tail from #{plan.unchanged_prefix_count}"
+                )
+                self.push_snapshot()
             new_tail_rows = await publish_bundles_to_topic(
                 self.tg,
                 fe_chat,
@@ -1288,6 +1322,12 @@ class SyncPipelineMixin:
                 start_position=plan.unchanged_prefix_count,
                 on_bundle_sent=_on_bundle,
             )
+            if force_republish_all:
+                self.snapshot.phase = "updating_header"
+                self.snapshot.stage = "Updating Pinned Header"
+                self.snapshot.eta_label = "Finalizing..."
+                self.push_snapshot()
+                await self._push_stage_heartbeat()
             if previous_slug:
                 preserved = [
                     {
@@ -1339,6 +1379,11 @@ class SyncPipelineMixin:
             notes_suffix += f"\n<b>Icon Note</b> · <i>{html.escape(icon_fallback_note)}</i>"
         if old_topic_delete_warning:
             notes_suffix += f"\n<b>Warning</b> · <i>{html.escape(old_topic_delete_warning)}</i>"
+        if replace_backend is not None and self._stale_backend_48h_count > 0:
+            notes_suffix += (
+                f"\n<b>Backend Archive</b> · <code>{self._stale_backend_48h_count} superseded "
+                "file(s) &gt;=48h kept in #backend (tap Rotate #backend to purge)</code>"
+            )
         warn_suffix = notes_suffix
         delta_tag = f"+{len(diff_lines)}" + (f" / -{removed_count}" if removed_count else "")
         if not diff_lines:

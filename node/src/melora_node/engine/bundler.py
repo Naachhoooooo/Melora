@@ -47,6 +47,7 @@ def plan_bundle_update(
     targets: list[TargetTrackRef],
     *,
     force_full_rotation: bool = False,
+    force_republish_all: bool = False,
     force_dirty_uris: set[str] | None = None,
     allow_in_place_edit: bool = False,
     now_sec: int | None = None,
@@ -54,6 +55,8 @@ def plan_bundle_update(
     """
     Compute exact Prefix-Match bundle plan:
     - Keeps every intact 10-track bundle before the first divergent position.
+    - When `force_republish_all=True` (In-Place Soft/Hard Rebuild), marks position 0 as divergent so
+      every old Frontend message is deleted and every track is republished under <47h, or rotated if >=47h.
     - Treats any URI in `force_dirty_uris` (e.g., in-place #backend track replacement) as divergent
       even when position and spotify_uri are unchanged.
     - When `allow_in_place_edit=True`, playlist length is unchanged, and <= 10 tracks differ, uses
@@ -74,43 +77,47 @@ def plan_bundle_update(
     existing_sorted = sorted(existing, key=lambda x: x.position)
     min_len = min(len(existing_sorted), len(targets))
     dirty = force_dirty_uris or set()
-    first_diff = min_len
-    for i in range(min_len):
-        if (
-            existing_sorted[i].spotify_uri != targets[i].spotify_uri
-            or targets[i].spotify_uri in dirty
-        ):
-            first_diff = i
-            break
 
-    # No changes at all
-    if first_diff == len(existing_sorted) == len(targets):
-        return BundlePlan(
-            unchanged_prefix_count=len(existing_sorted),
-            stale_msg_ids=[],
-            tail_targets=[],
-            needs_topic_rotation=False,
-            republish_count=0,
-        )
+    if force_republish_all:
+        first_diff = 0
+    else:
+        first_diff = min_len
+        for i in range(min_len):
+            if (
+                existing_sorted[i].spotify_uri != targets[i].spotify_uri
+                or targets[i].spotify_uri in dirty
+            ):
+                first_diff = i
+                break
 
-    # Surgical in-place fast path: when playlist length is unchanged and <= 10 positions differ,
-    # swap audio via Telegram editMessageMedia (no 48h cutoff, preserves 10-track bundles & order).
-    if allow_in_place_edit and len(existing_sorted) == len(targets):
-        diffs = [
-            (existing_sorted[i], targets[i])
-            for i in range(len(targets))
-            if existing_sorted[i].spotify_uri != targets[i].spotify_uri
-            or targets[i].spotify_uri in dirty
-        ]
-        if 1 <= len(diffs) <= MAX_IN_PLACE_EDITS:
+        # No changes at all
+        if first_diff == len(existing_sorted) == len(targets):
             return BundlePlan(
-                unchanged_prefix_count=len(existing_sorted) - len(diffs),
+                unchanged_prefix_count=len(existing_sorted),
                 stale_msg_ids=[],
                 tail_targets=[],
                 needs_topic_rotation=False,
-                republish_count=len(diffs),
-                in_place_edits=diffs,
+                republish_count=0,
             )
+
+        # Surgical in-place fast path: when playlist length is unchanged and <= 10 positions differ,
+        # swap audio via Telegram editMessageMedia (no 48h cutoff, preserves 10-track bundles & order).
+        if allow_in_place_edit and len(existing_sorted) == len(targets):
+            diffs = [
+                (existing_sorted[i], targets[i])
+                for i in range(len(targets))
+                if existing_sorted[i].spotify_uri != targets[i].spotify_uri
+                or targets[i].spotify_uri in dirty
+            ]
+            if 1 <= len(diffs) <= MAX_IN_PLACE_EDITS:
+                return BundlePlan(
+                    unchanged_prefix_count=len(existing_sorted) - len(diffs),
+                    stale_msg_ids=[],
+                    tail_targets=[],
+                    needs_topic_rotation=False,
+                    republish_count=len(diffs),
+                    in_place_edits=diffs,
+                )
 
     # Align rewrite start to the start of its 10-track bundle
     bundle_start = (first_diff // 10) * 10

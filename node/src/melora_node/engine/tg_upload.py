@@ -308,6 +308,64 @@ class TelegramMediaClient:
             file_size_bytes=int(audio_obj.get("file_size") or audio_path.stat().st_size),
         )
 
+    async def repost_backend_audio(
+        self,
+        backend_chat_id: int,
+        backend_thread_id: int,
+        *,
+        file_id: str,
+        title: str,
+        performer: str,
+        duration_sec: int,
+        caption: str,
+        parse_mode: str | None = "HTML",
+    ) -> BackendUploadResult:
+        """Re-post an already cached audio file_id into a fresh #backend topic (zero re-download)."""
+        body: dict[str, Any] = {
+            "chat_id": backend_chat_id,
+            "message_thread_id": backend_thread_id,
+            "audio": file_id,
+            "title": title[:64],
+            "performer": performer[:64],
+            "duration": duration_sec,
+            "caption": caption if parse_mode else caption[:1024],
+            "disable_notification": True,
+        }
+        if parse_mode:
+            body["parse_mode"] = parse_mode
+
+        msg = await self._call(
+            "sendAudio",
+            json_body=body,
+            limiter=self.backend_limiter,
+            cost=1,
+        )
+        audio_obj = msg.get("audio") or {}
+        return BackendUploadResult(
+            file_id=str(audio_obj.get("file_id") or file_id),
+            message_id=int(msg["message_id"]),
+            file_size_bytes=int(audio_obj.get("file_size") or 0),
+        )
+
+    async def create_backend_topic(
+        self,
+        backend_chat_id: int,
+        name: str = "backend",
+        *,
+        icon_color: int = 0x6FB9F0,
+    ) -> int:
+        res = await self._call(
+            "createForumTopic",
+            json_body={
+                "chat_id": backend_chat_id,
+                "name": name[:128],
+                "icon_color": icon_color,
+            },
+            limiter=self.backend_limiter,
+            cost=1,
+        )
+        return int(res["message_thread_id"])
+
     async def send_frontend_bundle(
         self,
         frontend_chat_id: int,
@@ -558,12 +616,18 @@ class TelegramMediaClient:
                 return
             raise
 
-    async def delete_forum_topic(self, chat_id: int, thread_id: int) -> None:
+    async def delete_forum_topic(
+        self,
+        chat_id: int,
+        thread_id: int,
+        *,
+        limiter: GroupRateLimiter | None = None,
+    ) -> None:
         try:
             await self._call(
                 "deleteForumTopic",
                 json_body={"chat_id": chat_id, "message_thread_id": thread_id},
-                limiter=self.frontend_limiter,
+                limiter=limiter or self.frontend_limiter,
                 cost=1,
             )
         except RuntimeError as exc:

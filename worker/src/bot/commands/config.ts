@@ -2,6 +2,7 @@ import { Bot, Context, InlineKeyboard } from "grammy";
 import { Env, GroupConfig } from "../../types";
 import { randomHex } from "../../auth/ed25519";
 import {
+  createJob,
   deleteSettings,
   getGroupConfig,
   nowSec,
@@ -10,7 +11,7 @@ import {
 import { logWarn } from "../../utils/log";
 import { upsertFrontendLobbyCard } from "../headers";
 import { BACKEND_TOPIC_SPECS } from "../topics";
-import { ackSilent, ackToast, esc, menuHeader, renderOrEdit } from "../ui";
+import { ackAlert, ackSilent, ackToast, esc, menuHeader, renderOrEdit } from "../ui";
 
 function parseChatId(raw: string | undefined): number | null {
   if (!raw || !/^-?\d+$/.test(raw)) return null;
@@ -93,8 +94,14 @@ export async function renderConfigMenu(ctx: Context, env: Env): Promise<void> {
   if (anyLinked || cfg.backendChatId) {
     kb.row();
   }
+  if (cfg.backendChatId && cfg.topicBackend) {
+    kb.text("Rotate #backend", "cfg:rbe:cfg");
+  }
   if (cfg.frontendChatId) {
-    kb.text(cfg.frontendLobbyMsgId ? "Refresh Lobby" : "Pin Lobby Card", "cfg:lobby").row();
+    kb.text(cfg.frontendLobbyMsgId ? "Refresh Lobby" : "Pin Lobby Card", "cfg:lobby");
+  }
+  if ((cfg.backendChatId && cfg.topicBackend) || cfg.frontendChatId) {
+    kb.row();
   }
   kb.text("Close", "ui:close");
 
@@ -482,5 +489,115 @@ export async function handleConfigCallback(
       total === 0 ? "All 4 topics healthy" : `Repaired ${total} topic(s)`
     );
     await renderConfigMenu(ctx, env);
+    return;
+  }
+
+  if (action === "rbe") {
+    const cfg = await getGroupConfig(env.DB);
+    if (!cfg.backendChatId || !cfg.topicBackend) {
+      await ackAlert(ctx, "Link Backend and repair topics in /config first.");
+      return;
+    }
+    const activeJob = await env.DB.prepare(
+      "SELECT id FROM jobs WHERE type = 'rotate_backend' AND status IN ('queued','leased','running','paused') LIMIT 1"
+    ).first<{ id: number }>();
+    if (activeJob) {
+      await ackToast(ctx, "#backend rotation already queued or running");
+      return;
+    }
+    const countRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM tracks WHERE backend_file_id != ''"
+    ).first<{ cnt: number }>();
+    const activeTracks = Number(countRow?.cnt ?? 0);
+    const estMinutes = Math.max(1, Math.ceil(activeTracks / 18));
+    const source = parts[2] === "card" ? "card" : "cfg";
+    await ackSilent(ctx);
+    const html = [
+      ...menuHeader(
+        ["Melora Configurations", "Rotate #backend"],
+        "<i>Telegram blocks deleting individual messages &gt;=48h old. Rotating #backend creates a fresh #backend topic, migrates active catalog tracks using cached file_ids (no re-downloading), swaps D1 pointers, and deletes the old #backend topic to purge all stale 48h+ files.</i>"
+      ),
+      `<b>Active Catalog</b> · <code>${activeTracks} track${activeTracks === 1 ? "" : "s"} · Est. ~${estMinutes} min</code>`,
+      "<b>Executor</b> · <code>Melora Node (queued for next run)</code>",
+    ].join("\n");
+    const kb = new InlineKeyboard()
+      .text("Queue #backend Rotation", `cfg:rbec:${source}`)
+      .row()
+      .text(source === "card" ? "Dismiss" : "Cancel", source === "card" ? "ui:close" : "cfg:home");
+    await renderOrEdit(ctx, html, kb);
+    return;
+  }
+
+  if (action === "rbec") {
+    const cfg = await getGroupConfig(env.DB);
+    if (!cfg.backendChatId || !cfg.topicBackend) {
+      await ackAlert(ctx, "Link Backend and repair topics in /config first.");
+      return;
+    }
+    const activeJob = await env.DB.prepare(
+      "SELECT id FROM jobs WHERE type = 'rotate_backend' AND status IN ('queued','leased','running','paused') LIMIT 1"
+    ).first<{ id: number }>();
+    if (activeJob) {
+      await ackToast(ctx, "#backend rotation already queued or running");
+      return;
+    }
+    const countRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM tracks WHERE backend_file_id != ''"
+    ).first<{ cnt: number }>();
+    const activeTracks = Number(countRow?.cnt ?? 0);
+    const source = parts[2] === "card" ? "card" : "cfg";
+
+    let ingestMsgId: number | null = null;
+    if (cfg.topicIngest) {
+      const card = [
+        "<b>#backend Rotation · Queued</b>",
+        `<code>${activeTracks} active track${activeTracks === 1 ? "" : "s"}</code> · <i>Waiting for Melora Node.</i>`,
+      ].join("\n");
+      const sent = await bot.api
+        .sendMessage(cfg.backendChatId, card, {
+          message_thread_id: cfg.topicIngest,
+          parse_mode: "HTML",
+        })
+        .catch(() => null);
+      ingestMsgId = sent?.message_id ?? null;
+    }
+
+    const jobId = await createJob(
+      env.DB,
+      "rotate_backend",
+      "queued",
+      {
+        old_topic_backend: cfg.topicBackend,
+        total_tracks: activeTracks,
+        executor: "node",
+      },
+      null,
+      ingestMsgId
+    );
+
+    if (ingestMsgId) {
+      await bot.api
+        .editMessageReplyMarkup(cfg.backendChatId, ingestMsgId, {
+          reply_markup: new InlineKeyboard().text("Cancel Process", `job:cx:${jobId}`),
+        })
+        .catch(() => {});
+    }
+
+    await ackToast(ctx, "#backend Rotation queued");
+    if (source === "cfg") {
+      await renderConfigMenu(ctx, env);
+    } else {
+      await renderOrEdit(
+        ctx,
+        [
+          ...menuHeader(
+            ["#backend Rotation · Queued"],
+            "<i>Queued for Melora Node. Live migration progress will appear in #ingest.</i>"
+          ),
+          `<b>Active Catalog</b> · <code>${activeTracks} track${activeTracks === 1 ? "" : "s"}</code>`,
+        ].join("\n"),
+        new InlineKeyboard().text("Close", "ui:close")
+      );
+    }
   }
 }

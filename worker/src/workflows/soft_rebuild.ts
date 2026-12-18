@@ -29,6 +29,7 @@ export interface SoftRebuildParams {
   playlistSlug: string;
   displayName: string;
   ingestMsgId: number | null;
+  mode?: "inplace" | "rotate";
 }
 
 interface ManifestTrack {
@@ -346,11 +347,24 @@ export async function runSoftRebuildWorkflow(
         syncing: true,
       });
 
+      let payloadMode: "inplace" | "rotate" | undefined;
+      if (manifest.payloadJson) {
+        try {
+          const parsed = JSON.parse(manifest.payloadJson) as { rotation_mode?: unknown };
+          if (parsed.rotation_mode === "rotate") payloadMode = "rotate";
+          else if (parsed.rotation_mode === "inplace") payloadMode = "inplace";
+        } catch {
+          // ignore malformed payload JSON
+        }
+      }
+      const requestedMode = params.mode ?? payloadMode ?? "inplace";
+
       const now = nowSec();
       const existingMsgIds = manifest.tracks
         .map((t) => t.frontend_msg_id)
         .filter((id) => Number.isSafeInteger(id) && id > 0);
       const allWithinDeleteWindow =
+        requestedMode !== "rotate" &&
         manifest.oldThreadId !== null &&
         existingMsgIds.length > 0 &&
         manifest.tracks.every((t) => t.posted_at > 0 && now - t.posted_at < DELETE_WINDOW_SEC);
