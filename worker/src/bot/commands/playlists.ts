@@ -374,6 +374,7 @@ export async function handlePlaylistsCallback(
         isHard ? "Hard Rebuild In-Place" : "Soft Rebuild In-Place",
         `pl:${action}c:${p.id}:${returnPage}:ip`
       )
+        .row()
         .text("Rotate to New Topic", `pl:${action}c:${p.id}:${returnPage}:rot`)
         .row();
     } else {

@@ -1010,3 +1010,119 @@ async def test_rotate_backend_job_migrates_tracks_and_deletes_old_topic() -> Non
     assert h.worker.new_topic == 777
     assert [c["backend_msg_id"] for c in h.worker.committed] == [901, 902]
     assert h.tg.deleted_topics == [10]
+
+
+def _load_prepare_tauri_android_module() -> Any:
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "prepare_tauri_android.py"
+    spec = importlib.util.spec_from_file_location("prepare_tauri_android", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_prepare_tauri_android_resolves_dotted_37_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_prepare_tauri_android_module()
+    sdk_root = tmp_path / "sdk"
+    sdkmanager = sdk_root / "cmdline-tools" / "latest" / "bin" / "sdkmanager"
+    sdkmanager.parent.mkdir(parents=True)
+    sdkmanager.write_text("#!/bin/sh\n", encoding="utf-8")
+    (sdk_root / "platforms").mkdir(parents=True)
+    (sdk_root / "build-tools" / "36.0.0").mkdir(parents=True)
+
+    android_dir = tmp_path / "gen" / "android"
+    (android_dir / "app" / "src" / "main").mkdir(parents=True)
+    gradle_kts = android_dir / "app" / "build.gradle.kts"
+    gradle_kts.write_text(
+        "android {\n    compileSdk = 37\n    defaultConfig {\n        targetSdk = 37\n    }\n}\n",
+        encoding="utf-8",
+    )
+    (android_dir / "app" / "src" / "main" / "AndroidManifest.xml").write_text(
+        '<manifest><application android:label="Melora"></application></manifest>\n',
+        encoding="utf-8",
+    )
+
+    installed_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Available Packages:\n"
+                    "  platforms;android-36 | 2 | Android SDK Platform 36\n"
+                    "  platforms;android-37.0 | 1 | Android SDK Platform 37\n"
+                    "  build-tools;36.0.0 | 36.0.0 | Android SDK Build-Tools 36\n"
+                ),
+                stderr="",
+            )
+        if "--install" in cmd:
+            installed_calls.append(cmd)
+            (sdk_root / "platforms" / "android-37.0").mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("ANDROID_HOME", str(sdk_root))
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    mod.prepare(android_dir)
+
+    assert len(installed_calls) == 1
+    assert "platforms;android-37.0" in installed_calls[0]
+    assert "platforms;android-37" not in installed_calls[0]
+    assert (sdk_root / "platforms" / "android-37").is_dir()
+    assert "compileSdk = 37" in gradle_kts.read_text(encoding="utf-8")
+    props = (android_dir / "gradle.properties").read_text(encoding="utf-8")
+    assert "android.suppressUnsupportedCompileSdk=37" in props
+    assert 'android:usesCleartextTraffic="true"' in (
+        android_dir / "app" / "src" / "main" / "AndroidManifest.xml"
+    ).read_text(encoding="utf-8")
+
+
+def test_prepare_tauri_android_falls_back_to_installed_api_36(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_prepare_tauri_android_module()
+    sdk_root = tmp_path / "sdk"
+    sdkmanager = sdk_root / "cmdline-tools" / "latest" / "bin" / "sdkmanager"
+    sdkmanager.parent.mkdir(parents=True)
+    sdkmanager.write_text("#!/bin/sh\n", encoding="utf-8")
+    (sdk_root / "platforms" / "android-36").mkdir(parents=True)
+    (sdk_root / "build-tools" / "36.0.0").mkdir(parents=True)
+
+    android_dir = tmp_path / "gen" / "android"
+    (android_dir / "app" / "src" / "main").mkdir(parents=True)
+    gradle_kts = android_dir / "app" / "build.gradle.kts"
+    gradle_kts.write_text(
+        "android {\n    compileSdk = 37\n    defaultConfig {\n        targetSdk = 37\n    }\n}\n",
+        encoding="utf-8",
+    )
+    (android_dir / "app" / "src" / "main" / "AndroidManifest.xml").write_text(
+        '<manifest><application android:label="Melora"></application></manifest>\n',
+        encoding="utf-8",
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="Installed packages:\n  platforms;android-36 | 2 | Android SDK Platform 36\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Failed to find package")
+
+    monkeypatch.setenv("ANDROID_HOME", str(sdk_root))
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    mod.prepare(android_dir)
+
+    updated_gradle = gradle_kts.read_text(encoding="utf-8")
+    assert "compileSdk = 36" in updated_gradle
+    assert "targetSdk = 36" in updated_gradle
+    props = (android_dir / "gradle.properties").read_text(encoding="utf-8")
+    assert "android.suppressUnsupportedCompileSdk=36" in props

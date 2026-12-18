@@ -2687,10 +2687,9 @@ describe("Melora Worker Production Suite", () => {
       }),
     });
     const srPrompt = calls.find((c) => c.url.endsWith("/editMessageText"));
-    expect(srPrompt?.body).toContain("Soft Rebuild In-Place");
-    expect(srPrompt?.body).toContain("pl:src:30:1:ip");
-    expect(srPrompt?.body).toContain("Rotate to New Topic");
-    expect(srPrompt?.body).toContain("pl:src:30:1:rot");
+    const srRows = (JSON.parse(srPrompt!.body) as { reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } }).reply_markup.inline_keyboard;
+    expect(srRows[0]).toEqual([{ text: "Soft Rebuild In-Place", callback_data: "pl:src:30:1:ip" }]);
+    expect(srRows[1]).toEqual([{ text: "Rotate to New Topic", callback_data: "pl:src:30:1:rot" }]);
 
     calls.length = 0;
     await exports.default.fetch("https://example.com/telegram/webhook", {
@@ -2710,10 +2709,9 @@ describe("Melora Worker Production Suite", () => {
       }),
     });
     const hrPrompt = calls.find((c) => c.url.endsWith("/editMessageText"));
-    expect(hrPrompt?.body).toContain("Hard Rebuild In-Place");
-    expect(hrPrompt?.body).toContain("pl:hrc:30:1:ip");
-    expect(hrPrompt?.body).toContain("Rotate to New Topic");
-    expect(hrPrompt?.body).toContain("pl:hrc:30:1:rot");
+    const hrRows = (JSON.parse(hrPrompt!.body) as { reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } }).reply_markup.inline_keyboard;
+    expect(hrRows[0]).toEqual([{ text: "Hard Rebuild In-Place", callback_data: "pl:hrc:30:1:ip" }]);
+    expect(hrRows[1]).toEqual([{ text: "Rotate to New Topic", callback_data: "pl:hrc:30:1:rot" }]);
 
     // 2. SoftRebuildWorkflow with mode: "rotate" on <47h tracks bypasses deleteMessages and rotates topics
     calls.length = 0;
